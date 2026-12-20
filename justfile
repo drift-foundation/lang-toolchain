@@ -1,6 +1,11 @@
 set shell := ["bash", "-lc"]
 set quiet
 CLANG_BIN := "clang"
+# Python that `just runtime-libs` (and so `just build`) builds the runtime
+# archives with.  Override on the command line, e.g.
+# `just RUNTIME_LIBS_PYTHON=/opt/drift-venv/bin/python3 runtime-libs`
+# (the Baton gate tools/baton/verify.sh does this).
+RUNTIME_LIBS_PYTHON := "./.venv/bin/python3"
 # Evaluated at justfile PARSE time, i.e. on EVERY `just` invocation —
 # including `just venv` on a fresh clone where ./.venv does not exist
 # yet.  tools/pytest_jobs.py is stdlib-only, so fall back to the system
@@ -531,7 +536,7 @@ runtime-libs CLANG="":
 		echo "clang not found (pass CLANG=... or install clang)" >&2
 		exit 1
 	fi
-	DRIFT_RUNTIME_CLANG="${clang_bin}" PYTHONPATH=. ./.venv/bin/python3 -c "from pathlib import Path; import os; from lang.language_runtime import build_runtime_archive; root=Path('.').resolve(); clang=os.environ['DRIFT_RUNTIME_CLANG']; [print(build_runtime_archive(root, clang=clang, variant=v)) for v in ('default','debug','asan','alloc_track')]"
+	DRIFT_RUNTIME_CLANG="${clang_bin}" PYTHONPATH=. {{quote(RUNTIME_LIBS_PYTHON)}} -c "from pathlib import Path; import os; from lang.language_runtime import build_runtime_archive; root=Path('.').resolve(); clang=os.environ['DRIFT_RUNTIME_CLANG']; [print(build_runtime_archive(root, clang=clang, variant=v)) for v in ('default','debug','asan','alloc_track')]"
 
 # `dist-publish-stdlib` / `dist-publish-stdlib-unsigned` recipes
 # deleted in the trust-v1 cutover: both invoked `drift sign` /

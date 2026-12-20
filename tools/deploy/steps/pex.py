@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib.util
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -194,5 +195,5 @@ def _require_pex(repo_root: Path) -> None:
 	pex_req = read_pinned_version(repo_root, "pex", allow_gte=True)
 	print(f"error: pex is not installed for the Python running the deploy ({sys.executable})", file=sys.stderr)
 	print("  the PEX steps run that interpreter's pex (`python -m pex`); install it there:", file=sys.stderr)
-	print(f"    {sys.executable} -m pip install '{pex_req}'", file=sys.stderr)
+	print(f"    {shlex.quote(sys.executable)} -m pip install '{pex_req}'", file=sys.stderr)
 	raise SystemExit(1)

@@ -9,18 +9,19 @@
 #   /opt/drift-venv       project venv (requirements.txt + pex); its Python is run
 #                         directly, nothing is linked into the checkout
 #   /opt/drift-pex-root   pex cache warmed at image build (Python download, wheels)
-#   clang, zlib1g-dev
+#   just, clang, zlib1g-dev
 #
 # The deploy steps under test take Python and pex from the interpreter running
 # them (sys.executable, `python -m pex`), so running pytest with the image venv
-# Python is all the PEX build needs. The runtime archives are built the way
-# `just runtime-libs` builds them, with the same Python.
+# Python is all the PEX build needs. The runtime archives are built by
+# `just runtime-libs` itself, with RUNTIME_LIBS_PYTHON set to the image venv
+# Python; the recipe is the only place the archive build command is written.
 #
-# The gate runs with a whitelisted environment: HOME and XDG_CACHE_HOME are
-# small noexec memory filesystems and the image is read-only, so everything pex
-# writes goes under $TMPDIR (disk-backed, executable). The warmed cache is copied
-# there first so the Python download is not repeated; resolving wheels still
-# reaches the package index.
+# The gate runs with a whitelisted environment and a read-only image. HOME,
+# TMPDIR, XDG_CACHE_HOME and PYTHONPYCACHEPREFIX are on the Run's disk-backed
+# temp space and allow execution. PEX_ROOT and XDG_CACHE_HOME are pointed under
+# $TMPDIR; the warmed pex cache is copied there first so the Python download is
+# not repeated; resolving wheels still reaches the package index.
 set -eu
 
 : "${TMPDIR:?TMPDIR must name a writable, disk-backed scratch directory}"
@@ -40,10 +41,9 @@ cp -a /opt/drift-pex-root/. "$PEX_ROOT"/
 df -h "$TMPDIR"
 
 python=/opt/drift-venv/bin/python3
-clang_bin=$(command -v clang || true)
-if [ -z "$clang_bin" ]; then
-	echo "verify.sh: clang not found" >&2
+if ! command -v just >/dev/null 2>&1; then
+	echo "verify.sh: just not found" >&2
 	exit 2
 fi
-DRIFT_RUNTIME_CLANG="$clang_bin" PYTHONPATH=. "$python" -c "from pathlib import Path; import os; from lang.language_runtime import build_runtime_archive; root=Path('.').resolve(); clang=os.environ['DRIFT_RUNTIME_CLANG']; [print(build_runtime_archive(root, clang=clang, variant=v)) for v in ('default','debug','asan','alloc_track')]"
-PYTHONPATH=. exec "$python" -m pytest -n8 lang/tests/driver/test_deploy_pex_scie.py tools/deploy
+just RUNTIME_LIBS_PYTHON="$python" runtime-libs
+PYTHONPATH=. exec "$python" -m pytest -n8 lang/tests/driver/test_deploy_pex_scie.py tools/deploy tools/baton

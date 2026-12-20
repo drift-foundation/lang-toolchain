@@ -742,3 +742,26 @@ def test_pex_step_without_pex_refuses_naming_the_running_interpreter(tmp_path: P
 	assert f"{python} -m pip install '{pex_req}'" in result.stderr, result.stderr
 	assert ".venv" not in result.stderr, result.stderr
 	assert not dist.exists()
+
+
+def test_pex_missing_hint_quotes_interpreter_path_with_space(tmp_path: Path) -> None:
+	"""Missing pex: for an interpreter path with a space the install hint is a correctly quoted command."""
+	import shlex
+
+	checkout = _checkout_without_venv(tmp_path)
+	venv = tmp_path / "bare venv"
+	subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True, timeout=sanitizer_timeout(120))
+	python = venv / "bin" / "python3"
+	env = dict(os.environ)
+	for key in ("PYTHONSAFEPATH", "VIRTUAL_ENV", "PYTHONHOME"):
+		env.pop(key, None)
+	env["PYTHONPATH"] = str(ROOT)
+	dist = tmp_path / "dist"
+	code = f"from pathlib import Path; from tools.deploy.steps.pex import build_driftc_pex; build_driftc_pex(Path({str(checkout)!r}), Path({str(dist)!r}))"
+	result = subprocess.run([str(python), "-c", code], text=True, capture_output=True, env=env, cwd=tmp_path, timeout=sanitizer_timeout(120))
+	assert result.returncode == 1, f"stdout={result.stdout}\nstderr={result.stderr}"
+	pex_req = read_pinned_version(ROOT, "pex", allow_gte=True)
+	hints = [line.strip() for line in result.stderr.splitlines() if " -m pip install " in line]
+	assert len(hints) == 1, result.stderr
+	assert hints[0] == f"{shlex.quote(str(python))} -m pip install '{pex_req}'", result.stderr
+	assert shlex.split(hints[0]) == [str(python), "-m", "pip", "install", pex_req], result.stderr

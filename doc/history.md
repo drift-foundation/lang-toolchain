@@ -1,5 +1,46 @@
 # Drift development history
 
+## 2026-12-20 (0.36.3: `just runtime-libs` Python is a variable and the Baton gate calls the recipe; missing-pex hint quotes the interpreter path; ABI 22 unchanged)
+
+**Build/deploy tooling follow-ups to 0.36.2 (not a language bug).**  The
+`runtime-libs` recipe in `justfile` built the runtime archives with a
+hard-coded `./.venv/bin/python3`.  Since 0.36.2 the Baton verification gate
+`tools/baton/verify.sh` runs without a checkout `.venv`, so it could not
+call the recipe and carried its own copy of the archive-build one-liner;
+a change to the recipe (for example its variant list) would not have
+reached the gate.  Separately, the missing-pex refusal in
+`tools/deploy/steps/pex.py` printed `<interpreter> -m pip install '<pex>'`
+with the interpreter path unquoted, so for a path containing spaces or
+shell metacharacters the printed command did not work when pasted.
+
+**Fix.**  The `justfile` gains `RUNTIME_LIBS_PYTHON` (default
+`./.venv/bin/python3`), and `runtime-libs` builds with it.  Without an
+override `just runtime-libs`, `just build` and the recipes depending on
+them behave as before.  `tools/baton/verify.sh` now runs
+`just RUNTIME_LIBS_PYTHON=/opt/drift-venv/bin/python3 runtime-libs`, so the
+recipe is the only place the archive-build command and variant list are
+written; the gate still creates no `.venv` in the checkout, lists `just`
+as a prerequisite again, and its header now says that HOME, TMPDIR,
+XDG_CACHE_HOME and PYTHONPYCACHEPREFIX are on the Run's disk-backed temp
+space and allow execution.  The missing-pex hint quotes the interpreter
+path for the shell (`shlex.quote`); for an ordinary path the text is
+unchanged.
+
+**Tests.**  `tools/baton/test_runtime_libs_recipe.py` runs
+`just runtime-libs` from a copy of the `justfile` in a directory with no
+`.venv`, with `RUNTIME_LIBS_PYTHON` naming a stand-in interpreter that
+records its invocation (no archives are built), and checks the default of
+`RUNTIME_LIBS_PYTHON`.  `lang/tests/driver/test_deploy_pex_scie.py` gains a
+regression that the install hint for an interpreter path containing a
+space is a correctly quoted command.  The gate runs `tools/baton` as well.
+All three new tests failed on the previous source and pass now.
+
+**Version and ABI.**  `DRIFTC_VERSION` moves 0.36.2 → 0.36.3.  By owner
+ruling this tooling fix takes a PATCH bump.  `DRIFT_RT_ABI_VERSION` stays
+22: no compiler, runtime, language or stdlib behaviour changes, and no
+cross-boundary signature, layout, calling convention or ownership contract
+changes.  No downstream migration is required.
+
 ## 2026-12-20 (0.36.2: deploy steps use the interpreter running the deploy and its pex, not `<repo_root>/.venv`; ABI 22 unchanged)
 
 **Deploy tooling defect (not a language bug).**  The deploy steps
