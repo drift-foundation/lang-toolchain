@@ -7,6 +7,7 @@
 - **Do not** perform any mutating git operations without explicit permission (including `git commit`, `git merge`, `git rebase`, `git cherry-pick`, `git reset`, `git checkout/switch`, `git stash`, and tag/branch operations).
 - **Do not** wrap long lines (calls with many arguments, long expressions) for readability; avoid indentation churn, specially if code is deeply nested.
 - **Do not** edit exisit tests without a clear confirmation it's OK. No bending around tests to patch compiler/infra deficiencies.
+- Release candidates: the commit submitted to certification gets an annotated tag `v<DRIFTC_VERSION>` (e.g. `v0.36.3`), created by Slawomir at submission. Tag what is submitted, nothing else; certification outcomes are not recorded in tags.
 
 ## Full-suite execution ownership
 
@@ -172,6 +173,13 @@ Review findings are tracked as dedicated subfolders under `work/`, one per findi
 - This project's Baton identities are `lang.reviewer` for the reviewer and `lang.implementer` for the implementer. Resolve role-only instructions to those identities; do not substitute a participant from another domain.
 - `PROGRESS.md` has a single writer: the implementer. The reviewer never updates it — reviewer input goes exclusively into `review-*.md` files and other evidence/repro material. One owner per channel keeps the status trail unambiguous: `PROGRESS.md` is always the implementer's claim of where things stand; `review-*.md` is always the reviewer's.
 - Finding folders are **ephemeral**: they are deleted after the branch merges to main and the resolution is closed. No permanent or residual reference may point at them — not from code comments, source, tests, runners, or tools. Anything a finding produces that must outlive the branch (regression tests, doc updates, refactor-trigger entries) lands in the tree proper before the folder is closed, phrased so it stands alone without the folder.
+
+## Baton Job text (strict)
+
+- Keep a Baton Job's title, objective and acceptance criteria short: a few lines of objective, one-line criteria, the scopes and the version ruling.
+- The detailed brief goes in the repository, not in Baton: `work/finding-<slug>/` (`FINDING.md`, plus `JOB.md` for the task: observed facts, repro idea, design questions, detailed acceptance, out-of-scope list). The Job objective points at that file.
+- A Job sees only its source commit, so the brief must be committed (by Slawomir) and the instance base updated before the Job is created.
+- The `work/` rules above still apply: nothing in the tree references the folder, and it is deleted once the work is closed.
 
 ## Refactor triggers (registry of opportunistic uplifts)
 
