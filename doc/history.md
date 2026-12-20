@@ -1,5 +1,49 @@
 # Drift development history
 
+## 2026-12-20 (0.36.2: deploy steps use the interpreter running the deploy and its pex, not `<repo_root>/.venv`; ABI 22 unchanged)
+
+**Deploy tooling defect (not a language bug).**  The deploy steps
+hard-coded a checkout virtualenv.  `tools/deploy/steps/pex.py` ran
+`<repo_root>/.venv/bin/pex`, passed `--python <repo_root>/.venv/bin/python3`
+and read the target Python version from that interpreter;
+`tools/deploy/steps/stdlib.py` compiled the stdlib package with
+`<repo_root>/.venv/bin/python3 -m lang.driftc`.  A deploy run by any other
+Python (a CI image venv, a system Python with the requirements installed)
+either refused with `error: pex not found at <repo_root>/.venv/bin/pex`
+or silently built with a different interpreter than the one running the
+deploy.
+
+**Fix.**  The deploy steps take Python and pex from the environment the
+deploy runs in.  The PEX steps run `sys.executable -m pex` with
+`--python sys.executable` and `--scie-python-version` taken from the
+running interpreter; the stdlib package step compiles with
+`sys.executable -m lang.driftc`.  No `<repo_root>/.venv` lookup or
+fallback remains.  When pex is not importable by the running interpreter
+the PEX steps exit 1 with `error: pex is not installed for the Python
+running the deploy (<interpreter>)` and the install command for that
+interpreter (`<interpreter> -m pip install 'pex'`, using the
+`requirements.txt` pin when there is one).  A deploy started through the
+developer `.venv` (the `justfile` recipes) behaves as before.  The Baton
+verification gate `tools/baton/verify.sh` no longer links the image venv
+into the checkout as `.venv`; it builds the runtime archives and runs
+pytest with the image venv Python directly.
+
+**Tests.**  `lang/tests/driver/test_deploy_pex_scie.py` detects pex the
+way the deploy steps do (`pex_available()`), so its PEX tests do not turn
+into skips without a `.venv`.  It gains three regressions (four cases) that deploy from
+a checkout with no `.venv`: the `driftc` and `drift` PEX builds (each
+launcher's interpreter reports the running Python's major.minor and
+imports its bundled dependency), the stdlib package build, and, for both
+PEX steps run by a bare venv without pex, the refusal text naming that
+interpreter and its install command.  All four cases failed on the previous
+source and pass now.
+
+**Version and ABI.**  `DRIFTC_VERSION` moves 0.36.1 → 0.36.2.  By owner
+ruling this deploy-tooling fix takes a PATCH bump.  `DRIFT_RT_ABI_VERSION`
+stays 22: no compiler, runtime, language or stdlib behaviour changes, and
+no cross-boundary signature, layout, calling convention or ownership
+contract changes.  No downstream migration is required.
+
 ## 2026-12-20 (0.36.1: deployed `driftc` / `drift` resolve the install root from the scie launcher, not `sys.argv[0]`; native prerequisites documented; ABI 22 unchanged)
 
 **Environment defect in the deployed toolchain (not a language bug).**  In

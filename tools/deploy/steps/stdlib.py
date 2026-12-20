@@ -94,13 +94,14 @@ def build_stdlib_package(repo_root: Path, stage: Path, version: str) -> tuple[Pa
 	if not sources:
 		raise RuntimeError("no .drift files found under stdlib/")
 
-	python = repo_root / ".venv" / "bin" / "python3"
+	# The stdlib package is compiled by the interpreter running the deploy.
+	python = sys.executable
 	env = dict(os.environ)
 	env["PYTHONPATH"] = str(repo_root)
 
 	sci = _stdlib_sci(repo_root, version)
 	cmd = [
-		str(python), "-m", "lang.driftc",
+		python, "-m", "lang.driftc",
 		"--dev",
 		"--stdlib-root", str(empty_stdlib),
 		"-M", "stdlib",

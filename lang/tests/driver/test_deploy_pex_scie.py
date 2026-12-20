@@ -18,6 +18,10 @@ Coverage:
   7. Public drift CLI subcommands backed by tools/ packages are bundled
   8. bin/driftc and bin/drift booted from the unzipped PEX cache (the
      container path) resolve the install root from the scie launcher
+  9. The deploy steps take Python and pex from the interpreter running
+     them, not from a checkout .venv: PEX and stdlib package builds from a
+     checkout with no .venv, and the missing-pex refusal names that
+     interpreter
 
 Out of scope:
 
@@ -26,7 +30,8 @@ Out of scope:
   - Long-lived machine-global deploy state
 
 Runnable directly via pytest without a prior just deploy.
-Requires pex in the project venv; skipped otherwise.
+Requires pex installed for the interpreter running pytest (the deploy steps
+run `sys.executable -m pex`); the PEX tests are skipped otherwise.
 """
 from __future__ import annotations
 
@@ -49,13 +54,15 @@ from lang.codegen.llvm.test_utils import host_word_bits, sanitizer_timeout
 from lang.driftc.driftc import main as driftc_main
 from lang.drift.crypto import compute_ed25519_kid
 from tools.deploy.steps.bundle import bundle_compiler, bundle_docs_and_examples, bundle_runtime_archives
-from tools.deploy.steps.pex import build_drift_pex, build_driftc_pex
+from tools.deploy.steps.pex import build_drift_pex, build_driftc_pex, pex_available, read_pinned_version
+from tools.deploy.steps.stdlib import build_stdlib_package
 
 ROOT = Path(__file__).resolve().parents[3]
 
+# Same detection the deploy steps use (pex importable by sys.executable).
 _skip_no_pex = pytest.mark.skipif(
-	shutil.which("pex") is None and not (ROOT / ".venv" / "bin" / "pex").exists(),
-	reason="pex not installed",
+	not pex_available(),
+	reason="pex not installed for the interpreter running pytest",
 )
 _skip_deploy_disabled = pytest.mark.skipif(
 	os.environ.get("DRIFT_DEPLOY_TEST") == "0",
@@ -648,3 +655,90 @@ def test_pex_unzipped_pex_cache_without_scie_env_fails_loudly(
 	assert result.returncode == 1, f"stdout={result.stdout}\nstderr={result.stderr}"
 	assert f"error: {tool}: cannot locate the Drift install root" in result.stderr
 	assert "ModuleNotFoundError" not in result.stderr
+
+
+# ---------------------------------------------------------------------------
+# Deploy interpreter: the deploy steps run the interpreter that runs the
+# deploy (sys.executable) and that interpreter's pex (`python -m pex`).  They
+# used to hard-code `<repo_root>/.venv/bin/{pex,python3}`, so a deploy run by
+# any other Python (a CI image venv, a system Python) failed or silently used
+# a different interpreter.  These tests deploy from a checkout that has no
+# .venv at all.
+# ---------------------------------------------------------------------------
+
+
+def _checkout_without_venv(tmp_path: Path) -> Path:
+	"""A checkout of ROOT with no .venv.
+
+	Top-level entries are symlinked, except stdlib/, which is copied: the
+	stdlib package's source content id refuses sources that resolve outside
+	the checkout.
+	"""
+	checkout = tmp_path / "checkout"
+	checkout.mkdir()
+	for entry in ROOT.iterdir():
+		if entry.name == "stdlib":
+			shutil.copytree(entry, checkout / entry.name)
+		elif entry.name != ".venv":
+			(checkout / entry.name).symlink_to(entry)
+	assert not (checkout / ".venv").exists()
+	return checkout
+
+
+@_skip_no_pex
+@_skip_deploy_disabled
+def test_pex_build_from_checkout_without_venv_uses_running_interpreter(
+	tmp_path: Path, _shared_scie_base: Path,
+) -> None:
+	"""driftc/drift PEX build without a checkout .venv, for the running Python's version."""
+	checkout = _checkout_without_venv(tmp_path)
+	dist = tmp_path / "dist"
+	driftc = build_driftc_pex(checkout, dist)
+	drift = build_drift_pex(checkout, dist)
+	assert not (checkout / ".venv").exists()
+
+	want = f"{sys.version_info.major}.{sys.version_info.minor}"
+	probe = "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')"
+	for launcher, dep in ((driftc, "lark"), (drift, "cryptography")):
+		env = _pex_run_env(_shared_scie_base)
+		env["HOME"] = str(tmp_path / "home")
+		env["PEX_ROOT"] = str(tmp_path / "pex-root")
+		env["PEX_INTERPRETER"] = "1"
+		result = subprocess.run([str(launcher), "-c", f"import {dep}; {probe}"], text=True, capture_output=True, env=env, cwd=tmp_path, timeout=sanitizer_timeout(180))
+		assert result.returncode == 0, f"{launcher}: stdout={result.stdout}\nstderr={result.stderr}"
+		assert result.stdout.strip().splitlines()[-1] == want
+
+
+@_skip_deploy_disabled
+def test_stdlib_package_build_from_checkout_without_venv(tmp_path: Path) -> None:
+	"""The stdlib package step compiles with the running interpreter, no checkout .venv."""
+	checkout = _checkout_without_venv(tmp_path)
+	stage = tmp_path / "stage"
+	stage.mkdir()
+	dmp, sci = build_stdlib_package(checkout, stage, "0.0.0-test")
+	assert dmp == stage / "std.dmp"
+	assert dmp.is_file() and dmp.stat().st_size > 0
+	assert sci.startswith("sha256:")
+	assert not (checkout / ".venv").exists()
+
+
+@pytest.mark.parametrize("step", ["build_driftc_pex", "build_drift_pex"])
+def test_pex_step_without_pex_refuses_naming_the_running_interpreter(tmp_path: Path, step: str) -> None:
+	"""Missing pex: the refusal names the deploy interpreter and how to install pex for it."""
+	checkout = _checkout_without_venv(tmp_path)
+	venv = tmp_path / "bare-venv"
+	subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True, timeout=sanitizer_timeout(120))
+	python = venv / "bin" / "python3"
+	env = dict(os.environ)
+	for key in ("PYTHONSAFEPATH", "VIRTUAL_ENV", "PYTHONHOME"):
+		env.pop(key, None)
+	env["PYTHONPATH"] = str(ROOT)
+	dist = tmp_path / "dist"
+	code = f"from pathlib import Path; from tools.deploy.steps.pex import {step}; {step}(Path({str(checkout)!r}), Path({str(dist)!r}))"
+	result = subprocess.run([str(python), "-c", code], text=True, capture_output=True, env=env, cwd=tmp_path, timeout=sanitizer_timeout(120))
+	assert result.returncode == 1, f"stdout={result.stdout}\nstderr={result.stderr}"
+	assert f"error: pex is not installed for the Python running the deploy ({python})" in result.stderr, result.stderr
+	pex_req = read_pinned_version(ROOT, "pex", allow_gte=True)
+	assert f"{python} -m pip install '{pex_req}'" in result.stderr, result.stderr
+	assert ".venv" not in result.stderr, result.stderr
+	assert not dist.exists()

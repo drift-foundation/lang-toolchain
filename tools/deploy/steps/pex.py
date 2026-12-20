@@ -5,6 +5,7 @@ Deploy step: build PEX --scie eager executables for driftc and drift CLI.
 
 from __future__ import annotations
 
+import importlib.util
 import re
 import shutil
 import subprocess
@@ -58,15 +59,18 @@ def read_pinned_version(repo_root: Path, package: str, *, allow_gte: bool = Fals
 	return package
 
 
-def detect_python_version(venv: Path) -> str:
-	"""Detect Python major.minor from the venv."""
-	python = venv / "bin" / "python3"
-	result = subprocess.run(
-		[str(python), "-c",
-		 "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')"],
-		capture_output=True, text=True, check=True,
-	)
-	return result.stdout.strip()
+def detect_python_version() -> str:
+	"""Python major.minor of the interpreter running the deploy."""
+	return f"{sys.version_info.major}.{sys.version_info.minor}"
+
+
+def pex_available() -> bool:
+	"""True when pex is importable by the interpreter running the deploy.
+
+	The deploy runs pex as `sys.executable -m pex`, so this is the one
+	place that decides whether the PEX steps can run.
+	"""
+	return importlib.util.find_spec("pex") is not None
 
 
 def build_driftc_pex(repo_root: Path, dist: Path) -> Path:
@@ -74,15 +78,13 @@ def build_driftc_pex(repo_root: Path, dist: Path) -> Path:
 
 	Returns path to the built executable.
 	"""
-	venv = repo_root / ".venv"
-	pex_cmd = venv / "bin" / "pex"
-	_require_pex(pex_cmd)
+	_require_pex(repo_root)
 
 	lark_req = read_pinned_version(repo_root, "lark")
 	llvmlite_req = read_pinned_version(repo_root, "llvmlite")
 	crypto_req = read_pinned_version(repo_root, "cryptography")
 	zstd_req = read_pinned_version(repo_root, "zstandard")
-	python_version = detect_python_version(venv)
+	python_version = detect_python_version()
 
 	# Stage entry point in a temp directory.
 	entry_dir = Path(tempfile.mkdtemp(dir=str(_drift_session_root()), prefix="pex_entry_"))
@@ -99,13 +101,13 @@ def build_driftc_pex(repo_root: Path, dist: Path) -> Path:
 		print(f"[deploy] building PEX --scie eager executable (deps: {deps})...", flush=True)
 
 		subprocess.run([
-			str(pex_cmd),
+			sys.executable, "-m", "pex",
 			lark_req, llvmlite_req, crypto_req, zstd_req,
 			"-D", str(entry_dir),
 			"-e", "pex_entry:main",
 			"--scie", "eager",
 			"--scie-python-version", python_version,
-			"--python", str(venv / "bin" / "python3"),
+			"--python", sys.executable,
 			"-o", str(out),
 		], check=True)
 
@@ -121,13 +123,11 @@ def build_drift_pex(repo_root: Path, dist: Path) -> Path:
 
 	Returns path to the built executable.
 	"""
-	venv = repo_root / ".venv"
-	pex_cmd = venv / "bin" / "pex"
-	_require_pex(pex_cmd)
+	_require_pex(repo_root)
 
 	crypto_req = read_pinned_version(repo_root, "cryptography")
 	zstd_req = read_pinned_version(repo_root, "zstandard", allow_gte=True)
-	python_version = detect_python_version(venv)
+	python_version = detect_python_version()
 
 	# Stage entry point + tools.* packages (see BUNDLED_TOOLS_PACKAGES
 	# above) in a temp directory.
@@ -170,13 +170,13 @@ def build_drift_pex(repo_root: Path, dist: Path) -> Path:
 		print(f"[deploy] building drift CLI PEX --scie eager executable (deps: {crypto_req}, {zstd_req})...", flush=True)
 
 		subprocess.run([
-			str(pex_cmd),
+			sys.executable, "-m", "pex",
 			crypto_req, zstd_req,
 			"-D", str(entry_dir),
 			"-e", "deploy_pex_entry:main",
 			"--scie", "eager",
 			"--scie-python-version", python_version,
-			"--python", str(venv / "bin" / "python3"),
+			"--python", sys.executable,
 			"-o", str(out),
 		], check=True)
 
@@ -187,9 +187,12 @@ def build_drift_pex(repo_root: Path, dist: Path) -> Path:
 		shutil.rmtree(str(entry_dir), ignore_errors=True)
 
 
-def _require_pex(pex_cmd: Path) -> None:
-	if not pex_cmd.is_file():
-		print(f"error: pex not found at {pex_cmd}", file=sys.stderr)
-		print("  install into the project venv:", file=sys.stderr)
-		print("    ./.venv/bin/pip install pex", file=sys.stderr)
-		raise SystemExit(1)
+def _require_pex(repo_root: Path) -> None:
+	"""Refuse unless pex is installed for the interpreter running the deploy."""
+	if pex_available():
+		return
+	pex_req = read_pinned_version(repo_root, "pex", allow_gte=True)
+	print(f"error: pex is not installed for the Python running the deploy ({sys.executable})", file=sys.stderr)
+	print("  the PEX steps run that interpreter's pex (`python -m pex`); install it there:", file=sys.stderr)
+	print(f"    {sys.executable} -m pip install '{pex_req}'", file=sys.stderr)
+	raise SystemExit(1)
