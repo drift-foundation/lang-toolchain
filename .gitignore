@@ -15,4 +15,4 @@ work/ownership-ledger
 lang/tests/codegen/e2e/*/.triage_build
 vgcore.*
 run_all_tests.log
-.venv/
+.venv
