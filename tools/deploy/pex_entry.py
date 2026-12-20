@@ -6,7 +6,8 @@ Deploy-time PEX entry point for driftc.
 This module is the console_script entry point baked into the PEX --scie eager
 executable that ships as bin/driftc in a deployed Drift distribution.
 
-It resolves the deploy tree layout relative to the executable's location,
+It resolves the deploy tree layout relative to the scie launcher's real path
+($SCIE, symlinks resolved; never sys.argv[0], which is the unzipped PEX cache),
 configures the environment, then delegates to lang.driftc.driftc.main().
 
 Resource layout assumed (relative to the executable at <dist>/bin/driftc):
@@ -26,8 +27,38 @@ resolve correctly.
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 from pathlib import Path
+
+
+def _resolve_dist_root() -> Path:
+	"""Return the deploy tree root from the scie launcher's real path.
+
+	The deployed bin/driftc is a PEX --scie eager executable.  The scie
+	launcher (scie-jump) exports its own absolute path as `SCIE` and the
+	name it was invoked as as `SCIE_ARGV0`.  `sys.argv[0]` is NOT the
+	launcher: when pex boots from its unzipped cache it is
+	`$PEX_ROOT/unzipped_pexes/<n>/<hash>`, so a root derived from it has no
+	`lib/compiler` and the compiler import fails.  Symlinks
+	(`<dest>/current -> drift-VERSION/`) are resolved, so the root is the
+	real versioned install directory.
+	"""
+	launcher = os.environ.get("SCIE", "")
+	if not launcher:
+		# SCIE_ARGV0 is the invocation name; a bare name was found on PATH.
+		argv0 = os.environ.get("SCIE_ARGV0", "")
+		if argv0 and os.sep not in argv0:
+			argv0 = shutil.which(argv0) or ""
+		launcher = argv0
+	if not launcher:
+		print("error: driftc: cannot locate the Drift install root: the scie launcher exported neither SCIE nor SCIE_ARGV0", file=sys.stderr)
+		sys.exit(1)
+	dist_root = Path(os.path.realpath(launcher)).parent.parent
+	if not (dist_root / "lib" / "compiler").is_dir():
+		print(f"error: driftc: launcher {launcher} is not inside a Drift install tree (missing {dist_root / 'lib' / 'compiler'})", file=sys.stderr)
+		sys.exit(1)
+	return dist_root
 
 
 def _peek_stdlib_dep(stdlib_dir: Path) -> str | None:
@@ -45,10 +76,8 @@ def _peek_stdlib_dep(stdlib_dir: Path) -> str | None:
 
 
 def main() -> None:
-	# Resolve the deploy tree root from the real path of this executable.
-	# For scie binaries, sys.argv[0] is the path to the scie executable.
-	exe = Path(os.path.realpath(sys.argv[0]))
-	dist_root = exe.parent.parent
+	# Resolve the deploy tree root from the scie launcher's real path.
+	dist_root = _resolve_dist_root()
 
 	# Prepend compiler sources to sys.path so lang.driftc is importable.
 	# This directory also contains the .lark grammar, core_trust_v1.json

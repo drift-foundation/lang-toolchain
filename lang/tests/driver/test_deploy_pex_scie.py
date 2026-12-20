@@ -16,6 +16,8 @@ Coverage:
   5. Runtime archive link path works through the staged artifact
   6. Deploy-root resolution works correctly through symlinked entry paths
   7. Public drift CLI subcommands backed by tools/ packages are bundled
+  8. bin/driftc and bin/drift booted from the unzipped PEX cache (the
+     container path) resolve the install root from the scie launcher
 
 Out of scope:
 
@@ -518,3 +520,131 @@ pub fn main() nothrow -> Int {
 	)
 	assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
 	assert out_ir.exists()
+
+
+# ---------------------------------------------------------------------------
+# Unzipped-PEX execution (container regression).
+#
+# In a container the deployed launchers ran pex from its unzipped cache, where
+# `sys.argv[0]` is `$PEX_ROOT/unzipped_pexes/<n>/<hash>` instead of the
+# launcher.  The entry points used to derive the install root from
+# `sys.argv[0]`, never found `lib/compiler`, and failed with
+# `ModuleNotFoundError: No module named 'lang'`.  These tests run the built
+# artifact's unzipped PEX with the scie interpreter and the exact environment
+# the scie launcher exports (SCIE / SCIE_ARGV0), under a fresh PEX_ROOT and
+# HOME, so the install root can only come from the launcher path.
+# ---------------------------------------------------------------------------
+
+_LAUNCH_PROBE = "import json, os, sys; print(json.dumps({'python': sys.executable, 'entry': os.environ['__PEX_ENTRY_POINT__'], 'SCIE': os.environ['SCIE'], 'SCIE_ARGV0': os.environ['SCIE_ARGV0']}))"
+
+
+def _unzipped_pex_launch(launcher: Path, tmp_path: Path, scie_base: Path) -> tuple[list[str], dict[str, str]]:
+	"""Return (argv prefix, env) that boot `launcher`'s PEX from its unzipped cache.
+
+	The launcher itself is run once (PEX_INTERPRETER=1) to report the scie
+	interpreter, the unzipped PEX directory and the SCIE / SCIE_ARGV0 values
+	it exports.  The returned command runs that interpreter on the unzipped
+	directory, so `sys.argv[0]` is the cache path, with the launcher's SCIE
+	variables and a fresh PEX_ROOT / HOME.
+	"""
+	probe_env = _pex_run_env(scie_base)
+	probe_env["HOME"] = str(tmp_path / "probe-home")
+	probe_env["PEX_ROOT"] = str(tmp_path / "probe-pex-root")
+	probe_env["PEX_INTERPRETER"] = "1"
+	probe = subprocess.run([str(launcher), "-c", _LAUNCH_PROBE], text=True, capture_output=True, env=probe_env, cwd=tmp_path, timeout=sanitizer_timeout(180))
+	assert probe.returncode == 0, f"stdout={probe.stdout}\nstderr={probe.stderr}"
+	info = json.loads(probe.stdout.strip().splitlines()[-1])
+	entry = Path(info["entry"])
+	assert entry.parent.parent.name == "unzipped_pexes", f"not an unzipped PEX cache path: {entry}"
+	assert (entry / "PEX-INFO").is_file()
+
+	env = _pex_run_env(scie_base)
+	for key in [k for k in env if k.startswith(("PEX_", "SCIE", "__PEX"))]:
+		del env[key]
+	home = tmp_path / "fresh-home"
+	home.mkdir()
+	env["HOME"] = str(home)
+	env["PEX_ROOT"] = str(tmp_path / "fresh-pex-root")
+	env["SCIE_BASE"] = str(scie_base)
+	env["SCIE"] = info["SCIE"]
+	env["SCIE_ARGV0"] = info["SCIE_ARGV0"]
+	return [info["python"], str(entry)], env
+
+
+@_skip_no_pex
+@_skip_deploy_disabled
+def test_pex_driftc_runs_from_unzipped_pex_cache_through_symlinked_install(
+	tmp_path: Path, _shared_deploy_dist: Path, _shared_scie_base: Path,
+) -> None:
+	"""bin/driftc booted from the unzipped PEX cache, installed as current -> dist."""
+	link = tmp_path / "current"
+	link.symlink_to(_shared_deploy_dist)
+	cmd, env = _unzipped_pex_launch(link / "bin" / "driftc", tmp_path, _shared_scie_base)
+	assert env["SCIE_ARGV0"] == str(link / "bin" / "driftc")
+
+	src = tmp_path / "main.drift"
+	_write_file(
+		src,
+		"""module main;
+
+pub fn main() nothrow -> Int {
+	return 0;
+}
+""",
+	)
+	out_ir = tmp_path / "out.ll"
+	result = subprocess.run(
+		cmd + ["-M", str(tmp_path), str(src), "--target-word-bits", str(host_word_bits()), "--emit-ir", str(out_ir), "--json"],
+		text=True,
+		capture_output=True,
+		env=env,
+		cwd=tmp_path,
+		timeout=sanitizer_timeout(180),
+	)
+	assert "ModuleNotFoundError" not in result.stderr, result.stderr
+	assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
+	assert out_ir.exists()
+
+
+@_skip_no_pex
+@_skip_deploy_disabled
+def test_pex_driftc_unzipped_pex_cache_resolves_root_from_scie_argv0_symlink(
+	tmp_path: Path, _shared_deploy_dist: Path, _shared_scie_base: Path,
+) -> None:
+	"""Without SCIE, the symlinked SCIE_ARGV0 launcher path is resolved to the install root."""
+	link = tmp_path / "current"
+	link.symlink_to(_shared_deploy_dist)
+	cmd, env = _unzipped_pex_launch(link / "bin" / "driftc", tmp_path, _shared_scie_base)
+	del env["SCIE"]
+	result = subprocess.run(cmd + ["--version"], text=True, capture_output=True, env=env, cwd=tmp_path, timeout=sanitizer_timeout(180))
+	assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
+	assert result.stdout.startswith("driftc ")
+
+
+@_skip_no_pex
+@_skip_deploy_disabled
+def test_pex_drift_runs_from_unzipped_pex_cache(
+	tmp_path: Path, _shared_deploy_dist: Path, _shared_scie_base: Path,
+) -> None:
+	"""bin/drift booted from the unzipped PEX cache resolves lib/compiler."""
+	cmd, env = _unzipped_pex_launch(_shared_deploy_dist / "bin" / "drift", tmp_path, _shared_scie_base)
+	result = subprocess.run(cmd + ["author", "--help"], text=True, capture_output=True, env=env, cwd=tmp_path, timeout=sanitizer_timeout(180))
+	assert "ModuleNotFoundError" not in result.stderr, result.stderr
+	assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
+	assert "drift author" in result.stdout
+
+
+@_skip_no_pex
+@_skip_deploy_disabled
+@pytest.mark.parametrize("tool", ["driftc", "drift"])
+def test_pex_unzipped_pex_cache_without_scie_env_fails_loudly(
+	tmp_path: Path, _shared_deploy_dist: Path, _shared_scie_base: Path, tool: str,
+) -> None:
+	"""No argv[0] fallback: without the launcher's SCIE variables the entry refuses clearly."""
+	cmd, env = _unzipped_pex_launch(_shared_deploy_dist / "bin" / tool, tmp_path, _shared_scie_base)
+	del env["SCIE"]
+	del env["SCIE_ARGV0"]
+	result = subprocess.run(cmd + ["--version"], text=True, capture_output=True, env=env, cwd=tmp_path, timeout=sanitizer_timeout(180))
+	assert result.returncode == 1, f"stdout={result.stdout}\nstderr={result.stderr}"
+	assert f"error: {tool}: cannot locate the Drift install root" in result.stderr
+	assert "ModuleNotFoundError" not in result.stderr

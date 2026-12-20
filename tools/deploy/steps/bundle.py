@@ -217,11 +217,29 @@ _README_TEXT = """\
 
 ## Prerequisites
 
-The Drift compiler requires:
+The Drift compiler and the programs it links require these native host
+packages:
 
-| Dependency | Version | Purpose |
-|------------|---------|---------|
-| clang | 15+ | Linker / native codegen |
+| Dependency | Version | Debian package | Purpose |
+|------------|---------|----------------|---------|
+| clang | 15+ | `clang` | Linker / native codegen |
+| zlib (development files) | any | `zlib1g-dev` | `libz.so`, always linked (`-lz`) by the stdlib |
+
+Optional, only for the debug lane (`DRIFT_DEBUG`), where the runtime
+symbolizes backtraces; each is linked only when present:
+
+| Library | Debian package | Purpose |
+|---------|----------------|---------|
+| libdw (`-ldw`) | `libdw-dev` | DWARF debug-info lookup |
+| libunwind (`-lunwind`, `-lunwind-x86_64`) | `libunwind-dev` | Stack unwinding |
+| libelf (`-lelf`) | `libelf-dev` | ELF symbol reading |
+
+On Debian / Ubuntu:
+
+```bash
+sudo apt-get install clang zlib1g-dev
+sudo apt-get install libdw-dev libunwind-dev libelf-dev   # optional, debug lane
+```
 
 No host Python installation is required — the deployed `bin/driftc` is a
 self-contained PEX --scie eager executable that embeds its own Python
@@ -231,6 +249,7 @@ Verify your environment:
 
 ```bash
 clang --version
+dpkg -s zlib1g-dev >/dev/null && echo "zlib1g-dev installed"   # Debian / Ubuntu
 ```
 
 ## Quick start

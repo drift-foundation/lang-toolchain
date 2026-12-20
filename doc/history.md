@@ -1,5 +1,60 @@
 # Drift development history
 
+## 2026-12-20 (0.36.1: deployed `driftc` / `drift` resolve the install root from the scie launcher, not `sys.argv[0]`; native prerequisites documented; ABI 22 unchanged)
+
+**Environment defect in the deployed toolchain (not a language bug).**  In
+a Debian 13 container, the deployed `bin/driftc` from certified snapshot
+20260812-003526-drift-lang-b60b86d failed before compiling anything:
+`ModuleNotFoundError: No module named 'lang'` at `pex_entry.py`
+(`from lang.driftc.driftc import main`).  The deploy entry points
+(`tools/deploy/pex_entry.py` for `driftc`, `tools/deploy/deploy_pex_entry.py`
+for `drift`) computed the install root as
+`realpath(sys.argv[0]).parent.parent`.  When pex boots from its unzipped
+cache, `sys.argv[0]` is `$PEX_ROOT/unzipped_pexes/<n>/<hash>`, so the
+computed root has no `lib/compiler` and the compiler sources are never put
+on `sys.path`.  On the build host it worked only because pex mapped
+`sys.argv[0]` back to the launcher there.
+
+**Fix.**  Both entry points take the install root from the scie launcher's
+real path: `SCIE` (the absolute launcher path scie-jump exports), or, if
+that is absent, `SCIE_ARGV0` (a bare name is looked up on `PATH`), with
+symlinks resolved so `<dest>/current -> drift-VERSION/` lands in the real
+versioned tree.  There is no `sys.argv[0]` fallback: if the launcher
+exports neither variable, or its directory is not inside a Drift install
+tree, the tool exits 1 with `error: driftc: cannot locate the Drift install
+root ...` (or the `lib/compiler` it expected) instead of failing later
+with an import error.
+
+**Native prerequisites.**  With the root pinned, linking `hello.drift`
+still failed until zlib's development package was installed: the stdlib
+always links `-lz` (`lang/driftc/link_selection.py`), but the deployed
+prerequisites (`doc/README.md`, generated from `_README_TEXT` in
+`tools/deploy/steps/bundle.py`) listed only clang.  The README now lists
+clang 15+ (`clang`) and the zlib development files (`zlib1g-dev`) as
+required, and the debug-lane backtrace libraries — libdw (`libdw-dev`),
+libunwind (`libunwind-dev`) and libelf (`libelf-dev`) — as optional,
+linked only for `DRIFT_DEBUG` builds when present.
+
+**Tests.**  `lang/tests/driver/test_deploy_pex_scie.py` gains five
+regressions that run the built artifact the container way: the real
+launcher reports its scie interpreter, unzipped PEX directory and
+`SCIE` / `SCIE_ARGV0`; the test then boots that unzipped PEX with the scie
+interpreter, the launcher's variables and a fresh `PEX_ROOT` and `HOME`,
+so `sys.argv[0]` is the cache path.  They cover `driftc` through a
+symlinked `current` install (compile to IR), `driftc` with only a symlinked
+`SCIE_ARGV0`, `drift author --help`, and, for both tools, the explicit
+refusal when no launcher variable is exported.  All five failed on the
+previous source with `ModuleNotFoundError: No module named 'lang'` and pass
+now.
+
+**Version and ABI.**  `DRIFTC_VERSION` moves 0.36.0 → 0.36.1.  By owner
+ruling this environment fix takes a PATCH bump instead of the default
+MINOR bump for user-visible changes.  `DRIFT_RT_ABI_VERSION` stays 22: no
+compiler, runtime, language or stdlib behaviour changes, and no
+cross-boundary signature, layout, calling convention or ownership
+contract changes.  No downstream migration is required; redeploying the
+toolchain picks up the fix.
+
 ## 2026-08-11 (0.36.0: AddressSanitizer no longer pads the `.drift_build_info` section; ABI 22 unchanged)
 
 **LANGUAGE_BUG (compiler-produced artifact violated the toolchain's own
