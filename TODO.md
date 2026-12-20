@@ -1,8 +1,7 @@
 # TODO
 
-## Open defects (to confirm, then fix)
-- `&Concrete` -> `&Interface` coercion gap: a borrowed concrete value is not accepted where a borrowed interface is expected; the accompanying `[2133]` diagnostic is misleading. Reported downstream (DriftQuery). Needs a minimal repro against the current tree before any fix.
-- `std.io` regular-file APIs block the carrier thread: they still run their syscalls inline instead of on the shared bounded blocking pool, contrary to the stdlib contract that all public IO is safe to call from virtual threads.
+## Open defects
+- `std.io` regular-file APIs block the carrier thread: `open`/`read`/`write` run their syscalls inline (`lang/language_runtime/posix/io_runtime.c`) instead of on the shared bounded blocking pool. `doc/design/drift-stdlib-spec.md` lists this as non-conforming with a tracked follow-up.
 
 ## MVP
 [FFI / ABI]
