@@ -16,6 +16,8 @@
 #include <sys/socket.h>
 #ifdef __linux__
 #include <ucontext.h>
+#include <poll.h>
+#include <sys/stat.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/timerfd.h>
@@ -2922,9 +2924,41 @@ static void drift_reactor_fire_timer(Reactor *r, ReactorTimer *t) {
 #endif
 }
 
+#ifdef __linux__
+/* Revalidate a latched hangup/error on a FIFO (named or anonymous pipe) watch.
+ * Caller holds r->mu and is registering a wait on the live fd `w->fd`.
+ *
+ * pending_hup / pending_err are durable, non-consuming records (I1): on a socket
+ * a hangup or error is terminal for the descriptor, so the latch stays until the
+ * fd is closed.  A FIFO's hangup is not terminal: the read end reports POLLHUP
+ * only while no writer has it open (the write end POLLERR only while no reader
+ * does), and a new peer opening the FIFO ends the condition on the same fd.  A
+ * latch kept past that point makes every wait on the fd return at once while
+ * the I/O still gets EAGAIN, so the waiter retries on its carrier without ever
+ * parking.  Ask the kernel (zero-timeout poll, no events requested: POLLHUP /
+ * POLLERR are always reported) and clear only a latched condition it confirms
+ * absent on this live FIFO.  Sockets and other fds keep the latch unchanged;
+ * pending_read / pending_write are not touched.  If the condition recurs (the
+ * new peer leaves too), epoll delivers a fresh HUP/ERR edge, which latches it
+ * again. */
+static void drift_reactor_revalidate_fifo_terminal(ReactorWatch *w) {
+	if (!w->pending_hup && !w->pending_err) return;
+	struct stat sb;
+	if (fstat(w->fd, &sb) != 0 || !S_ISFIFO(sb.st_mode)) return;
+	struct pollfd p;
+	p.fd = w->fd; p.events = 0; p.revents = 0;
+	int n;
+	do { n = poll(&p, 1, 0); } while (n < 0 && errno == EINTR);
+	if (n < 0 || (p.revents & POLLNVAL)) return;   /* unknown: keep the latch */
+	if (!(p.revents & POLLHUP)) w->pending_hup = 0;
+	if (!(p.revents & POLLERR)) w->pending_err = 0;
+}
+#endif
+
 /* Register one (fd, interest) for an epoch.  Returns 0 on success, else errno.
  * Rolls back its own partial watch/node on epoll_ctl(ADD) / OOM failure so a
- * failed register leaves the reactor exactly as before. */
+ * failed register leaves the reactor exactly as before.  An existing FIFO
+ * watch's latched hangup/error is revalidated first (see above). */
 int64_t drift_reactor_wait_register(uint64_t fd, uint64_t interest,
                                     uint64_t vt, uint64_t epoch) {
 #ifdef __linux__
@@ -2967,6 +3001,7 @@ int64_t drift_reactor_wait_register(uint64_t fd, uint64_t interest,
 		pthread_mutex_unlock(&r->mu);
 		return ENOMEM;
 	}
+	if (!created) drift_reactor_revalidate_fifo_terminal(w);
 	if ((uint32_t)interest & EPOLLIN)  { w->read_vt = vt;  w->read_epoch = epoch; }
 	if ((uint32_t)interest & EPOLLOUT) { w->write_vt = vt; w->write_epoch = epoch; }
 	node->fd = (int)fd; node->dir = (uint8_t)interest; node->closed = 0;
@@ -3023,7 +3058,9 @@ int64_t drift_reactor_wait_collect_pending(uint64_t vt, uint64_t fd, uint64_t in
 	if (((uint32_t)interest & EPOLLOUT) && w->pending_write) { mask |= 2; w->pending_write = 0; }
 	/* HUP/ERR are terminal, fd-level conditions — report NON-consumingly so a
 	 * second waiter (e.g. the write-side VT on the same fd) cannot miss them.
-	 * They are sticky until the fd is closed (forget_fd frees the watch). */
+	 * They are sticky until the fd is closed (forget_fd frees the watch); only
+	 * a FIFO's latch is revalidated, at registration, once a new peer has ended
+	 * the condition (drift_reactor_revalidate_fifo_terminal). */
 	if (w->pending_hup) { mask |= 4; }
 	if (w->pending_err) { mask |= 8; }
 	pthread_mutex_unlock(&r->mu);

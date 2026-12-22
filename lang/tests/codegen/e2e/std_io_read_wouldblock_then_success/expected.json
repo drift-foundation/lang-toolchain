@@ -1,5 +1,5 @@
 {
-  "description": "e2e: std.io read repeated would-block then success",
+  "description": "e2e: std.io reactor-class file reads time out, then succeed once written",
   "exit_code": 0,
   "stdout": "",
   "stderr": ""

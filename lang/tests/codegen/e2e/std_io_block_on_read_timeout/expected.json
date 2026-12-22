@@ -1,5 +1,5 @@
 {
-  "description": "e2e: std.io read timeout returns WouldBlock",
+  "description": "e2e: std.io reactor-class file read past its timeout reports timeout (ETIMEDOUT)",
   "exit_code": 0,
   "stdout": "",
   "stderr": "",

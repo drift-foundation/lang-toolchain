@@ -208,25 +208,24 @@ pub struct FileBuilder {
 /// passes (`"timeout"`).  The program sees a blocking open/read that
 /// waits for the peer, within the timeout.
 ///
-/// **Errors (`IoError.kind`)** for pool-class files and opens:
+/// **Errors (`IoError.kind`)** for every file class (opens, reads,
+/// writes and closes):
 ///   - `"errno"` — the syscall failed (`code` = errno, e.g. ENOENT,
 ///     EACCES, EISDIR; EBADF for a read or write after `close`);
 ///   - `"timeout"` — the timeout passed first (`code` = ETIMEDOUT); the
-///     call returns promptly and the job is abandoned;
+///     call returns promptly and a pool job is abandoned;
 ///   - `"cancelled"` — the calling virtual thread was cancelled
-///     (`code` = ECANCELED); the job is abandoned;
+///     (`code` = ECANCELED); the call returns promptly and a pool job is
+///     abandoned;
 ///   - `"saturated"` — the blocking pool's queue was full, nothing was
 ///     attempted (`code` = EAGAIN); retry later;
 ///   - `"requires_vthread"` — `read`/`write` outside a virtual thread.
-/// Reads and writes on reactor-class files keep the stream kinds: a
-/// timeout is `"errno"` with `IO_ERR_WOULD_BLOCK`.
 ///
 /// **File position after an abandoned operation is unspecified**: an
-/// abandoned `read` or `write` may still run to completion in the pool
-/// and move the file offset.  The timeout applies to each operation
-/// separately; a non-positive timeout means no deadline for pool-class
-/// operations and opens (for reactor-class reads and writes it means
-/// "do not wait").
+/// abandoned pool-class `read` or `write` may still run to completion in
+/// the pool and move the file offset.  The timeout applies to each
+/// operation separately; a non-positive timeout means no deadline, for
+/// every file class.
 ///
 /// **See also:** `FileBuilder`, `configured_input_from_file`, `File`.
 pub struct ConfiguredFile {
@@ -847,6 +846,70 @@ fn _block_on_io(fd: Int, interest: Int, deadline_ms: Int) nothrow -> Void {
 	}
 	thread.reactor_wait_clear(vt);
 	return;
+}
+
+// `_file_wait_io` outcomes.  A negative result is a failed reactor
+// registration (-errno).
+const _FILE_WAIT_RETRY: Int = 0;
+const _FILE_WAIT_TIMEOUT: Int = 1;
+const _FILE_WAIT_CANCELLED: Int = 2;
+
+// Reactor wait for a reactor-class `std.io` file (FIFO, pipe, watchable
+// device) after its I/O returned EAGAIN.  Unlike `_block_on_io` (the stream
+// paths, whose timeout stays `IO_ERR_WOULD_BLOCK`), the outcome is reported:
+// RETRY (the fd may be ready, retry the I/O), TIMEOUT (the deadline passed),
+// CANCELLED (the calling virtual thread was cancelled) or -errno.  A
+// non-positive `deadline_ms` means no deadline.  Same one-entry wait-set loop
+// as `_block_on_io`.
+fn _file_wait_io(fd: Int, interest: Int, deadline_ms: Int) nothrow -> Int {
+	val vt = thread.vt_current();
+	if vt == 0 {
+		return _FILE_WAIT_RETRY;
+	}
+	if thread.vt_is_cancelled() != 0 {
+		return _FILE_WAIT_CANCELLED;
+	}
+	if deadline_ms > 0 and thread.now_ms() >= deadline_ms {
+		return _FILE_WAIT_TIMEOUT;
+	}
+	val epoch = thread.vt_wait_epoch_begin(vt);
+	val st = thread.reactor_wait_register(fd, interest, vt, epoch);
+	if st != 0 {
+		thread.reactor_wait_clear(vt);
+		if st == _ERRNO_ECANCELED {
+			return _FILE_WAIT_CANCELLED;
+		}
+		return 0 - st;
+	}
+	var outcome = 0 - 1;
+	while outcome < 0 {
+		val mask = thread.reactor_wait_collect_pending(vt, fd, interest);
+		if mask != 0 {
+			outcome = _FILE_WAIT_RETRY;
+		} else if thread.vt_is_cancelled() != 0 {
+			outcome = _FILE_WAIT_CANCELLED;
+		} else if deadline_ms > 0 and thread.now_ms() >= deadline_ms {
+			outcome = _FILE_WAIT_TIMEOUT;
+		} else {
+			val rc = thread.reactor_wait_park(vt, deadline_ms);
+			if rc == 2 {
+				outcome = _FILE_WAIT_CANCELLED;
+			}
+		}
+	}
+	thread.reactor_wait_clear(vt);
+	return outcome;
+}
+
+// Map a non-RETRY `_file_wait_io` outcome to the file operation's IoError.
+fn _file_wait_error(w: Int) nothrow -> IoError {
+	if w == _FILE_WAIT_TIMEOUT {
+		return IoError(kind = IO_ERROR_KIND_TIMEOUT, code = _ERRNO_ETIMEDOUT);
+	}
+	if w == _FILE_WAIT_CANCELLED {
+		return IoError(kind = IO_ERROR_KIND_CANCELLED, code = _ERRNO_ECANCELED);
+	}
+	return IoError(kind = IO_ERROR_KIND_ERRNO, code = 0 - w);
 }
 
 // ===== F3 multi-fd readiness: poll_many / wait-set =============================
@@ -1594,7 +1657,7 @@ implement FileBuilder {
 	}
 
 	/// Returns a new `FileBuilder` with the per-operation timeout set
-	/// to `timeout`.
+	/// to `timeout`.  A non-positive timeout means no deadline.
 	///
 	/// **See also:** `FileBuilder.build`, `STREAM_TIMEOUT_DEFAULT_MS`.
 	pub fn timeout(self: &FileBuilder, timeout: conc.Duration) nothrow -> FileBuilder {
@@ -1970,14 +2033,10 @@ fn _file_read(self: &File, buf: &mut Buffer, timeout: conc.Duration) nothrow -> 
 			continue;
 		}
 		if err == IO_EAGAIN {
-			if deadline <= 0 {
-				return core.Result::Err(IoError(kind = IO_ERROR_KIND_ERRNO, code = IO_ERR_WOULD_BLOCK));
+			val w = _file_wait_io(self.fd, 1, deadline);
+			if w != _FILE_WAIT_RETRY {
+				return core.Result::Err(_file_wait_error(w));
 			}
-			val remaining = _remaining_ms(deadline);
-			if remaining <= 0 {
-				return core.Result::Err(IoError(kind = IO_ERROR_KIND_ERRNO, code = IO_ERR_WOULD_BLOCK));
-			}
-			_block_on_io(self.fd, 1, deadline);
 			continue;
 		}
 		return core.Result::Err(IoError(kind = IO_ERROR_KIND_ERRNO, code = err));
@@ -2105,14 +2164,10 @@ fn _file_write(self: &File, buf: &Buffer, timeout: conc.Duration) nothrow -> cor
 			continue;
 		}
 		if err == IO_EAGAIN {
-			if deadline <= 0 {
-				return core.Result::Err(IoError(kind = IO_ERROR_KIND_ERRNO, code = IO_ERR_WOULD_BLOCK));
+			val w = _file_wait_io(self.fd, 4, deadline);
+			if w != _FILE_WAIT_RETRY {
+				return core.Result::Err(_file_wait_error(w));
 			}
-			val remaining = _remaining_ms(deadline);
-			if remaining <= 0 {
-				return core.Result::Err(IoError(kind = IO_ERROR_KIND_ERRNO, code = IO_ERR_WOULD_BLOCK));
-			}
-			_block_on_io(self.fd, 4, deadline);
 			continue;
 		}
 		return core.Result::Err(IoError(kind = IO_ERROR_KIND_ERRNO, code = err));

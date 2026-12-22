@@ -1,25 +1,36 @@
 module m;
 
 import std.concurrent as conc;
+import std.core as core;
 import std.io as io;
 import lang.thread as thread;
 
+// Timeout 0 means no deadline: a read of a reactor-class file (eventfd,
+// counter 0) waits for a late write by another virtual thread and returns its
+// 8-byte counter value instead of failing at once.
 pub fn main() nothrow -> Int {
 	val fd = thread.test_eventfd_create();
 	if fd <= 0 { return 9; }
 	val f = io.file_from_fd(fd);
 	val c = io.configure_file(&f, conc.Duration(millis = 0));
+	var writer = conc.spawn_cb(core.callback0(| | captures(copy fd) nothrow => {
+		match conc.sleep(conc.Duration(millis = 100)) { Ok(_) => { }, Err(_) => { } }
+		thread.test_eventfd_write(fd, 5);
+		return 0;
+	}));
+	val t0 = thread.now_ms();
 	var buf = io.buffer(8);
 	val r = c.read(buf);
+	val waited = thread.now_ms() - t0;
+	val _j = writer.join();
 	match r {
-		Ok(_) => { return 2; },
-		Err(e) => {
-			if e.kind == io.IO_ERROR_KIND_ERRNO {
-				if io.io_is_would_block(e.code) { return 0; }
-				return 3;
-			}
-			return 4;
+		Ok(n) => {
+			if n != 8 { return 2; }
+			if io.buffer_read(&mut buf, 0) != cast<Byte>(5) { return 3; }
+			if waited < 50 { return 4; }
+			return 0;
 		},
-		default => { return 5; }
+		Err(e) => { return 5; },
+		default => { return 6; }
 	}
 }

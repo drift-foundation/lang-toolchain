@@ -1,5 +1,5 @@
 {
-  "description": "e2e: std.io write timeout returns WouldBlock",
+  "description": "e2e: std.io write to a saturated eventfd reports timeout (ETIMEDOUT)",
   "exit_code": 0,
   "stdout": "",
   "stderr": ""

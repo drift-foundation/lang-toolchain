@@ -4,6 +4,8 @@ import std.concurrent as conc;
 import std.io as io;
 import lang.thread as thread;
 
+// A reactor-class file (eventfd, counter 0) read past its 1 ms timeout reports
+// "timeout" with ETIMEDOUT (110).
 pub fn main() nothrow -> Int {
 	val fd = thread.test_eventfd_create();
 	if fd <= 0 { return 9; }
@@ -14,8 +16,8 @@ pub fn main() nothrow -> Int {
 	match r {
 		Ok(_) => { return 2; },
 		Err(e) => {
-			if e.kind == io.IO_ERROR_KIND_ERRNO {
-				if io.io_is_would_block(e.code) { return 0; }
+			if e.kind == io.IO_ERROR_KIND_TIMEOUT {
+				if e.code == 110 { return 0; }
 				return 3;
 			}
 			return 4;

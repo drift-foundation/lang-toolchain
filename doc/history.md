@@ -39,13 +39,28 @@ read and write cases; strict xfail on 0.36.3, passing now).
 - `drift_io_open` and the `lang.thread.io_open` intrinsic are deleted (one
   contract, no shim).  `io_read` / `io_write` / `io_close` stay for the reactor
   paths.
+- Reactor: a wait-set registration on a FIFO (named or anonymous pipe) whose
+  watch holds a latched hangup/error revalidates it with a zero-timeout
+  `poll()` under the reactor lock and clears only a condition the kernel
+  reports absent.  Before, a FIFO whose first writer had left and a second,
+  silent writer had opened kept its hangup latched until the fd was closed:
+  every wait returned at once, the read got EAGAIN again and the virtual
+  thread spun on its carrier until the deadline (forever with timeout 0).
+  Sockets keep the durable hangup/error record unchanged; internal, no ABI
+  change.
 
 **User-visible changes.**
-- Pool-class files report `"timeout"` (ETIMEDOUT), `"cancelled"` (ECANCELED)
-  and `"saturated"` (EAGAIN) from open/read/write/close, `"errno"` for syscall
-  failures.  A non-positive file timeout means no deadline for these
-  operations.  Reactor-class reads and writes keep the stream kinds
-  (`"errno"` / `IO_ERR_WOULD_BLOCK` on timeout).
+- Every file operation (open/read/write/close), whatever the file's class,
+  reports a passed deadline as `"timeout"` (ETIMEDOUT) and a cancelled virtual
+  thread as `"cancelled"` (ECANCELED); pool-class operations also report
+  `"saturated"` (EAGAIN); syscall failures are `"errno"`.  A non-positive file
+  timeout means no deadline for every file class.  Before, reactor-class reads
+  and writes (FIFOs, pipes, watchable devices) reported a timeout as `"errno"`
+  / `IO_ERR_WOULD_BLOCK`, a non-positive timeout meant "do not wait", and a
+  cancelled virtual thread retried the I/O on its carrier until the deadline.
+  They now wait through a file-specific reactor wait; the stream paths
+  (`input_read`, `output_write` and their configured forms) keep
+  `"errno"` / `IO_ERR_WOULD_BLOCK` on timeout.
 - Read or write after `close` returns `"errno"` EBADF without a syscall; a file
   counts as closed from the `close` call on (except after `"saturated"`), and
   `close` no longer retries on EINTR.
@@ -72,7 +87,18 @@ cancellation, saturation with a worker-entry barrier and recovery, abandon
 safety across fd reuse, `read_to_string` carrier safety, valgrind variants)
 and `test_std_io_fifo.py` (late writer, writer came and left, writer wrote and
 left, write end waits for a reader, write end times out with 80 waiters while
-`read_dir` is not saturated).  Test-only hooks: `DRIFT_IO_TEST_STALL_MS` /
+`read_dir` is not saturated).  New `test_std_io_reactor_file_kinds.py`
+(single carrier, FIFO and inherited pipe: read and full-write timeouts report
+`"timeout"`, a cancelled read reports `"cancelled"` promptly, timeout 0 waits
+for a late writer, a FIFO reopened by a silent second writer after its first
+writer left parks instead of spinning (deadline, timeout 0 with late data,
+timeout 0 cancelled), and `ConfiguredInputStream.read` on a pipe still reports
+`IO_ERR_WOULD_BLOCK`).  The codegen e2e fixtures that read or write an eventfd
+through `io.file_from_fd` (`std_io_block_on_read_timeout`,
+`std_io_block_on_write_timeout`, `std_io_read_wouldblock_then_success`,
+`std_io_nonblocking_wouldblock`) now expect `"timeout"` (ETIMEDOUT); the write
+case does a real 8-byte write to a saturated eventfd, and the timeout-0 case
+waits for a late write by another virtual thread.  Test-only hooks: `DRIFT_IO_TEST_STALL_MS` /
 `DRIFT_IO_TEST_STALL_OPS` (stall pooled file ops) and
 `lang.thread.fs_test_file_op_entries` (worker-entry counter).  The codegen e2e
 fixture `std_io_buffer_set_len_clobbers_read_data`, which called
