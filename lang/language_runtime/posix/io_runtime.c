@@ -13,20 +13,6 @@
 
 static int drift_set_nonblocking(int fd);
 
-int64_t drift_io_open(DriftString path_in, int64_t flags, int64_t mode) {
-	/* `path_in` arrives with a transferred refcount: the Drift caller
-	 * `_file_open` does `drift_string_retain(path)` before this call,
-	 * so we own that stake.  DRIFT_OWNED_STRING auto-releases at
-	 * scope exit -- see lang/language_runtime/string_runtime.h. */
-	DRIFT_OWNED_STRING DriftString path = path_in;
-	char *cstr = drift_string_to_cstr(path);
-	int fd = open(cstr, (int)flags, (mode_t)mode);
-	int err = errno;
-	free(cstr);
-	errno = err;
-	return (int64_t)fd;
-}
-
 extern void drift_reactor_forget_fd(int fd);
 
 int64_t drift_io_close(int64_t fd) {

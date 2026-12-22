@@ -147,10 +147,17 @@ pub const IO_ERROR_KIND_TOO_LARGE: String = "too-large";
 /// a `File` directly from a raw fd is available via `file_from_fd` but
 /// is gated to test builds only.
 ///
+/// The file's class is decided once, when it is opened: regular files,
+/// block devices, directories and character devices the reactor cannot
+/// watch use the runtime's shared blocking pool; pipes, sockets, FIFOs
+/// and character devices the reactor can watch are nonblocking and use
+/// the reactor.  See `ConfiguredFile` for what each means for callers.
+///
 /// **See also:** `ConfiguredFile`, `file_builder`, `file_from_fd`.
 pub struct File {
 	fd: Int,
-	closed: core.Cell<Bool>
+	closed: core.Cell<Bool>,
+	io_class: Int
 }
 
 /// Lazy builder for a `ConfiguredFile`.
@@ -179,6 +186,47 @@ pub struct FileBuilder {
 /// to wrap it in a `ConfiguredInputStream` for line-based reads.  The
 /// underlying file descriptor is closed when the inner `File` is
 /// dropped.
+///
+/// **Never blocks a carrier.**  For a regular file, block device or
+/// character device the reactor cannot watch, the open
+/// (`FileBuilder.build`) and every `read`, `write` and `close` is ONE job
+/// on the runtime's shared bounded blocking pool (4 workers, 64 queued
+/// jobs, shared with `std.fs.read_dir` and DNS) while the calling
+/// virtual thread parks.  The job owns its buffer and its own duplicate
+/// of the descriptor, so an operation abandoned on timeout or
+/// cancellation never touches the caller's `Buffer` (which may be
+/// dropped or reused at once) or a file that later reuses the
+/// descriptor number.  Pipes, sockets and character devices the reactor
+/// can watch are nonblocking and park on the reactor instead.
+///
+/// **FIFOs (Linux).**  Opening a FIFO never occupies a pool worker: it
+/// is opened nonblocking on the calling virtual thread.  A read end opens
+/// at once and its reads wait for a writer: a read returns `Ok(0)` only
+/// at a real end of file (a writer came and left), never merely because
+/// no writer has opened yet.  A write end with no reader waits (timed
+/// parks, 10 ms growing to 100 ms) until a reader opens or the timeout
+/// passes (`"timeout"`).  The program sees a blocking open/read that
+/// waits for the peer, within the timeout.
+///
+/// **Errors (`IoError.kind`)** for pool-class files and opens:
+///   - `"errno"` — the syscall failed (`code` = errno, e.g. ENOENT,
+///     EACCES, EISDIR; EBADF for a read or write after `close`);
+///   - `"timeout"` — the timeout passed first (`code` = ETIMEDOUT); the
+///     call returns promptly and the job is abandoned;
+///   - `"cancelled"` — the calling virtual thread was cancelled
+///     (`code` = ECANCELED); the job is abandoned;
+///   - `"saturated"` — the blocking pool's queue was full, nothing was
+///     attempted (`code` = EAGAIN); retry later;
+///   - `"requires_vthread"` — `read`/`write` outside a virtual thread.
+/// Reads and writes on reactor-class files keep the stream kinds: a
+/// timeout is `"errno"` with `IO_ERR_WOULD_BLOCK`.
+///
+/// **File position after an abandoned operation is unspecified**: an
+/// abandoned `read` or `write` may still run to completion in the pool
+/// and move the file offset.  The timeout applies to each operation
+/// separately; a non-positive timeout means no deadline for pool-class
+/// operations and opens (for reactor-class reads and writes it means
+/// "do not wait").
 ///
 /// **See also:** `FileBuilder`, `configured_input_from_file`, `File`.
 pub struct ConfiguredFile {
@@ -360,7 +408,16 @@ struct FileOpenOptions {
 /// **See also:** `file_builder`, `File`.
 @test_build_only
 pub fn file_from_fd(fd: Int) nothrow -> File {
-	return File(fd = fd, closed = core.cell(false));
+	// Classify the fd as `FileBuilder.build` does (inline fstat, no syscall
+	// that waits on the filesystem): regular files go to the blocking pool, fds
+	// the reactor can watch to the nonblocking reactor path.
+	var io_class = _FILE_CLASS_POOL;
+	val h = thread.fs_file_op(_FOP_CLASSIFY, fd, "", _null_byte_ptr(), 0, 0, 0, 0);
+	if h >= 1 {
+		io_class = thread.fs_result_class(h);
+		val _ = thread.fs_result_free(h);
+	}
+	return File(fd = fd, closed = core.cell(false), io_class = io_class);
 }
 
 /// Test-only constructor that wraps a `ConfiguredFile` in a
@@ -752,8 +809,6 @@ fn _remaining_ms(deadline_ms: Int) nothrow -> Int {
 	return deadline_ms - now;
 }
 
-const MAIN_THREAD_IO_POLL_QUANTUM_MS: Int = 10;
-
 fn _block_on_io(fd: Int, interest: Int, deadline_ms: Int) nothrow -> Void {
 	if deadline_ms <= 0 {
 		return;
@@ -1016,17 +1071,6 @@ pub fn poll_many(entries: &Array<PollEntry>, timeout: conc.Duration) nothrow -> 
 	return core.Result::Ok(move ready);
 }
 
-fn _park_main_thread_io(remaining: Int) nothrow -> Void {
-	if remaining <= 0 {
-		return;
-	}
-	var slice = remaining;
-	if slice > MAIN_THREAD_IO_POLL_QUANTUM_MS {
-		slice = MAIN_THREAD_IO_POLL_QUANTUM_MS;
-	}
-	thread.vt_park_until(slice);
-}
-
 /// Allocates a new owned `Buffer` with the given byte capacity.
 ///
 /// The buffer's `len` is initialized to zero; populate it via the
@@ -1220,6 +1264,83 @@ pub fn buffer_write_string(self: &mut Buffer, s: &String) nothrow -> Void {
 	self.len = self.len + n;
 }
 
+// ===== std.io file operations ===============================================
+//
+// Files are driven one of two ways, decided once when the file is opened
+// (`File.io_class`):
+//   * pool class — regular files, block devices, directories and character
+//     devices the reactor cannot watch: every open/read/write/close is ONE job
+//     on the runtime's shared bounded blocking pool while the calling virtual
+//     thread parks (`thread.fs_file_op`), so a stalled filesystem never blocks a
+//     carrier.  The job owns its buffers and a dup of the fd.
+//   * reactor / FIFO class (Linux) — pipes, sockets, FIFOs and character
+//     devices the reactor can watch: the fd is nonblocking and read/write park
+//     on the reactor.
+
+// `thread.fs_file_op` operation codes (must match DRIFT_FOP_* in
+// lang/language_runtime/posix/fs_runtime.c).
+const _FOP_OPEN: Int = 1;
+const _FOP_READ: Int = 2;
+const _FOP_WRITE: Int = 3;
+const _FOP_CLOSE: Int = 4;
+const _FOP_FIFO_OPEN: Int = 5;
+const _FOP_FIFO_PROBE: Int = 6;
+const _FOP_CLASSIFY: Int = 7;
+
+// File classes (DRIFT_FILE_CLASS_*).
+const _FILE_CLASS_POOL: Int = 0;
+const _FILE_CLASS_FIFO: Int = 2;
+
+// FIFO_PROBE readiness bits.
+const _FIFO_PROBE_IN: Int = 1;
+
+// Result status / negative sentinels (same contract as `fs_read_dir`).
+const _FOP_STATUS_ERRNO: Int = 1;
+const _FOP_RC_ENOMEM: Int = -1;
+const _FOP_RC_SATURATED: Int = -2;
+const _FOP_RC_TIMEDOUT: Int = -4;
+const _FOP_RC_CANCELLED: Int = -5;
+
+// Linux errno labels carried in IoError.code.
+const _ERRNO_EBADF: Int = 9;
+const _ERRNO_ENXIO: Int = 6;
+const _ERRNO_ENOMEM: Int = 12;
+const _ERRNO_ETIMEDOUT: Int = 110;
+const _ERRNO_ECANCELED: Int = 125;
+
+// Retry pacing for a FIFO write end waiting for a reader.
+const _FIFO_OPEN_RETRY_MIN_MS: Int = 10;
+const _FIFO_OPEN_RETRY_MAX_MS: Int = 100;
+
+fn _null_byte_ptr() nothrow -> mem.Ptr<Byte> {
+	var drained = mem.rawbuffer_empty<type Byte>();
+	return mem.rawbuffer_ptr<type Byte>(drained);
+}
+
+// Run one file operation and return its result handle (status ok), or the
+// mapped IoError.  The handle must be released with `fs_result_free`.
+fn _file_op(op: Int, fd: Int, path: String, buf: mem.Ptr<Byte>, len: Int, flags: Int, mode: Int, deadline: Int) nothrow -> core.Result<Int, IoError> {
+	val h = thread.fs_file_op(op, fd, path, buf, len, flags, mode, deadline);
+	if h == _FOP_RC_ENOMEM {
+		return core.Result::Err(IoError(kind = IO_ERROR_KIND_ERRNO, code = _ERRNO_ENOMEM));
+	}
+	if h == _FOP_RC_SATURATED {
+		return core.Result::Err(IoError(kind = IO_ERROR_KIND_SATURATED, code = IO_EAGAIN));
+	}
+	if h == _FOP_RC_TIMEDOUT {
+		return core.Result::Err(IoError(kind = IO_ERROR_KIND_TIMEOUT, code = _ERRNO_ETIMEDOUT));
+	}
+	if h == _FOP_RC_CANCELLED {
+		return core.Result::Err(IoError(kind = IO_ERROR_KIND_CANCELLED, code = _ERRNO_ECANCELED));
+	}
+	if thread.fs_result_status(h) == _FOP_STATUS_ERRNO {
+		val e = thread.fs_result_errno(h);
+		val _ = thread.fs_result_free(h);
+		return core.Result::Err(IoError(kind = IO_ERROR_KIND_ERRNO, code = e));
+	}
+	return core.Result::Ok(h);
+}
+
 fn _file_open(path: String, opts: &FileOpenOptions, timeout: conc.Duration) nothrow -> core.Result<File, IoError> {
 	var flags = FILE_READ_ONLY;
 	val deadline = _deadline_from_timeout(timeout);
@@ -1241,27 +1362,70 @@ fn _file_open(path: String, opts: &FileOpenOptions, timeout: conc.Duration) noth
 	if opts.append {
 		flags = flags + FILE_APPEND;
 	}
-	while true {
-		val fd = thread.io_open(path, cast<Int>(flags), opts.mode);
-		if fd >= 0 {
-			return core.Result::Ok(File(fd = fd, closed = core.cell(false)));
-		}
-		val err = thread.io_errno();
-		if err == IO_EINTR {
-			continue;
-		}
-		if err == IO_EAGAIN {
-			if deadline <= 0 {
-				return core.Result::Err(IoError(kind = IO_ERROR_KIND_ERRNO, code = IO_ERR_WOULD_BLOCK));
+	val opened = _file_op(_FOP_OPEN, -1, path, _null_byte_ptr(), 0, cast<Int>(flags), opts.mode, deadline);
+	match opened {
+		Ok(h) => {
+			val fd = thread.fs_result_value(h);
+			val io_class = thread.fs_result_class(h);
+			val _ = thread.fs_result_free(h);
+			if io_class == _FILE_CLASS_FIFO and fd < 0 {
+				return _fifo_open(path, cast<Int>(flags), opts.mode, deadline);
 			}
+			return core.Result::Ok(File(fd = fd, closed = core.cell(false), io_class = io_class));
+		},
+		Err(e) => {
+			return core.Result::Err(e);
+		},
+		default => {
+			return core.Result::Err(IoError(kind = IO_ERROR_KIND_ERRNO, code = -1));
+		}
+	}
+}
+
+// Open a FIFO nonblocking on the calling virtual thread (Linux; the pool open
+// job reported the path as a FIFO without opening it, so no pool worker ever
+// waits for a FIFO peer).  A read end opens at once (its reads wait for a
+// writer).  A write end with no reader fails with ENXIO: retry with timed parks
+// (10 ms growing to 100 ms) until a reader opens or the deadline passes.
+fn _fifo_open(path: String, flags: Int, mode: Int, deadline: Int) nothrow -> core.Result<File, IoError> {
+	var slice = _FIFO_OPEN_RETRY_MIN_MS;
+	while true {
+		val opened = _file_op(_FOP_FIFO_OPEN, -1, path, _null_byte_ptr(), 0, flags, mode, 0);
+		match opened {
+			Ok(h) => {
+				val fd = thread.fs_result_value(h);
+				val io_class = thread.fs_result_class(h);
+				val _ = thread.fs_result_free(h);
+				return core.Result::Ok(File(fd = fd, closed = core.cell(false), io_class = io_class));
+			},
+			Err(e) => {
+				if e.kind != IO_ERROR_KIND_ERRNO or e.code != _ERRNO_ENXIO {
+					return core.Result::Err(e);
+				}
+			},
+			default => {
+				return core.Result::Err(IoError(kind = IO_ERROR_KIND_ERRNO, code = -1));
+			}
+		}
+		// No reader yet.
+		if thread.vt_is_cancelled() != 0 {
+			return core.Result::Err(IoError(kind = IO_ERROR_KIND_CANCELLED, code = _ERRNO_ECANCELED));
+		}
+		var wait = slice;
+		if deadline > 0 {
 			val remaining = _remaining_ms(deadline);
 			if remaining <= 0 {
-				return core.Result::Err(IoError(kind = IO_ERROR_KIND_ERRNO, code = IO_ERR_WOULD_BLOCK));
+				return core.Result::Err(IoError(kind = IO_ERROR_KIND_TIMEOUT, code = _ERRNO_ETIMEDOUT));
 			}
-			_park_main_thread_io(remaining);
-			continue;
+			if wait > remaining {
+				wait = remaining;
+			}
 		}
-		return core.Result::Err(IoError(kind = IO_ERROR_KIND_ERRNO, code = err));
+		match conc.sleep(conc.Duration(millis = wait)) { Ok(_) => { }, Err(_e) => { } }
+		slice = slice * 2;
+		if slice > _FIFO_OPEN_RETRY_MAX_MS {
+			slice = _FIFO_OPEN_RETRY_MAX_MS;
+		}
 	}
 	return core.Result::Err(IoError(kind = IO_ERROR_KIND_ERRNO, code = -1));
 }
@@ -1270,31 +1434,39 @@ fn _file_close(self: &File, timeout: conc.Duration) nothrow -> core.Result<Void,
 	if self.closed.get() {
 		return core.Result::Ok(core.void_value());
 	}
-	val deadline = _deadline_from_timeout(timeout);
-	while true {
-		val r = thread.io_close(self.fd);
-		if r >= 0 {
-			self.closed.set(true);
-			return core.Result::Ok(core.void_value());
-		}
-		val err = thread.io_errno();
-		if err == IO_EINTR {
-			continue;
-		}
-		if err == IO_EAGAIN {
-			if deadline <= 0 {
-				return core.Result::Err(IoError(kind = IO_ERROR_KIND_ERRNO, code = IO_ERR_WOULD_BLOCK));
+	// Closed from here on, whatever the outcome (the fd number may be reused
+	// as soon as the close runs), except when nothing was attempted.
+	self.closed.set(true);
+	if self.io_class == _FILE_CLASS_POOL {
+		val r = _file_op(_FOP_CLOSE, self.fd, "", _null_byte_ptr(), 0, 0, 0, _deadline_from_timeout(timeout));
+		match r {
+			Ok(h) => {
+				val _ = thread.fs_result_free(h);
+				return core.Result::Ok(core.void_value());
+			},
+			Err(e) => {
+				if e.kind == IO_ERROR_KIND_SATURATED {
+					self.closed.set(false);
+				}
+				return core.Result::Err(e);
+			},
+			default => {
+				return core.Result::Err(IoError(kind = IO_ERROR_KIND_ERRNO, code = -1));
 			}
-			val remaining = _remaining_ms(deadline);
-			if remaining <= 0 {
-				return core.Result::Err(IoError(kind = IO_ERROR_KIND_ERRNO, code = IO_ERR_WOULD_BLOCK));
-			}
-			_park_main_thread_io(remaining);
-			continue;
 		}
-		return core.Result::Err(IoError(kind = IO_ERROR_KIND_ERRNO, code = err));
 	}
-	return core.Result::Err(IoError(kind = IO_ERROR_KIND_ERRNO, code = -1));
+	// Reactor / FIFO class: close() of a pipe, socket or watchable device does
+	// not wait on a filesystem.  On Linux close() releases the fd even on
+	// EINTR, so it is never retried.
+	val r = thread.io_close(self.fd);
+	if r >= 0 {
+		return core.Result::Ok(core.void_value());
+	}
+	val err = thread.io_errno();
+	if err == IO_EINTR {
+		return core.Result::Ok(core.void_value());
+	}
+	return core.Result::Err(IoError(kind = IO_ERROR_KIND_ERRNO, code = err));
 }
 
 /// Pairs an open `File` with a per-operation timeout, producing a
@@ -1308,7 +1480,7 @@ fn _file_close(self: &File, timeout: conc.Duration) nothrow -> core.Result<Void,
 ///
 /// **See also:** `ConfiguredFile`, `FileBuilder.build`.
 pub fn configure_file(self: &File, timeout: conc.Duration) nothrow -> ConfiguredFile {
-	return ConfiguredFile(inner = File(fd = self.fd, closed = self.closed), timeout = timeout);
+	return ConfiguredFile(inner = File(fd = self.fd, closed = self.closed, io_class = self.io_class), timeout = timeout);
 }
 
 implement InputStreamBuilder {
@@ -1435,10 +1607,17 @@ implement FileBuilder {
 	/// opened here.  All preceding configurator calls only affect the
 	/// in-memory builder; no system calls are made until `.build`.
 	///
+	/// The open runs as one job on the runtime's shared blocking pool
+	/// while the calling virtual thread parks (bounded by the configured
+	/// timeout); a FIFO is then opened nonblocking without holding a pool
+	/// worker.  See `ConfiguredFile` for the class of the opened file,
+	/// the FIFO behaviour and the error kinds.
+	///
 	/// **Returns:** `Ok(ConfiguredFile)` carrying an open file
 	/// descriptor and the configured timeout.  `Err(IoError)` if the
-	/// kernel rejects the open call (for example, `Errno(2)` for "no
-	/// such file" or `Errno(13)` for "permission denied").
+	/// kernel rejects the open call (kind `"errno"`, for example code 2
+	/// for "no such file" or 13 for "permission denied"), or kind
+	/// `"timeout"`, `"cancelled"` or `"saturated"`.
 	///
 	/// **See also:** `FileBuilder`, `ConfiguredFile`, `IoError`.
 	///
@@ -1665,9 +1844,12 @@ implement ConfiguredOutputStream {
 implement ConfiguredFile {
 	/// Reads up to `buf.cap` bytes from the file into `buf`.
 	///
-	/// On success, sets `buf.len` to the number of bytes read.  Uses
-	/// the timeout bound at construction time.  Must be called from a
-	/// virtual thread.
+	/// On success, sets `buf.len` to the number of bytes read (`0` at end
+	/// of file).  Uses the timeout bound at construction time.  Must be
+	/// called from a virtual thread.  One `read(2)` per call: for a
+	/// pool-class file it runs as one blocking-pool job into a job-owned
+	/// buffer that is copied into `buf` on completion; an abandoned read
+	/// never writes `buf`, and leaves the file position unspecified.
 	///
 	/// **Parameters:**
 	/// - `buf` — destination buffer.
@@ -1682,7 +1864,12 @@ implement ConfiguredFile {
 	/// Writes `buf.len` bytes from `buf` to the file.
 	///
 	/// Uses the timeout bound at construction time.  Must be called
-	/// from a virtual thread.
+	/// from a virtual thread.  One `write(2)` per call, which may be
+	/// partial (`Ok(n)` with `n < buf.len`).  For a pool-class file the
+	/// bytes are copied into the job when it is submitted, so `buf` may be
+	/// dropped or reused as soon as the call returns; an abandoned write
+	/// may still complete in the pool, so the file position and contents
+	/// after a timeout or cancellation are unspecified.
 	///
 	/// **Parameters:**
 	/// - `buf` — source buffer.
@@ -1698,7 +1885,12 @@ implement ConfiguredFile {
 	///
 	/// Idempotent: returns `Ok(void)` if the file is already closed.
 	/// The `Buffer` destructor does NOT close the fd; closing must be
-	/// done explicitly.
+	/// done explicitly.  For a pool-class file the close is one
+	/// blocking-pool job (a close can flush to a networked filesystem).
+	/// The file counts as closed from the call on, whatever the outcome
+	/// (a timed-out close still completes in the pool), except after
+	/// `"saturated"`, when nothing was attempted and `close` may be
+	/// called again.
 	///
 	/// **Returns:** `Ok(void)` on success; `Err(IoError)` on close
 	/// failure.
@@ -1711,17 +1903,69 @@ fn _file_read(self: &File, buf: &mut Buffer, timeout: conc.Duration) nothrow -> 
 	if thread.vt_current() == 0 {
 		return core.Result::Err(IoError(kind = IO_ERROR_KIND_REQUIRES_VTHREAD, code = -2));
 	}
+	if self.closed.get() {
+		return core.Result::Err(IoError(kind = IO_ERROR_KIND_ERRNO, code = _ERRNO_EBADF));
+	}
 	val ptr = mem.rawbuffer_ptr<type Byte>(buf.buf);
 	val len = buf.cap;
 	val deadline = _deadline_from_timeout(timeout);
+	if self.io_class == _FILE_CLASS_POOL {
+		// One pool job; the data lands in the job's buffer and is copied here
+		// only on completion, so an abandoned read never touches `buf`.
+		val r = _file_op(_FOP_READ, self.fd, "", _null_byte_ptr(), len, 0, 0, deadline);
+		match r {
+			Ok(h) => {
+				val n = thread.fs_result_value(h);
+				val _copied = thread.fs_result_copy_into(h, ptr, len);
+				val _ = thread.fs_result_free(h);
+				buf.len = n;
+				return core.Result::Ok(n);
+			},
+			Err(e) => {
+				return core.Result::Err(e);
+			},
+			default => {
+				return core.Result::Err(IoError(kind = IO_ERROR_KIND_ERRNO, code = -1));
+			}
+		}
+	}
 	while true {
 		val n = thread.io_read(self.fd, ptr, len);
-		if n >= 0 {
+		var no_writer_yet = false;
+		if n == 0 and self.io_class == _FILE_CLASS_FIFO {
+			// A nonblocking FIFO read end returns 0 both at a real end of file
+			// and while no writer has opened yet.  POLLHUP (a writer came and
+			// left) or POLLIN (data raced in) means a real read result; no
+			// event means no writer yet: wait on the reactor like EAGAIN.
+			val probe = _file_op(_FOP_FIFO_PROBE, self.fd, "", _null_byte_ptr(), 0, 0, 0, 0);
+			match probe {
+				Ok(h) => {
+					val mask = thread.fs_result_value(h);
+					val _ = thread.fs_result_free(h);
+					if mask % 2 == _FIFO_PROBE_IN {
+						continue;
+					}
+					if mask == 0 {
+						no_writer_yet = true;
+					}
+				},
+				Err(e) => {
+					return core.Result::Err(e);
+				},
+				default => {
+					return core.Result::Err(IoError(kind = IO_ERROR_KIND_ERRNO, code = -1));
+				}
+			}
+		}
+		if n >= 0 and not no_writer_yet {
 			buf.len = n;
 			thread.reactor_io_charge(self.fd, 1, n);
 			return core.Result::Ok(n);
 		}
-		val err = thread.io_errno();
+		var err = IO_EAGAIN;
+		if not no_writer_yet {
+			err = thread.io_errno();
+		}
 		if err == IO_EINTR {
 			continue;
 		}
@@ -1826,9 +2070,30 @@ fn _file_write(self: &File, buf: &Buffer, timeout: conc.Duration) nothrow -> cor
 	if thread.vt_current() == 0 {
 		return core.Result::Err(IoError(kind = IO_ERROR_KIND_REQUIRES_VTHREAD, code = -2));
 	}
+	if self.closed.get() {
+		return core.Result::Err(IoError(kind = IO_ERROR_KIND_ERRNO, code = _ERRNO_EBADF));
+	}
 	val ptr = mem.rawbuffer_ptr<type Byte>(buf.buf);
 	val len = buf.len;
 	val deadline = _deadline_from_timeout(timeout);
+	if self.io_class == _FILE_CLASS_POOL {
+		// One pool job; the bytes are copied into the job at submit, so `buf`
+		// may be dropped or reused as soon as this returns (even abandoned).
+		val r = _file_op(_FOP_WRITE, self.fd, "", ptr, len, 0, 0, deadline);
+		match r {
+			Ok(h) => {
+				val n = thread.fs_result_value(h);
+				val _ = thread.fs_result_free(h);
+				return core.Result::Ok(n);
+			},
+			Err(e) => {
+				return core.Result::Err(e);
+			},
+			default => {
+				return core.Result::Err(IoError(kind = IO_ERROR_KIND_ERRNO, code = -1));
+			}
+		}
+	}
 	while true {
 		val n = thread.io_write(self.fd, ptr, len);
 		if n >= 0 {

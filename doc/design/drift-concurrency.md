@@ -397,7 +397,10 @@ interest, deadline_ms)` is the internal helper:
 - the reactor **unparks** the VT when the fd is ready (or the deadline elapses).
 
 This keeps the implementation VT‑friendly while preserving a synchronous API
-surface. Used by `std.net` (TCP/UDP) and the socket paths of `std.io`.
+surface. Used by `std.net` (TCP/UDP), the socket paths of `std.io`, and `std.io` files that
+are pipes, sockets or character devices the reactor can watch. On Linux a FIFO is opened nonblocking: a
+read end with no writer yet parks on the reactor until a writer arrives, and a
+write end with no reader retries with timed parks until one opens.
 
 #### 2. Non-pollable operations — bounded blocking-pool job + parked VT
 
@@ -431,11 +434,13 @@ that an abandoned operation is memory-safe: the job owns its arguments and resul
 stake; last release frees) guarantees no use-after-free or double-free in the
 narrow window where the worker completes exactly as the deadline fires.
 
-The two consumers of this pool today are `getaddrinfo` (DNS resolve, behind
-`std.net` connect-by-hostname) and `std.fs.read_dir`. They share one pool; per-
-category fairness is a known limitation (a directory stall can delay DNS and vice
-versa) tracked for a future slice. User code calls the synchronous-looking API
-with an explicit deadline; the boundary keeps it VT-safe.
+The consumers of this pool today are `getaddrinfo` (DNS resolve, behind
+`std.net` connect-by-hostname), `std.fs.read_dir`, and `std.io` file operations on
+regular files, block devices and character devices the reactor cannot watch (open,
+read, write and close, one job each). They share one pool; per-category fairness is a known limitation (a file or
+directory stall can delay DNS and vice versa) tracked for a future slice. User code
+calls the synchronous-looking API with an explicit deadline; the boundary keeps it
+VT-safe.
 
 ## Blocking FFI from virtual threads
 

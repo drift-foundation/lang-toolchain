@@ -1721,7 +1721,6 @@ class LlvmModuleBuilder:
 					f"declare {self._llty(DRIFT_INT_TYPE)} @drift_reactor_stale_epoch_drops_get()",
 					f"declare {self._llty(DRIFT_INT_TYPE)} @drift_reactor_close_unparks_get()",
 					f"declare {self._llty(DRIFT_INT_TYPE)} @drift_reactor_park_blocks_get()",
-					f"declare {self._llty(DRIFT_INT_TYPE)} @drift_io_open({DRIFT_STRING_TYPE}, {self._llty(DRIFT_INT_TYPE)}, {self._llty(DRIFT_INT_TYPE)})",
 					f"declare {self._llty(DRIFT_INT_TYPE)} @drift_io_close({self._llty(DRIFT_INT_TYPE)})",
 					f"declare {self._llty(DRIFT_INT_TYPE)} @drift_io_read({self._llty(DRIFT_INT_TYPE)}, ptr, {self._llty(DRIFT_INT_TYPE)})",
 					f"declare {self._llty(DRIFT_INT_TYPE)} @drift_io_write({self._llty(DRIFT_INT_TYPE)}, ptr, {self._llty(DRIFT_INT_TYPE)})",
@@ -1736,6 +1735,11 @@ class LlvmModuleBuilder:
 					f"declare {self._llty(DRIFT_INT_TYPE)} @drift_fs_result_kind({self._llty(DRIFT_INT_TYPE)}, {self._llty(DRIFT_INT_TYPE)})",
 					f"declare {self._llty(DRIFT_INT_TYPE)} @drift_fs_result_free({self._llty(DRIFT_INT_TYPE)})",
 					f"declare {self._llty(DRIFT_INT_TYPE)} @drift_fs_test_walk_entries()",
+					f"declare {self._llty(DRIFT_INT_TYPE)} @drift_fs_file_op({self._llty(DRIFT_INT_TYPE)}, {self._llty(DRIFT_INT_TYPE)}, {DRIFT_STRING_TYPE}, ptr, {self._llty(DRIFT_INT_TYPE)}, {self._llty(DRIFT_INT_TYPE)}, {self._llty(DRIFT_INT_TYPE)}, {self._llty(DRIFT_INT_TYPE)})",
+					f"declare {self._llty(DRIFT_INT_TYPE)} @drift_fs_result_value({self._llty(DRIFT_INT_TYPE)})",
+					f"declare {self._llty(DRIFT_INT_TYPE)} @drift_fs_result_class({self._llty(DRIFT_INT_TYPE)})",
+					f"declare {self._llty(DRIFT_INT_TYPE)} @drift_fs_result_copy_into({self._llty(DRIFT_INT_TYPE)}, ptr, {self._llty(DRIFT_INT_TYPE)})",
+					f"declare {self._llty(DRIFT_INT_TYPE)} @drift_fs_test_file_op_entries()",
 					f"declare {self._llty(DRIFT_INT_TYPE)} @drift_vt_test_direct_resume_claims()",
 					f"declare ptr @drift_runtime_global_registry_ptr()",
 					f"declare ptr @drift_runtime_thread_registry_ptr()",
@@ -5198,24 +5202,6 @@ class _FuncBuilder:
 				elif dest:
 					raise NotImplementedError("LLVM codegen v1: test_timerfd_set returns Void; result cannot be captured")
 				return
-			if instr.fn_id.name == "io_open":
-				if len(instr.args) != 3:
-					raise NotImplementedError(f"LLVM codegen v1: io_open expects 3 args, got {len(instr.args)}")
-				if dest is None:
-					raise NotImplementedError("LLVM codegen v1: io_open result must be captured")
-				path_val = self._map_value(instr.args[0])
-				flags_val = self._map_value(instr.args[1])
-				mode_val = self._map_value(instr.args[2])
-				self.module.needs_thread_runtime = True
-				_io_call = f"call {self._llty(DRIFT_INT_TYPE)} @drift_io_open({DRIFT_STRING_TYPE} {path_val}, {self._llty(DRIFT_INT_TYPE)} {flags_val}, {self._llty(DRIFT_INT_TYPE)} {mode_val})"
-				if instr.can_throw:
-					raw = self._fresh("ioo_raw")
-					self.lines.append(f"  {raw} = {_io_call}")
-					self._wrap_ok_fnresult(raw, DRIFT_INT_TYPE, dest, hint="ioo_ok")
-				else:
-					self.lines.append(f"  {dest} = {_io_call}")
-					self.value_types[dest] = DRIFT_INT_TYPE
-				return
 			if instr.fn_id.name == "io_close":
 				if len(instr.args) != 1:
 					raise NotImplementedError(f"LLVM codegen v1: io_close expects 1 arg, got {len(instr.args)}")
@@ -5821,6 +5807,48 @@ class _FuncBuilder:
 				)
 				self.value_types[dest] = DRIFT_INT_TYPE
 				return
+			if instr.fn_id.name == "fs_file_op":
+				if len(instr.args) != 8:
+					raise NotImplementedError(f"LLVM codegen v1: fs_file_op expects 8 args, got {len(instr.args)}")
+				if dest is None:
+					raise NotImplementedError("LLVM codegen v1: fs_file_op result must be captured")
+				op_val = self._map_value(instr.args[0])
+				fd_val = self._map_value(instr.args[1])
+				path_val = self._map_value(instr.args[2])
+				buf_val = self._map_value(instr.args[3])
+				len_val = self._map_value(instr.args[4])
+				flags_val = self._map_value(instr.args[5])
+				mode_val = self._map_value(instr.args[6])
+				deadline_val = self._map_value(instr.args[7])
+				self.module.needs_thread_runtime = True
+				self.lines.append(
+					f"  {dest} = call {self._llty(DRIFT_INT_TYPE)} @drift_fs_file_op({self._llty(DRIFT_INT_TYPE)} {op_val}, {self._llty(DRIFT_INT_TYPE)} {fd_val}, {DRIFT_STRING_TYPE} {path_val}, ptr {buf_val}, {self._llty(DRIFT_INT_TYPE)} {len_val}, {self._llty(DRIFT_INT_TYPE)} {flags_val}, {self._llty(DRIFT_INT_TYPE)} {mode_val}, {self._llty(DRIFT_INT_TYPE)} {deadline_val})"
+				)
+				self.value_types[dest] = DRIFT_INT_TYPE
+				return
+			if instr.fn_id.name == "fs_result_copy_into":
+				if len(instr.args) != 3:
+					raise NotImplementedError(f"LLVM codegen v1: fs_result_copy_into expects 3 args, got {len(instr.args)}")
+				if dest is None:
+					raise NotImplementedError("LLVM codegen v1: fs_result_copy_into result must be captured")
+				h_val = self._map_value(instr.args[0])
+				buf_val = self._map_value(instr.args[1])
+				cap_val = self._map_value(instr.args[2])
+				self.module.needs_thread_runtime = True
+				self.lines.append(
+					f"  {dest} = call {self._llty(DRIFT_INT_TYPE)} @drift_fs_result_copy_into({self._llty(DRIFT_INT_TYPE)} {h_val}, ptr {buf_val}, {self._llty(DRIFT_INT_TYPE)} {cap_val})"
+				)
+				self.value_types[dest] = DRIFT_INT_TYPE
+				return
+			if instr.fn_id.name == "fs_test_file_op_entries":
+				if dest is None:
+					raise NotImplementedError("LLVM codegen v1: fs_test_file_op_entries result must be captured")
+				self.module.needs_thread_runtime = True
+				self.lines.append(
+					f"  {dest} = call {self._llty(DRIFT_INT_TYPE)} @drift_fs_test_file_op_entries()"
+				)
+				self.value_types[dest] = DRIFT_INT_TYPE
+				return
 			if instr.fn_id.name == "vt_test_direct_resume_claims":
 				if dest is None:
 					raise NotImplementedError("LLVM codegen v1: vt_test_direct_resume_claims result must be captured")
@@ -5830,7 +5858,7 @@ class _FuncBuilder:
 				)
 				self.value_types[dest] = DRIFT_INT_TYPE
 				return
-			if instr.fn_id.name in ("fs_result_status", "fs_result_errno", "fs_result_count", "fs_result_free"):
+			if instr.fn_id.name in ("fs_result_status", "fs_result_errno", "fs_result_count", "fs_result_free", "fs_result_value", "fs_result_class"):
 				if dest is None:
 					raise NotImplementedError(f"LLVM codegen v1: {instr.fn_id.name} result must be captured")
 				h_val = self._map_value(instr.args[0])
@@ -6345,20 +6373,6 @@ class _FuncBuilder:
 				)
 				if dest:
 					raise NotImplementedError("LLVM codegen v1: test_timerfd_set returns Void; result cannot be captured")
-				return
-			if instr.fn_id.name == "io_open":
-				if len(instr.args) != 3:
-					raise NotImplementedError(f"LLVM codegen v1: io_open expects 3 args, got {len(instr.args)}")
-				if dest is None:
-					raise NotImplementedError("LLVM codegen v1: io_open result must be captured")
-				path_val = self._map_value(instr.args[0])
-				flags_val = self._map_value(instr.args[1])
-				mode_val = self._map_value(instr.args[2])
-				self.module.needs_thread_runtime = True
-				self.lines.append(
-					f"  {dest} = call {self._llty(DRIFT_INT_TYPE)} @drift_io_open({DRIFT_STRING_TYPE} {path_val}, {self._llty(DRIFT_INT_TYPE)} {flags_val}, {self._llty(DRIFT_INT_TYPE)} {mode_val})"
-				)
-				self.value_types[dest] = DRIFT_INT_TYPE
 				return
 			if instr.fn_id.name == "io_close":
 				if len(instr.args) != 1:

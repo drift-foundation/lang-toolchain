@@ -58,13 +58,22 @@ boundary": pollable-descriptor retry vs. bounded blocking-pool offload).
   — `"timeout"`, `"cancelled"`, `"saturated"`, `"errno"`, `"invalid-utf8"` (clause 7).
 - `std.net` (TCP/UDP, connect-by-hostname) — **conforms** for the socket retry
   path and the DNS offload path.
-- `std.io` **regular-file** APIs (`open`/`read`/`write`) — **non-conforming today**
-  (a pre-existing condition): they run the syscall inline on the carrier. A regular
-  file fd is not made nonblocking by epoll, so a stalling filesystem can block the
-  carrier. **Follow-up audit (tracked):** route blocking regular-file syscalls
-  through the same bounded blocking pool, or document an explicit, justified
-  exception. Until then these APIs do not meet clause 1 for slow/networked
-  filesystems.
+- `std.io` files (`FileBuilder.build`, `ConfiguredFile.read`/`write`/`close`) —
+  **conforms** on Linux: regular files, block devices and character devices the
+  reactor cannot watch go through the bounded blocking pool, one job per
+  operation; an abandoned operation never touches the caller's buffer or another
+  file. Pipes, sockets and character devices the reactor can watch use the
+  nonblocking reactor path. Opening a FIFO never occupies a pool worker: a read end
+  with no writer yet parks the virtual thread until a writer arrives, and a write
+  end with no reader waits until one opens or the deadline passes. Timeout,
+  cancellation and saturation surface as `"timeout"`, `"cancelled"` and
+  `"saturated"`; syscall failures as `"errno"`. The file position after an
+  abandoned read or write is unspecified. On other targets these APIs do not meet
+  clause 1.
+- Standard streams (`stdin`/`stdout`/`stderr`) redirected to a regular file —
+  **non-conforming today**: the stream path sets `O_NONBLOCK`, which has no effect
+  on a regular file, so a stalling filesystem can block the carrier.
+  **Follow-up (tracked).**
 
 ## std.iter
 

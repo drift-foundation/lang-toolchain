@@ -1,35 +1,35 @@
 # vim: set noexpandtab: -*- indent-tabs-mode: t -*-
-"""Regression (xfail): std.io regular-file open/read/write block the VT carrier.
+"""Regression: std.io file open/read/write must not block the VT carrier.
 
 The stdlib IO contract (clause 1, "No carrier blocking") requires that public IO
-never blocks a virtual-thread carrier: a non-pollable syscall must be offloaded
-to the shared bounded blocking pool while the calling VT parks.  `std.io`
-`FileBuilder.build` (open) and `ConfiguredFile.read` / `ConfiguredFile.write`
-instead run `open(2)` / `read(2)` / `write(2)` inline on the carrier, so a
-stalled filesystem stalls every VT on that carrier.
+never blocks a virtual-thread carrier: a non-pollable syscall is offloaded to the
+shared bounded blocking pool while the calling VT parks, and a pollable fd waits
+on the reactor.  `std.io` `FileBuilder.build` (open) and `ConfiguredFile.read` /
+`ConfiguredFile.write` used to run `open(2)` / `read(2)` / `write(2)` inline on
+the carrier, so a stalled file stalled every VT on that carrier.
 
-Repro: a named FIFO stands in for a stalled NFS/FUSE file (it is only a portable
-way to make the syscall wait in the kernel; the fix must not rely on FIFOs being
-pollable).  On a SINGLE-carrier executor a "worker" VT enters the blocking
-std.io call; a "compute" VT that only returns 7 is then spawned and joined with
-a 500ms deadline from main.  If the call parked the worker (contract), compute
-runs and main prints `live`.  If the call pinned the carrier (defect), compute
-cannot run, the join times out and main prints `carrier-blocked`.  The harness
-releases the FIFO only after main has printed its verdict, so the stall is
-bounded by the harness, not by a sleep, and the worker then completes normally.
+Repro: a named FIFO makes the syscall wait in the kernel.  On Linux std.io opens
+a FIFO nonblocking on the VT and drives it through the reactor (a read end with
+no writer yet parks; a write end with no reader retries with timed parks), so
+none of these calls may pin the carrier.  Regular files stalled on the pool are
+covered with the runtime's stall hook in test_std_io_file_pool.py.  On a
+SINGLE-carrier executor a "worker" VT enters the std.io call; a "compute" VT
+that only returns 7 is then spawned and joined with a deadline from main.  If the
+call parked the worker (contract), compute runs and main prints `live`.  If the
+call pinned the carrier (defect), compute cannot run, the join times out and main
+prints `carrier-blocked`.  The harness releases the FIFO only after main has
+printed its verdict, so the stall is bounded by the harness, not by a sleep, and
+the worker then completes normally.
 
-  - open:  FIFO with no writer; `open(O_RDONLY)` waits for a writer.
+  - open:  FIFO with no writer.
   - read:  FIFO with a silent writer; `read` waits for data.
-  - write: FIFO with a reader that does not drain; a 1 MiB `write` waits once the
-           pipe buffer is full.
+  - write: FIFO with a reader that does not drain; a 1 MiB `write` (the
+           nonblocking write end accepts what fits in the pipe and returns the
+           partial count).
 
-Each case is xfail(strict=True, raises=CarrierBlocked): it XFAILs only for the
-defect itself (the compute VT stalled while the std.io call was blocked and the
-call then completed normally).  Any other failure (compile error, wrong executor
-setup, an IO error from the call, a harness timeout) raises AssertionError or
-TimeoutExpired, which `raises=` does not accept, so it fails loudly.  Once the
-regular-file syscalls are offloaded, each case passes and strict xfail turns it
-into a failure, forcing the marks to be removed.
+A `carrier-blocked` verdict raises CarrierBlocked; any other failure (compile
+error, wrong executor setup, an IO error from the call, a harness timeout) raises
+AssertionError or TimeoutExpired.
 """
 from __future__ import annotations
 
@@ -40,8 +40,6 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-
-import pytest
 
 from lang.codegen.llvm.test_utils import sanitizer_timeout
 
@@ -56,13 +54,9 @@ class CarrierBlocked(Exception):
 	"""The compute VT could not run while a std.io file syscall was blocked."""
 
 
-_XFAIL_REASON = ("LANGUAGE_BUG: std.io regular-file {op} runs the syscall inline on the VT carrier "
-                 "instead of offloading it to the blocking pool, so a stalled file blocks every VT "
-                 "on that carrier (stdlib IO contract clause 1)")
-
-
-def _xfail(op: str):
-	return pytest.mark.xfail(strict=True, raises=CarrierBlocked, reason=_XFAIL_REASON.format(op=op))
+# The compute VT's join deadline (ms), widened for sanitizer, valgrind and
+# parallel-worker lanes, where the unblocked compute VT itself runs slower.
+_JOIN_DEADLINE_MS = sanitizer_timeout(500)
 
 
 _SOURCE = """\
@@ -158,7 +152,7 @@ _WRITE_OP = """\
 
 def _compile(tmp_path: Path, op: str, fifo: Path) -> Path:
 	src = tmp_path / "main.drift"
-	src.write_text(_SOURCE.replace("__OP__", op).replace("__FIFO__", str(fifo)).replace("__WRITE_BYTES__", str(_WRITE_BYTES)))
+	src.write_text(_SOURCE.replace("__OP__", op).replace("__FIFO__", str(fifo)).replace("__WRITE_BYTES__", str(_WRITE_BYTES)).replace("__JOIN_MS__", str(_JOIN_DEADLINE_MS)))
 	out = tmp_path / "test_bin"
 	res = subprocess.run(
 		[sys.executable, "-m", "lang.driftc.driftc", "--dev",
@@ -187,8 +181,8 @@ def _read_line(fd: int, deadline: float) -> str:
 
 
 def _release_open(fifo: Path, proc: subprocess.Popen, deadline: float) -> None:
-	"""Open and close the FIFO's write end once a reader (the blocked open) is
-	present; stop early if the program has already exited without one."""
+	"""Open and close the FIFO's write end once a reader (the program's open)
+	is present; stop early if the program has already exited without one."""
 	while proc.poll() is None:
 		try:
 			os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
@@ -276,19 +270,16 @@ def _run_case(tmp_path: Path, kind: str) -> None:
 			fifo.unlink()
 
 
-@_xfail("open")
 def test_std_io_file_open_does_not_block_carrier(tmp_path: Path) -> None:
 	"""FileBuilder.build on a stalled path must park the VT, not pin the carrier."""
 	_run_case(tmp_path, "open")
 
 
-@_xfail("read")
 def test_std_io_file_read_does_not_block_carrier(tmp_path: Path) -> None:
 	"""ConfiguredFile.read on a stalled file must park the VT, not pin the carrier."""
 	_run_case(tmp_path, "read")
 
 
-@_xfail("write")
 def test_std_io_file_write_does_not_block_carrier(tmp_path: Path) -> None:
 	"""ConfiguredFile.write on a stalled file must park the VT, not pin the carrier."""
 	_run_case(tmp_path, "write")

@@ -1,6 +1,7 @@
-/* Directory-walk backing `std.fs.read_dir` (POSIX), offloaded to the shared
- * blocking-syscall pool so it never blocks a VT carrier.  See fs_runtime.h for
- * the boundary contract and posix/blocking_pool.h for the job/refcount model. */
+/* Directory walk backing `std.fs.read_dir` and the file operations backing
+ * `std.io` files (POSIX), offloaded to the shared blocking-syscall pool so they
+ * never block a VT carrier.  See fs_runtime.h for the boundary contracts and
+ * posix/blocking_pool.h for the job/refcount model. */
 #include "fs_runtime.h"
 
 #include <dirent.h>
@@ -14,6 +15,11 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
+#include <poll.h>
+#ifdef __linux__
+#include <sys/epoll.h>
+#endif
 
 #include "blocking_pool.h"
 
@@ -50,11 +56,22 @@ typedef struct {
 	int kind;         /* FileKind code */
 } DriftDirEntC;
 
-typedef struct DriftReadDirJob {
+/* Common head of every job that can sit in the result-handle table: the
+ * directory walk (read_dir) and the std.io file operation.  `job_kind` tells
+ * the accessors which concrete struct follows. */
+#define DRIFT_FS_JOB_READ_DIR 1
+#define DRIFT_FS_JOB_FILE_OP 2
+
+typedef struct DriftFsJobHead {
 	DriftBlockingJob base;  /* job_fn / destroy_fn / vt / completed / expired / refcount / vt_resumed */
-	char *path;             /* owned copy; freed in destroy_fn */
+	int job_kind;           /* DRIFT_FS_JOB_* */
 	int status;             /* DRIFT_FS_STATUS_* (close-error precedence resolved) */
 	int err;                /* errno or EILSEQ */
+} DriftFsJobHead;
+
+typedef struct DriftReadDirJob {
+	DriftFsJobHead head;    /* must be first */
+	char *path;             /* owned copy; freed in destroy_fn */
 	DriftDirEntC *entries;  /* C-owned snapshot (status ok); freed in destroy_fn */
 	size_t count;
 	size_t cap;
@@ -70,7 +87,7 @@ typedef struct DriftReadDirJob {
 #define DRIFT_FS_MAX_RESULTS 1024
 
 typedef struct {
-	DriftReadDirJob *job;  /* NULL when free */
+	DriftFsJobHead *job;  /* NULL when free */
 	uint32_t generation;
 } FsResultSlot;
 
@@ -83,7 +100,7 @@ static int64_t drift_fs_pack(uint32_t slot_index, uint32_t generation) {
 
 /* Register a surviving job; returns a handle >= 1, or -1 if the table is full
  * (the caller then releases the job's VT stake and reports ENOMEM-ish). */
-static int64_t drift_fs_table_register(DriftReadDirJob *job) {
+static int64_t drift_fs_table_register(DriftFsJobHead *job) {
 	pthread_mutex_lock(&drift_fs_table_mu);
 	for (uint32_t i = 0; i < DRIFT_FS_MAX_RESULTS; i++) {
 		FsResultSlot *slot = &drift_fs_table[i];
@@ -102,7 +119,7 @@ static int64_t drift_fs_table_register(DriftReadDirJob *job) {
 }
 
 /* Resolve a handle under the table mutex; NULL if stale/invalid. */
-static DriftReadDirJob *drift_fs_table_lookup_locked(int64_t handle) {
+static DriftFsJobHead *drift_fs_table_lookup_locked(int64_t handle) {
 	if (handle < 1) {
 		return NULL;
 	}
@@ -120,9 +137,9 @@ static DriftReadDirJob *drift_fs_table_lookup_locked(int64_t handle) {
 
 /* Remove a handle from the table (bumping its generation) and return the job,
  * or NULL if the handle was already stale/freed (double-free guard). */
-static DriftReadDirJob *drift_fs_table_remove(int64_t handle) {
+static DriftFsJobHead *drift_fs_table_remove(int64_t handle) {
 	pthread_mutex_lock(&drift_fs_table_mu);
-	DriftReadDirJob *job = drift_fs_table_lookup_locked(handle);
+	DriftFsJobHead *job = drift_fs_table_lookup_locked(handle);
 	if (job != NULL) {
 		uint32_t slot_index = (uint32_t)(handle & 0xFFFFFFFF);
 		drift_fs_table[slot_index].job = NULL;
@@ -189,8 +206,8 @@ static void drift_fs_entries_free(DriftReadDirJob *job) {
 /* Sets job->status/err and discards any partial snapshot. */
 static void drift_fs_set_error(DriftReadDirJob *job, int status, int err) {
 	drift_fs_entries_free(job);
-	job->status = status;
-	job->err = err;
+	job->head.status = status;
+	job->head.err = err;
 }
 
 /* Test-only: number of walks that have ENTERED a pool worker (incremented before
@@ -321,8 +338,8 @@ static void drift_fs_do_walk(DriftReadDirJob *job) {
 	} else if (close_rc != 0) {
 		drift_fs_set_error(job, DRIFT_FS_STATUS_ERRNO, close_errno);
 	} else {
-		job->status = DRIFT_FS_STATUS_OK;
-		job->err = 0;
+		job->head.status = DRIFT_FS_STATUS_OK;
+		job->head.err = 0;
 	}
 }
 
@@ -335,6 +352,76 @@ static void drift_fs_read_dir_job_destroy(DriftBlockingJob *base) {
 	drift_fs_entries_free(job);
 	free(job->path);
 	free(job);
+}
+
+static int64_t drift_fs_monotonic_ms(void) {
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+		return 0;
+	}
+	return (int64_t)(ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL);
+}
+
+/* Submit `job` (refcount already 2, vt set) and park the calling VT until the
+ * worker completes it, the deadline passes or the VT is cancelled.  Returns a
+ * result handle >= 1 on completion, or a negative sentinel.  On completion
+ * `on_complete` (may be NULL) runs on the VT before the handle is registered.
+ *
+ * A wake that is none of the three (a stale token, a reactor event left over
+ * from an earlier wait) re-parks rather than reporting a premature timeout; the
+ * deadline timer is re-armed on every re-park because some reactor paths drop
+ * all of a woken VT's timers. */
+static int64_t drift_fs_submit_and_park(DriftFsJobHead *job, uint64_t vt, int64_t deadline_ms,
+                                        void (*on_complete)(DriftFsJobHead *job)) {
+	if (deadline_ms > 0) {
+		drift_reactor_register_timer((uint64_t)deadline_ms, vt);
+	}
+	for (;;) {
+		drift_thread_park(0);
+		if (atomic_load(&job->base.completed)) {
+			break;
+		}
+		if (drift_thread_is_cancelled()) {
+			break;
+		}
+		if (deadline_ms > 0 && drift_fs_monotonic_ms() >= deadline_ms) {
+			break;
+		}
+		if (deadline_ms > 0) {
+			drift_reactor_register_timer((uint64_t)deadline_ms, vt);
+		}
+	}
+	atomic_exchange(&job->base.vt_resumed, 1);  /* claim this VT's wakeup */
+
+	if (atomic_load(&job->base.completed)) {
+		if (deadline_ms > 0) {
+			drift_reactor_cancel_vt_timers(vt);
+		}
+		if (on_complete != NULL) {
+			on_complete(job);
+		}
+		int64_t handle = drift_fs_table_register(job);
+		if (handle < 0) {
+			drift_blocking_job_release(&job->base);  /* table full */
+			return DRIFT_FS_RC_ENOMEM;
+		}
+		return handle;  /* VT keeps its stake until fs_result_free */
+	}
+	/* Woken with the job not yet complete — abandon it.  Drop the VT stake;
+	 * the worker frees the job's memory when its in-flight syscall finally
+	 * returns, and the VT never touches the job again.  Distinguish
+	 * cancellation (the VT was cancelled) from a plain deadline timeout so the
+	 * caller gets the right error kind. */
+	int cancelled = drift_thread_is_cancelled() ? 1 : 0;
+	atomic_store(&job->base.expired, 1);
+	drift_blocking_job_release(&job->base);
+	/* Cancel our deadline timer so it cannot fire late and deposit a stale wake
+	 * for the caller's next park (on the timeout path it already fired; on the
+	 * cancel path it is still pending). */
+	if (deadline_ms > 0) {
+		drift_reactor_cancel_vt_timers(vt);
+	}
+	return cancelled ? DRIFT_FS_RC_CANCELLED : DRIFT_FS_RC_TIMEDOUT;
 }
 
 int64_t drift_fs_read_dir(DriftString path_in, int64_t deadline_ms) {
@@ -350,88 +437,470 @@ int64_t drift_fs_read_dir(DriftString path_in, int64_t deadline_ms) {
 		free(cpath);
 		return DRIFT_FS_RC_ENOMEM;
 	}
-	job->base.job_fn = drift_fs_read_dir_job_fn;
-	job->base.destroy_fn = drift_fs_read_dir_job_destroy;
+	job->head.base.job_fn = drift_fs_read_dir_job_fn;
+	job->head.base.destroy_fn = drift_fs_read_dir_job_destroy;
+	job->head.job_kind = DRIFT_FS_JOB_READ_DIR;
 	job->path = cpath;
 
 	uint64_t vt = drift_thread_current_vt_handle();
 	if (vt == 0) {
 		/* Main thread (not a carrier): run inline, no pool, refcount = 1. */
-		atomic_store(&job->base.refcount, 1);
+		atomic_store(&job->head.base.refcount, 1);
 		drift_fs_do_walk(job);
-		int64_t handle = drift_fs_table_register(job);
+		int64_t handle = drift_fs_table_register(&job->head);
 		if (handle < 0) {
-			drift_blocking_job_release(&job->base);  /* table full: drop it */
+			drift_blocking_job_release(&job->head.base);  /* table full: drop it */
 			return DRIFT_FS_RC_ENOMEM;
 		}
 		return handle;
 	}
 
 	/* VT path: submit to the shared blocking pool and park. */
-	job->base.vt = vt;
-	atomic_store(&job->base.refcount, 2);  /* VT stake + worker stake */
-	if (drift_blocking_submit(&job->base) != 0) {
+	job->head.base.vt = vt;
+	atomic_store(&job->head.base.refcount, 2);  /* VT stake + worker stake */
+	if (drift_blocking_submit(&job->head.base) != 0) {
 		/* Not submitted: no worker stake; free directly. */
 		free(job->path);
 		free(job);
 		return DRIFT_FS_RC_SATURATED;
 	}
+	return drift_fs_submit_and_park(&job->head, vt, deadline_ms, NULL);
+}
 
-	if (deadline_ms > 0) {
-		drift_reactor_register_timer((uint64_t)deadline_ms, vt);
+/* ===== std.io file operations ==============================================
+ * See fs_runtime.h ("std.io file operations") for the boundary contract. */
+
+#define DRIFT_FOP_OPEN 1
+#define DRIFT_FOP_READ 2
+#define DRIFT_FOP_WRITE 3
+#define DRIFT_FOP_CLOSE 4
+#define DRIFT_FOP_FIFO_OPEN 5
+#define DRIFT_FOP_FIFO_PROBE 6
+#define DRIFT_FOP_CLASSIFY 7
+
+/* File classes — must match the Drift-side constants in std/io/io.drift. */
+#define DRIFT_FILE_CLASS_POOL 0
+#define DRIFT_FILE_CLASS_REACTOR 1
+#define DRIFT_FILE_CLASS_FIFO 2
+
+/* FIFO_PROBE readiness bits. */
+#define DRIFT_FIFO_PROBE_IN 1
+#define DRIFT_FIFO_PROBE_HUP 2
+#define DRIFT_FIFO_PROBE_ERR 4
+
+extern void drift_reactor_forget_fd(int fd);
+
+typedef struct DriftFileOpJob {
+	DriftFsJobHead head;  /* must be first */
+	int op;               /* DRIFT_FOP_* */
+	int fd;               /* caller's fd (CLOSE closes it; CLASSIFY/FIFO_PROBE inspect it) */
+	int dupfd;            /* READ/WRITE: the job's own dup of fd; -1 once closed */
+	char *path;           /* OPEN/FIFO_OPEN: owned C copy */
+	int flags;
+	int mode;
+	unsigned char *buf;   /* READ: landing buffer; WRITE: copy of the caller's bytes */
+	size_t len;
+	int64_t value;        /* fd (OPEN/FIFO_OPEN/CLASSIFY), byte count, probe mask */
+	int klass;            /* DRIFT_FILE_CLASS_* (OPEN/FIFO_OPEN/CLASSIFY) */
+	int handed_over;      /* 1 once the VT has taken the result (owns an opened fd) */
+	int resolved;         /* 1 if the outcome was decided at submit (nothing to run) */
+} DriftFileOpJob;
+
+/* Test-only: number of file-op jobs that have entered job_fn (a worker-entry
+ * barrier for the saturation regression, like drift_fs_walk_entries). */
+static atomic_int drift_fs_file_op_entries;
+
+int64_t drift_fs_test_file_op_entries(void) {
+	return (int64_t)atomic_load(&drift_fs_file_op_entries);
+}
+
+/* Test-only artificial stall before a pooled file syscall (a portable stand-in
+ * for a stalled NFS/FUSE file).  DRIFT_IO_TEST_STALL_MS gives the stall;
+ * DRIFT_IO_TEST_STALL_OPS optionally restricts it to some ops by letter
+ * (o=open r=read w=write c=close); unset or empty means every pooled op. */
+static void drift_fs_file_op_test_stall(int op) {
+	const char *stall = getenv("DRIFT_IO_TEST_STALL_MS");
+	if (!stall || !*stall) {
+		return;
 	}
-	drift_thread_park(0);
-	atomic_exchange(&job->base.vt_resumed, 1);  /* claim this VT's wakeup */
-
-	if (atomic_load(&job->base.completed)) {
-		if (deadline_ms > 0) {
-			drift_reactor_cancel_vt_timers(vt);
+	long ms = atol(stall);
+	if (ms <= 0) {
+		return;
+	}
+	const char *ops = getenv("DRIFT_IO_TEST_STALL_OPS");
+	if (ops && *ops) {
+		char letter = op == DRIFT_FOP_OPEN ? 'o' : op == DRIFT_FOP_READ ? 'r' : op == DRIFT_FOP_WRITE ? 'w' : 'c';
+		if (strchr(ops, letter) == NULL) {
+			return;
 		}
-		int64_t handle = drift_fs_table_register(job);
-		if (handle < 0) {
-			drift_blocking_job_release(&job->base);  /* table full */
+	}
+	struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
+	nanosleep(&ts, NULL);
+}
+
+static void drift_fs_set_nonblocking(int fd) {
+	int fl = fcntl(fd, F_GETFL, 0);
+	if (fl >= 0 && !(fl & O_NONBLOCK)) {
+		(void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+	}
+}
+
+/* Decide how std.io drives an open fd.  Regular files, block devices and
+ * directories (and, off Linux, everything) go through the blocking pool.  On
+ * Linux a FIFO, and any other fd the reactor (epoll) accepts, is made
+ * nonblocking and driven by the reactor; a character device epoll refuses
+ * (EPERM, e.g. /dev/null) stays on the pool.  fstat on an open fd and the
+ * epoll probe do not wait on the filesystem. */
+static int drift_fs_classify_fd(int fd) {
+	struct stat st;
+	if (fstat(fd, &st) != 0) {
+		return DRIFT_FILE_CLASS_POOL;
+	}
+	if (S_ISREG(st.st_mode) || S_ISBLK(st.st_mode) || S_ISDIR(st.st_mode)) {
+		return DRIFT_FILE_CLASS_POOL;
+	}
+#ifdef __linux__
+	if (S_ISFIFO(st.st_mode)) {
+		drift_fs_set_nonblocking(fd);
+		return DRIFT_FILE_CLASS_FIFO;
+	}
+	int ep = epoll_create1(EPOLL_CLOEXEC);
+	if (ep < 0) {
+		return DRIFT_FILE_CLASS_POOL;
+	}
+	struct epoll_event ev;
+	memset(&ev, 0, sizeof(ev));
+	ev.events = EPOLLIN | EPOLLOUT;
+	int rc = epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev);
+	close(ep);
+	if (rc != 0) {
+		return DRIFT_FILE_CLASS_POOL;
+	}
+	drift_fs_set_nonblocking(fd);
+	return DRIFT_FILE_CLASS_REACTOR;
+#else
+	return DRIFT_FILE_CLASS_POOL;
+#endif
+}
+
+static void drift_fop_set_errno(DriftFileOpJob *job, int err) {
+	job->head.status = DRIFT_FS_STATUS_ERRNO;
+	job->head.err = err;
+	job->value = -1;
+}
+
+static void drift_fop_do_open(DriftFileOpJob *job) {
+#ifdef __linux__
+	/* A FIFO is never opened here: a blocking open would wait for the peer on
+	 * this worker.  Report it unopened; the VT opens it nonblocking. */
+	struct stat st;
+	if (stat(job->path, &st) == 0 && S_ISFIFO(st.st_mode)) {
+		job->value = -1;
+		job->klass = DRIFT_FILE_CLASS_FIFO;
+		return;
+	}
+#endif
+	int fd;
+	do {
+		fd = open(job->path, job->flags, (mode_t)job->mode);
+	} while (fd < 0 && errno == EINTR);
+	if (fd < 0) {
+		drift_fop_set_errno(job, errno);
+		return;
+	}
+	job->value = fd;
+	job->klass = drift_fs_classify_fd(fd);
+}
+
+/* FIFO_OPEN: nonblocking open on the calling VT.  A read end returns at once;
+ * a write end with no reader fails with ENXIO (the caller retries). */
+static void drift_fop_do_fifo_open(DriftFileOpJob *job) {
+	int fd;
+	do {
+		fd = open(job->path, job->flags | O_NONBLOCK, (mode_t)job->mode);
+	} while (fd < 0 && errno == EINTR);
+	if (fd < 0) {
+		drift_fop_set_errno(job, errno);
+		return;
+	}
+	job->value = fd;
+	job->klass = drift_fs_classify_fd(fd);
+	if (job->klass == DRIFT_FILE_CLASS_POOL) {
+		/* The path stopped being a FIFO between stat and open: drive it like
+		 * any pooled file (blocking mode). */
+		int fl = fcntl(fd, F_GETFL, 0);
+		if (fl >= 0) {
+			(void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+		}
+	}
+}
+
+static void drift_fop_do_fifo_probe(DriftFileOpJob *job) {
+	int64_t mask = DRIFT_FIFO_PROBE_HUP;
+#ifdef __linux__
+	struct pollfd p;
+	p.fd = job->fd;
+	p.events = POLLIN;
+	p.revents = 0;
+	int rc;
+	do {
+		rc = poll(&p, 1, 0);
+	} while (rc < 0 && errno == EINTR);
+	if (rc < 0) {
+		drift_fop_set_errno(job, errno);
+		return;
+	}
+	mask = 0;
+	if (p.revents & POLLIN) { mask |= DRIFT_FIFO_PROBE_IN; }
+	if (p.revents & POLLHUP) { mask |= DRIFT_FIFO_PROBE_HUP; }
+	if (p.revents & (POLLERR | POLLNVAL)) { mask |= DRIFT_FIFO_PROBE_ERR; }
+#endif
+	job->value = mask;
+}
+
+/* Runs the operation (on a pool worker for OPEN/READ/WRITE/CLOSE from a VT,
+ * inline otherwise).  Never touches Drift memory: READ lands in job->buf,
+ * WRITE sends job->buf, READ/WRITE use the job's own dup of the fd. */
+static void drift_fop_run(DriftFileOpJob *job) {
+	switch (job->op) {
+	case DRIFT_FOP_FIFO_OPEN:
+		drift_fop_do_fifo_open(job);
+		return;
+	case DRIFT_FOP_FIFO_PROBE:
+		drift_fop_do_fifo_probe(job);
+		return;
+	case DRIFT_FOP_CLASSIFY:
+		job->value = job->fd;
+		job->klass = drift_fs_classify_fd(job->fd);
+		return;
+	default:
+		break;
+	}
+
+	atomic_fetch_add(&drift_fs_file_op_entries, 1);
+	/* Abandoned while still queued: skip the syscall.  CLOSE always runs (the
+	 * caller has given up the fd number and nobody else will close it). */
+	int skip = (job->op != DRIFT_FOP_CLOSE) && atomic_load(&job->head.base.expired);
+	if (!skip) {
+		drift_fs_file_op_test_stall(job->op);
+	}
+	switch (job->op) {
+	case DRIFT_FOP_OPEN:
+		if (skip) {
+			job->value = -1;
+			break;
+		}
+		drift_fop_do_open(job);
+		/* Abandoned while the open ran: nobody will take the fd. */
+		if (job->head.status == DRIFT_FS_STATUS_OK && job->value >= 0 && atomic_load(&job->head.base.expired)) {
+			close((int)job->value);
+			job->value = -1;
+		}
+		break;
+	case DRIFT_FOP_READ: {
+		if (!skip) {
+			ssize_t n;
+			do {
+				n = read(job->dupfd, job->buf, job->len);
+			} while (n < 0 && errno == EINTR);
+			if (n < 0) {
+				drift_fop_set_errno(job, errno);
+			} else {
+				job->value = (int64_t)n;
+			}
+		}
+		break;
+	}
+	case DRIFT_FOP_WRITE: {
+		if (!skip) {
+			ssize_t n;
+			do {
+				n = write(job->dupfd, job->buf, job->len);
+			} while (n < 0 && errno == EINTR);
+			if (n < 0) {
+				drift_fop_set_errno(job, errno);
+			} else {
+				job->value = (int64_t)n;
+			}
+		}
+		break;
+	}
+	case DRIFT_FOP_CLOSE: {
+		int rc = close(job->fd);
+		/* On Linux close() releases the fd even when it reports EINTR; the
+		 * number must never be closed again, so EINTR counts as closed. */
+		if (rc != 0 && errno != EINTR) {
+			drift_fop_set_errno(job, errno);
+		} else {
+			job->value = 0;
+		}
+		break;
+	}
+	default:
+		drift_fop_set_errno(job, EINVAL);
+		break;
+	}
+	/* The worker (not destroy_fn, which may run on the VT) closes the dup:
+	 * closing can flush on NFS. */
+	if (job->dupfd >= 0) {
+		close(job->dupfd);
+		job->dupfd = -1;
+	}
+}
+
+static void drift_fop_job_fn(DriftBlockingJob *base) {
+	drift_fop_run((DriftFileOpJob *)base);
+}
+
+static void drift_fop_job_destroy(DriftBlockingJob *base) {
+	DriftFileOpJob *job = (DriftFileOpJob *)base;
+	/* Only reached with an open dup when job_fn never ran (not submitted, or
+	 * drained from the queue at shutdown). */
+	if (job->dupfd >= 0) {
+		close(job->dupfd);
+	}
+	/* An OPEN whose fd never reached the caller (abandoned in the window
+	 * after the worker's own expired check). */
+	if (job->op == DRIFT_FOP_OPEN && !job->handed_over && job->head.status == DRIFT_FS_STATUS_OK && job->value >= 0) {
+		close((int)job->value);
+	}
+	free(job->path);
+	free(job->buf);
+	free(job);
+}
+
+static void drift_fop_mark_handed_over(DriftFsJobHead *head) {
+	((DriftFileOpJob *)head)->handed_over = 1;
+}
+
+int64_t drift_fs_file_op(int64_t op, int64_t fd, DriftString path_in, void *buf, int64_t len,
+                         int64_t flags, int64_t mode, int64_t deadline_ms) {
+	/* `path_in` arrives with a transferred refcount; release the stake here. */
+	DRIFT_OWNED_STRING DriftString path = path_in;
+	DriftFileOpJob *job = calloc(1, sizeof(DriftFileOpJob));
+	if (!job) {
+		return DRIFT_FS_RC_ENOMEM;
+	}
+	job->head.base.job_fn = drift_fop_job_fn;
+	job->head.base.destroy_fn = drift_fop_job_destroy;
+	job->head.job_kind = DRIFT_FS_JOB_FILE_OP;
+	job->head.status = DRIFT_FS_STATUS_OK;
+	job->op = (int)op;
+	job->fd = (int)fd;
+	job->dupfd = -1;
+	job->flags = (int)flags;
+	job->mode = (int)mode;
+	job->len = len > 0 ? (size_t)len : 0;
+	job->value = -1;
+	job->klass = DRIFT_FILE_CLASS_POOL;
+
+	switch (job->op) {
+	case DRIFT_FOP_OPEN:
+	case DRIFT_FOP_FIFO_OPEN:
+		job->path = drift_string_to_cstr(path);
+		if (job->path == NULL) {
+			free(job);
 			return DRIFT_FS_RC_ENOMEM;
 		}
-		return handle;  /* VT keeps its stake until fs_result_free */
+		break;
+	case DRIFT_FOP_READ:
+	case DRIFT_FOP_WRITE:
+		/* The job owns its fd: a dup taken now, on the VT (dup never waits),
+		 * so an operation that runs after the caller abandoned it, closed the
+		 * file and reused the number can only touch the original file. */
+		job->dupfd = fd >= 0 ? fcntl((int)fd, F_DUPFD_CLOEXEC, 0) : -1;
+		if (job->dupfd < 0) {
+			drift_fop_set_errno(job, fd >= 0 ? errno : EBADF);
+			job->resolved = 1;
+			break;
+		}
+		/* The job owns its buffer: READ lands here and is copied out by
+		 * drift_fs_result_copy_into; WRITE copies the caller's bytes now, so
+		 * the caller's buffer may be dropped or reused after an abandon. */
+		job->buf = malloc(job->len > 0 ? job->len : 1);
+		if (job->buf == NULL) {
+			drift_fop_set_errno(job, ENOMEM);
+			job->resolved = 1;
+			break;
+		}
+		if (job->op == DRIFT_FOP_WRITE && job->len > 0) {
+			memcpy(job->buf, buf, job->len);
+		}
+		break;
+	case DRIFT_FOP_CLOSE:
+		/* Drop any reactor watch BEFORE the number is freed (see
+		 * drift_io_close). */
+		if (fd >= 0) {
+			drift_reactor_forget_fd((int)fd);
+		}
+		break;
+	case DRIFT_FOP_FIFO_PROBE:
+	case DRIFT_FOP_CLASSIFY:
+		break;
+	default:
+		drift_fop_set_errno(job, EINVAL);
+		job->resolved = 1;
+		break;
 	}
-	/* Woken with the job not yet complete — abandon it.  Drop the VT stake;
-	 * the worker frees the snapshot when its in-flight syscall finally returns.
-	 * The snapshot never reaches Drift and the VT never touches the job again.
-	 * Distinguish cancellation (the VT was cancelled) from a plain deadline
-	 * timeout so the caller gets the right error kind. */
-	int cancelled = drift_thread_is_cancelled() ? 1 : 0;
-	atomic_store(&job->base.expired, 1);
-	drift_blocking_job_release(&job->base);
-	/* Cancel our deadline timer so it cannot fire late and deposit a stale wake
-	 * for the caller's next park (on the timeout path it already fired; on the
-	 * cancel path it is still pending). */
-	if (deadline_ms > 0) {
-		drift_reactor_cancel_vt_timers(vt);
+
+	uint64_t vt = drift_thread_current_vt_handle();
+	int pooled = (job->op == DRIFT_FOP_OPEN || job->op == DRIFT_FOP_READ || job->op == DRIFT_FOP_WRITE || job->op == DRIFT_FOP_CLOSE);
+	if (job->resolved || !pooled || vt == 0) {
+		/* Decided at submit, an inline-only op (nonblocking FIFO open, FIFO
+		 * probe, classification), or off-VT (not a carrier): run here,
+		 * refcount = 1. */
+		atomic_store(&job->head.base.refcount, 1);
+		if (!job->resolved) {
+			drift_fop_run(job);
+		}
+		job->handed_over = 1;
+		int64_t handle = drift_fs_table_register(&job->head);
+		if (handle < 0) {
+			job->handed_over = 0;  /* nobody takes an opened fd: destroy closes it */
+			drift_blocking_job_release(&job->head.base);
+			return DRIFT_FS_RC_ENOMEM;
+		}
+		return handle;
 	}
-	return cancelled ? DRIFT_FS_RC_CANCELLED : DRIFT_FS_RC_TIMEDOUT;
+
+	job->head.base.vt = vt;
+	atomic_store(&job->head.base.refcount, 2);  /* VT stake + worker stake */
+	if (drift_blocking_submit(&job->head.base) != 0) {
+		/* Not submitted: nothing was attempted (a CLOSE leaves the fd open,
+		 * so the caller may close it again later). */
+		drift_fop_job_destroy(&job->head.base);
+		return DRIFT_FS_RC_SATURATED;
+	}
+	return drift_fs_submit_and_park(&job->head, vt, deadline_ms, drift_fop_mark_handed_over);
 }
 
 int64_t drift_fs_result_status(int64_t handle) {
 	pthread_mutex_lock(&drift_fs_table_mu);
-	DriftReadDirJob *job = drift_fs_table_lookup_locked(handle);
+	DriftFsJobHead *job = drift_fs_table_lookup_locked(handle);
 	int status = (job != NULL) ? job->status : DRIFT_FS_STATUS_ERRNO;
-	int err = (job != NULL) ? 0 : EINVAL;
 	pthread_mutex_unlock(&drift_fs_table_mu);
-	(void)err;
 	return (int64_t)status;
 }
 
 int64_t drift_fs_result_errno(int64_t handle) {
 	pthread_mutex_lock(&drift_fs_table_mu);
-	DriftReadDirJob *job = drift_fs_table_lookup_locked(handle);
+	DriftFsJobHead *job = drift_fs_table_lookup_locked(handle);
 	int err = (job != NULL) ? job->err : EINVAL;
 	pthread_mutex_unlock(&drift_fs_table_mu);
 	return (int64_t)err;
 }
 
+static DriftReadDirJob *drift_fs_as_read_dir(DriftFsJobHead *job) {
+	return (job != NULL && job->job_kind == DRIFT_FS_JOB_READ_DIR) ? (DriftReadDirJob *)job : NULL;
+}
+
+static DriftFileOpJob *drift_fs_as_file_op(DriftFsJobHead *job) {
+	return (job != NULL && job->job_kind == DRIFT_FS_JOB_FILE_OP) ? (DriftFileOpJob *)job : NULL;
+}
+
 int64_t drift_fs_result_count(int64_t handle) {
 	pthread_mutex_lock(&drift_fs_table_mu);
-	DriftReadDirJob *job = drift_fs_table_lookup_locked(handle);
+	DriftReadDirJob *job = drift_fs_as_read_dir(drift_fs_table_lookup_locked(handle));
 	int64_t count = (job != NULL) ? (int64_t)job->count : 0;
 	pthread_mutex_unlock(&drift_fs_table_mu);
 	return count;
@@ -439,7 +908,7 @@ int64_t drift_fs_result_count(int64_t handle) {
 
 DriftString drift_fs_result_name(int64_t handle, int64_t idx) {
 	pthread_mutex_lock(&drift_fs_table_mu);
-	DriftReadDirJob *job = drift_fs_table_lookup_locked(handle);
+	DriftReadDirJob *job = drift_fs_as_read_dir(drift_fs_table_lookup_locked(handle));
 	/* out-of-range/absent -> canonical empty, never the tombstone */
 	DriftString s = drift_string_empty();
 	if (job != NULL && idx >= 0 && (size_t)idx < job->count) {
@@ -452,7 +921,7 @@ DriftString drift_fs_result_name(int64_t handle, int64_t idx) {
 
 int64_t drift_fs_result_kind(int64_t handle, int64_t idx) {
 	pthread_mutex_lock(&drift_fs_table_mu);
-	DriftReadDirJob *job = drift_fs_table_lookup_locked(handle);
+	DriftReadDirJob *job = drift_fs_as_read_dir(drift_fs_table_lookup_locked(handle));
 	int kind = DRIFT_FK_UNKNOWN;
 	if (job != NULL && idx >= 0 && (size_t)idx < job->count) {
 		kind = job->entries[idx].kind;
@@ -461,8 +930,36 @@ int64_t drift_fs_result_kind(int64_t handle, int64_t idx) {
 	return (int64_t)kind;
 }
 
+int64_t drift_fs_result_value(int64_t handle) {
+	pthread_mutex_lock(&drift_fs_table_mu);
+	DriftFileOpJob *job = drift_fs_as_file_op(drift_fs_table_lookup_locked(handle));
+	int64_t value = (job != NULL) ? job->value : -1;
+	pthread_mutex_unlock(&drift_fs_table_mu);
+	return value;
+}
+
+int64_t drift_fs_result_class(int64_t handle) {
+	pthread_mutex_lock(&drift_fs_table_mu);
+	DriftFileOpJob *job = drift_fs_as_file_op(drift_fs_table_lookup_locked(handle));
+	int klass = (job != NULL) ? job->klass : DRIFT_FILE_CLASS_POOL;
+	pthread_mutex_unlock(&drift_fs_table_mu);
+	return (int64_t)klass;
+}
+
+int64_t drift_fs_result_copy_into(int64_t handle, void *dst, int64_t cap) {
+	pthread_mutex_lock(&drift_fs_table_mu);
+	DriftFileOpJob *job = drift_fs_as_file_op(drift_fs_table_lookup_locked(handle));
+	int64_t n = 0;
+	if (job != NULL && job->op == DRIFT_FOP_READ && job->head.status == DRIFT_FS_STATUS_OK && job->value > 0 && cap > 0 && dst != NULL) {
+		n = job->value < cap ? job->value : cap;
+		memcpy(dst, job->buf, (size_t)n);
+	}
+	pthread_mutex_unlock(&drift_fs_table_mu);
+	return n;
+}
+
 int64_t drift_fs_result_free(int64_t handle) {
-	DriftReadDirJob *job = drift_fs_table_remove(handle);
+	DriftFsJobHead *job = drift_fs_table_remove(handle);
 	if (job != NULL) {
 		drift_blocking_job_release(&job->base);  /* drop the VT stake */
 	}

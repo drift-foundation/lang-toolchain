@@ -13,8 +13,8 @@
 # ownership/drop contract changes.
 # Do not bump for pure internal refactors with no boundary change.
 
-DRIFTC_VERSION: str = "0.36.3"
-DRIFT_RT_ABI_VERSION: int = 22
+DRIFTC_VERSION: str = "0.37.0"
+DRIFT_RT_ABI_VERSION: int = 23
 
 # Build-time source commit stamp.  Empty in the source tree; populated by
 # the deploy bundle step so that deployed toolchains report the exact commit

@@ -68,7 +68,8 @@ const ERRNO_EINVAL: Int = 22;
 const ERRNO_EFBIG: Int = 27;
 const ERRNO_EILSEQ: Int = 84;
 
-// Whole-file read chunk size (bytes). One pooled blocking read per chunk.
+// Whole-file read chunk size (bytes). One pooled blocking read per chunk (the
+// open and the close are pooled too).
 const READ_CHUNK_BYTES: Int = 65536;
 
 fn _kind_of(code: Int) nothrow -> FileKind {
@@ -252,18 +253,22 @@ fn _read_all_capped(f: &io.ConfiguredFile, max_bytes: Int) nothrow -> core.Resul
 ///     runtime boundary; the cap is enforced per chunk during the read, so the
 ///     accumulator never exceeds `max_bytes`.)
 ///
-/// **Deadline (`timeout`, required by the stdlib IO contract).** Bounds the
-/// wait; there is no implicit unbounded wait.  Timeout / cancellation / pool
-/// saturation surface as the underlying `io` read's `IoError` (`timeout` /
-/// `cancelled` / `saturated` where the runtime distinguishes them, otherwise the
-/// translated `errno`), consistent with `read_dir`.
+/// **Deadline (`timeout`, required by the stdlib IO contract).** Bounds each
+/// file operation (the open, every chunk read, the close) separately.
+/// Timeout / cancellation / pool saturation surface as the underlying `std.io`
+/// operation's `IoError` (`timeout` / `cancelled` / `saturated`, for a regular
+/// file as for `read_dir`); a non-positive `timeout` means no deadline.  A
+/// timeout or cancellation mid-read abandons that chunk: the file is still
+/// closed (by a pooled close whose error loses to the read error, see below),
+/// and the file position after the abandoned chunk read is unspecified.
 ///
 /// **Error precedence.** A read or too-large failure WINS over a close failure
 /// (the close result is discarded in that case).  If the read completes but the
 /// final `close` fails, the close `IoError` is returned.
 ///
-/// **VT-safe:** each chunk read parks the calling virtual thread on the shared
-/// blocking pool.  Must be called from a virtual thread.
+/// **VT-safe:** the open, each chunk read and the close are one job each on the
+/// shared blocking pool while the calling virtual thread parks (see
+/// `std.io.ConfiguredFile`).  Must be called from a virtual thread.
 ///
 /// **Path-based whole-file helper;** opened-handle / streaming reads remain in
 /// `std.io` (`file_builder`, `ConfiguredFile.read`).

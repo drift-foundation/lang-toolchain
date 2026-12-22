@@ -4,10 +4,44 @@ import std.mem as mem;
 import lang.thread as thread;
 import std.env as env;
 
+// thread.fs_file_op operation codes (DRIFT_FOP_* in fs_runtime.c).
+const FOP_OPEN: Int = 1;
+const FOP_CLOSE: Int = 4;
+
+fn null_byte_ptr() nothrow -> mem.Ptr<Byte> {
+	var empty = mem.rawbuffer_empty<type Byte>();
+	return mem.rawbuffer_ptr<type Byte>(empty);
+}
+
+// Open `path` with the pooled OPEN op; return the fd, or -1 on any failure.
+// Every positive result handle is released.
+fn open_fd(path: String, flags: Int, mode: Int) nothrow -> Int {
+	val h = thread.fs_file_op(FOP_OPEN, -1, path, null_byte_ptr(), 0, flags, mode, 0);
+	if h <= 0 { return -1; }
+	if thread.fs_result_status(h) != 0 {
+		val _ = thread.fs_result_free(h);
+		return -1;
+	}
+	val fd = thread.fs_result_value(h);
+	val _ = thread.fs_result_free(h);
+	return fd;
+}
+
+// Close `fd` with the pooled CLOSE op; return 0 on success, -1 on any failure.
+// Every positive result handle is released.
+fn close_fd(fd: Int) nothrow -> Int {
+	val h = thread.fs_file_op(FOP_CLOSE, fd, "", null_byte_ptr(), 0, 0, 0, 0);
+	if h <= 0 { return -1; }
+	val status = thread.fs_result_status(h);
+	val _ = thread.fs_result_free(h);
+	if status != 0 { return -1; }
+	return 0;
+}
+
 pub fn main() nothrow -> Int {
 	val path = env.drift_tmp_path("drift_e2e_set_len_clobber.bin");
 	// O_WRONLY|O_CREAT|O_TRUNC = 1|64|512 = 577
-	val wfd = thread.io_open(path, 577, 420);
+	val wfd = open_fd(path, 577, 420);
 	if wfd < 0 { return 1; }
 
 	// Write known bytes [0x41, 0x5B, 0xCC, 0xDD]
@@ -18,11 +52,11 @@ pub fn main() nothrow -> Int {
 	io.buffer_write(wbuf, 3, cast<Byte>(221));  // 0xDD
 	val wptr = io.buffer_ptr(wbuf);
 	val wn = thread.io_write(wfd, wptr, 4);
-	val _ = thread.io_close(wfd);
+	if close_fd(wfd) != 0 { return 5; }
 	if wn != 4 { return 2; }
 
 	// Re-open for read
-	val rfd = thread.io_open(path, 0, 0);  // O_RDONLY = 0
+	val rfd = open_fd(path, 0, 0);  // O_RDONLY = 0
 	if rfd < 0 { return 3; }
 
 	// Read into fresh buffer — simulate TcpStream.read sequence:
@@ -31,7 +65,7 @@ pub fn main() nothrow -> Int {
 	var rbuf = io.buffer(16);
 	val rptr = io.buffer_ptr_mut(rbuf);
 	val n = thread.io_read(rfd, rptr, 16);
-	val _ = thread.io_close(rfd);
+	if close_fd(rfd) != 0 { return 6; }
 	if n != 4 { return 4; }
 	io.buffer_commit_read(rbuf, n);  // fixed: no zero-fill over io_read data
 

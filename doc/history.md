@@ -1,5 +1,95 @@
 # Drift development history
 
+## 2026-12-22 (0.37.0: std.io file IO off the carrier — open/read/write/close on the blocking pool, FIFOs nonblocking on Linux; ABI 23)
+
+**LANGUAGE_BUG (runtime/stdlib boundary).**  `std.io` files broke the stdlib IO
+contract's clause 1 ("no carrier blocking"): `FileBuilder.build` and
+`ConfiguredFile.read`/`write`/`close` ran `open(2)`, `read(2)`, `write(2)` and
+`close(2)` inline on the virtual-thread carrier.  A regular file ignores
+`O_NONBLOCK` and epoll refuses it, so a stalled NFS/FUSE file (or a FIFO
+waiting for its peer) stopped every virtual thread on that carrier.
+`std.fs.read_to_bytes` / `read_to_string`, which open, read and close through
+`std.io`, inherited the defect although their doc comments promised pooled
+reads.  Pinned by `lang/tests/driver/test_std_io_carrier_blocking.py` (open,
+read and write cases; strict xfail on 0.36.3, passing now).
+
+**Fix.**
+- One submit-and-park runtime boundary, `drift_fs_file_op` (intrinsic
+  `lang.thread.fs_file_op`), following `std.fs.read_dir`: open, read, write and
+  close of a regular file, block device, directory or character device the
+  reactor cannot watch are each ONE job on the shared bounded blocking pool
+  (4 workers, 64 queued) while the virtual thread parks.  Results come back
+  through the read_dir result-handle table (`fs_result_status` / `_errno` /
+  `_value` / `_class` / `_copy_into` / `_free`).  The job owns its buffers (a
+  read lands in a job buffer copied out on completion; a write copies the
+  caller's bytes at submit) and its own `dup` of the descriptor, refcount 2
+  (VT + worker), so an operation abandoned on timeout or cancellation never
+  touches the caller's `Buffer` or a file that later reuses the descriptor
+  number.  An abandoned open's descriptor is closed by the runtime.
+- The open classifies the file once (`std.io.File` gains a class field):
+  pool class as above; pipes, sockets and character devices epoll accepts are
+  made nonblocking and use the reactor path.
+- FIFOs (Linux): the pool open job `stat()`s the path and does not open a FIFO;
+  the virtual thread opens it with `O_NONBLOCK`.  A read end whose `read()`
+  returns 0 polls once: POLLHUP/POLLIN is a real end of file (or data), no
+  event means no writer yet, so it parks on the reactor.  A write end with no
+  reader (`ENXIO`) retries with timed parks (10 ms growing to 100 ms) until a
+  reader opens or the deadline passes.  No pool worker is held while waiting
+  for a FIFO peer.
+- `drift_io_open` and the `lang.thread.io_open` intrinsic are deleted (one
+  contract, no shim).  `io_read` / `io_write` / `io_close` stay for the reactor
+  paths.
+
+**User-visible changes.**
+- Pool-class files report `"timeout"` (ETIMEDOUT), `"cancelled"` (ECANCELED)
+  and `"saturated"` (EAGAIN) from open/read/write/close, `"errno"` for syscall
+  failures.  A non-positive file timeout means no deadline for these
+  operations.  Reactor-class reads and writes keep the stream kinds
+  (`"errno"` / `IO_ERR_WOULD_BLOCK` on timeout).
+- Read or write after `close` returns `"errno"` EBADF without a syscall; a file
+  counts as closed from the `close` call on (except after `"saturated"`), and
+  `close` no longer retries on EINTR.
+- After an abandoned read or write the file position is unspecified (the job
+  may still complete in the pool).
+- A FIFO read end opens at once and its first read waits for a writer (before:
+  the open waited); a FIFO write end's open waits for a reader within the
+  timeout and then reports `"timeout"`.
+- `std.fs.read_to_bytes` / `read_to_string` are now carrier-safe (open, each
+  chunk read and close pooled).
+- Not changed: standard streams redirected to a regular file still set
+  `O_NONBLOCK` and can block a carrier on a stalling filesystem (tracked
+  separately); non-Linux targets do not meet clause 1 for these APIs.
+
+**Spec.**  Owner-approved text: `drift-stdlib-spec.md` conformance status
+(`std.io` files conform on Linux; redirected std streams non-conforming,
+tracked) and `drift-concurrency.md` "Internal blocking boundary" (FIFO and
+pollable files on the reactor; `std.io` file operations as pool consumers).
+
+**Tests.**  `test_std_io_carrier_blocking.py` loses its xfail marks and scales
+the compute-join deadline for sanitizer/valgrind/parallel lanes.  New
+`test_std_io_file_pool.py` (round trips, errno cases, prompt timeout per op,
+cancellation, saturation with a worker-entry barrier and recovery, abandon
+safety across fd reuse, `read_to_string` carrier safety, valgrind variants)
+and `test_std_io_fifo.py` (late writer, writer came and left, writer wrote and
+left, write end waits for a reader, write end times out with 80 waiters while
+`read_dir` is not saturated).  Test-only hooks: `DRIFT_IO_TEST_STALL_MS` /
+`DRIFT_IO_TEST_STALL_OPS` (stall pooled file ops) and
+`lang.thread.fs_test_file_op_entries` (worker-entry counter).  The codegen e2e
+fixture `std_io_buffer_set_len_clobbers_read_data`, which called
+`lang.thread.io_open` directly, now opens and closes its file with
+`lang.thread.fs_file_op` OPEN/CLOSE (status and handles checked) and keeps its
+raw `io_write` / `io_read` + `buffer_commit_read` byte checks unchanged.
+
+**Version and ABI.**  `DRIFTC_VERSION` 0.36.3 → 0.37.0 (user-visible stdlib
+behaviour).  `DRIFT_RT_ABI_VERSION` 22 → 23: new runtime exports, a deleted
+export and the `std.io.File` layout change cross the compiler/runtime boundary.
+The mismatch regression is `test_abi_mismatch_bidirectional_22_23`.
+**Migration:** rebuild everything — runtime archives (`just runtime-libs`), the
+deployed toolchain/PEX, and every compiled package and binary (the ABI stamp
+rejects stale ones at link time).  Code calling `lang.thread.io_open` directly
+must use `std.io.file_builder(...).build()` (or, for a raw descriptor,
+`lang.thread.fs_file_op` OPEN/CLOSE).
+
 ## 2026-12-20 (0.36.3: `just runtime-libs` Python is a variable and the Baton gate calls the recipe; missing-pex hint quotes the interpreter path; ABI 22 unchanged)
 
 **Build/deploy tooling follow-ups to 0.36.2 (not a language bug).**  The

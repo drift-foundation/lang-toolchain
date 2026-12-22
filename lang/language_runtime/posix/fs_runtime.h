@@ -6,6 +6,7 @@
 #include "string_runtime.h"
 
 /* Directory-walk backing `std.fs.read_dir` (POSIX), VT-safe by offload.
+ * (The `std.io` file operations further down share the result-handle table.)
  *
  * The ENTIRE walk — opendir, the readdir enumeration, per-entry UTF-8
  * validation, fstatat(..., AT_SYMLINK_NOFOLLOW) classification, and closedir —
@@ -53,5 +54,59 @@ int64_t drift_fs_result_free(int64_t handle);
 /* Test-only: count of directory walks that have entered a pool worker.  Used as
  * a worker-entry barrier in the saturation regression. */
 int64_t drift_fs_test_walk_entries(void);
+
+/* ---- std.io file operations (POSIX) ----------------------------------------
+ *
+ * drift_fs_file_op is the single submit-and-park entry for `std.io` files
+ * (`FileBuilder.build`, `ConfiguredFile.read`/`write`/`close`).  `op`:
+ *   1 OPEN        path, flags, mode.  Pool job.  On Linux it stat()s the path
+ *                 first; a FIFO is NOT opened (value -1, class FIFO) so a
+ *                 worker never waits for a FIFO peer.  Otherwise open() then
+ *                 classify the fd (see class below).
+ *   2 READ        fd, len.  Pool job reading up to len bytes into a job-owned
+ *                 buffer; copy out with drift_fs_result_copy_into.
+ *   3 WRITE       fd, buf, len.  The len bytes at buf are copied into the job
+ *                 at submit; one write() of them.  Value = bytes written.
+ *   4 CLOSE       fd.  Pool job closing fd (EINTR counts as closed).  The
+ *                 reactor watch, if any, is dropped first, on the caller.
+ *   5 FIFO_OPEN   path, flags, mode.  Inline (never pooled): open() with
+ *                 O_NONBLOCK added.  A FIFO write end with no reader fails with
+ *                 ENXIO; the caller retries with timed parks.
+ *   6 FIFO_PROBE  fd.  Inline poll(POLLIN) with zero timeout; value = mask
+ *                 1 IN, 2 HUP, 4 ERR (tells a FIFO's real end of file from
+ *                 "no writer has come yet" after read() returned 0).
+ *   7 CLASSIFY    fd.  Inline classification of an fd the caller already
+ *                 holds (value = fd).
+ * READ and WRITE run on a dup of fd taken at submit (the job owns its fd and
+ * its buffers), so an operation that runs after its caller abandoned it can
+ * never touch the caller's memory or a file that later reuses the number.
+ * Pool ops called off a VT run inline (refcount 1).
+ *
+ * Returns a result handle >= 1 (query with drift_fs_result_status / _errno /
+ * _value / _class / _copy_into, release with drift_fs_result_free) or the same
+ * negative sentinels as drift_fs_read_dir (-1 ENOMEM, -2 saturated, -4 timed
+ * out, -5 cancelled).  deadline_ms is absolute monotonic ms, 0 = none.
+ *
+ * File class (OPEN, FIFO_OPEN, CLASSIFY): 0 pool (regular files, block
+ * devices, directories, character devices epoll refuses; every fd off Linux),
+ * 1 reactor (made nonblocking; epoll can watch it), 2 FIFO (made nonblocking;
+ * reactor path with the FIFO end-of-file probe). */
+int64_t drift_fs_file_op(int64_t op, int64_t fd, DriftString path, void *buf, int64_t len,
+                         int64_t flags, int64_t mode, int64_t deadline_ms);
+
+/* fd (OPEN/FIFO_OPEN/CLASSIFY), byte count (READ/WRITE), 0 (CLOSE) or probe
+ * mask (FIFO_PROBE); -1 for a handle that is not a file-op result. */
+int64_t drift_fs_result_value(int64_t handle);
+
+/* File class of an OPEN/FIFO_OPEN/CLASSIFY result. */
+int64_t drift_fs_result_class(int64_t handle);
+
+/* Copy min(value, cap) bytes of a successful READ into dst; returns the count
+ * copied (0 for any other result). */
+int64_t drift_fs_result_copy_into(int64_t handle, void *dst, int64_t cap);
+
+/* Test-only: count of pooled file operations that have entered job_fn (a
+ * worker-entry barrier for the saturation regression). */
+int64_t drift_fs_test_file_op_entries(void);
 
 #endif  // DRIFT_FS_RUNTIME_H

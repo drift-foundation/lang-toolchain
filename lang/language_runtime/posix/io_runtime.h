@@ -5,7 +5,6 @@
 
 #include "string_runtime.h"
 
-int64_t drift_io_open(DriftString path, int64_t flags, int64_t mode);
 int64_t drift_io_close(int64_t fd);
 int64_t drift_io_read(int64_t fd, void *buf, int64_t len);
 int64_t drift_io_write(int64_t fd, const void *buf, int64_t len);

@@ -49,7 +49,6 @@ export {
 	test_eventfd_write,
 	test_timerfd_create,
 	test_timerfd_set,
-	io_open,
 	io_close,
 	io_read,
 	io_write,
@@ -64,6 +63,11 @@ export {
 	fs_result_kind,
 	fs_result_free,
 	fs_test_walk_entries,
+	fs_file_op,
+	fs_result_value,
+	fs_result_class,
+	fs_result_copy_into,
+	fs_test_file_op_entries,
 	vt_test_direct_resume_claims,
 	console_write,
 	console_writeln,
@@ -226,7 +230,6 @@ pub type ReactorHandle = Int;
 @intrinsic pub fn test_eventfd_write(fd: Int, value: Int) nothrow -> Void;
 @intrinsic pub fn test_timerfd_create() nothrow -> Int;
 @intrinsic pub fn test_timerfd_set(fd: Int, delay_ms: Int) nothrow -> Void;
-@intrinsic pub fn io_open(path: String, flags: Int, mode: Int) nothrow -> Int;
 @intrinsic pub fn io_close(fd: Int) nothrow -> Int;
 @intrinsic pub fn io_read(fd: Int, buf: mem.Ptr<Byte>, len: Int) nothrow -> Int;
 @intrinsic pub fn io_write(fd: Int, buf: mem.Ptr<Byte>, len: Int) nothrow -> Int;
@@ -254,6 +257,23 @@ pub type ReactorHandle = Int;
 // Test-only: count of directory walks that have entered a pool worker (a
 // worker-entry barrier for the saturation regression).
 @intrinsic pub fn fs_test_walk_entries() nothrow -> Int;
+// std.io files: the single submit-and-park file operation.  `op` is 1 OPEN
+// (path, flags, mode; pooled; on Linux a FIFO is reported unopened), 2 READ
+// (fd, len; pooled into a job-owned buffer), 3 WRITE (fd, buf, len; pooled; the
+// bytes are copied at submit), 4 CLOSE (fd; pooled), 5 FIFO_OPEN (inline
+// nonblocking open), 6 FIFO_PROBE (fd; inline zero-timeout poll), 7 CLASSIFY
+// (fd; inline).  READ/WRITE run on the job's own dup of `fd`.  Same handle /
+// sentinel contract as `fs_read_dir`; read the outcome with `fs_result_status`,
+// `fs_result_errno`, `fs_result_value` (fd, byte count or probe mask),
+// `fs_result_class` (0 pool, 1 reactor, 2 FIFO) and `fs_result_copy_into` (READ
+// data), then `fs_result_free`.  See lang/language_runtime/posix/fs_runtime.h.
+@intrinsic pub fn fs_file_op(op: Int, fd: Int, path: String, buf: mem.Ptr<Byte>, len: Int, flags: Int, mode: Int, deadline_ms: Int) nothrow -> Int;
+@intrinsic pub fn fs_result_value(handle: Int) nothrow -> Int;
+@intrinsic pub fn fs_result_class(handle: Int) nothrow -> Int;
+@intrinsic pub fn fs_result_copy_into(handle: Int, buf: mem.Ptr<Byte>, cap: Int) nothrow -> Int;
+// Test-only: count of pooled file operations that have entered a pool worker
+// (a worker-entry barrier for the saturation regression).
+@intrinsic pub fn fs_test_file_op_entries() nothrow -> Int;
 // Test-only: count of reactor DIRECT-resume claims won (PARKED→READY taken by
 // the poller, not a competing unpark/cancel).  Lets a race test wait until the
 // reactor has actually won the claim before cancelling into the READY→RUNNING
