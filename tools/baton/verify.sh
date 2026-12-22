@@ -1,8 +1,10 @@
 #!/bin/sh
 # Verification gate for Baton Jobs on drift-lang.
 #
-# Run from any directory as `sh tools/baton/verify.sh`; it works on the
-# checkout that contains it. Job usage:
+# Run from any directory as `sh tools/baton/verify.sh [PYTEST_PATH...]`; it
+# works on the checkout that contains it. Optional arguments are extra pytest
+# paths (relative to the checkout root), run in the same pytest invocation as
+# the default set; with none, only the default set runs. Job usage:
 #   --verification sh --verification tools/baton/verify.sh
 #
 # Environment it relies on (the drift-lang team worker image):
@@ -46,4 +48,4 @@ if ! command -v just >/dev/null 2>&1; then
 	exit 2
 fi
 just RUNTIME_LIBS_PYTHON="$python" runtime-libs
-PYTHONPATH=. exec "$python" -m pytest -n8 lang/tests/driver/test_deploy_pex_scie.py tools/deploy tools/baton
+PYTHONPATH=. exec "$python" -m pytest -n8 lang/tests/driver/test_deploy_pex_scie.py tools/deploy tools/baton "$@"
