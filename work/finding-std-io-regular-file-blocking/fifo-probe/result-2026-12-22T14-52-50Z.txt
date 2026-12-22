@@ -1,0 +1,23 @@
+OK   A1 poll, no writer yet: got none, want none
+OK   A2 epoll, no writer yet: got none, want none
+OK   A3 read, no writer yet (the fake EOF): got b'', want b''
+OK   B1 poll, writer open, no data: got none, want none
+OK   B2 read, writer open, no data: got EAGAIN, want EAGAIN
+OK   C1 poll, data: got IN, want IN
+OK   C2 epoll, data: got IN, want IN
+OK   C3 read data: got b'x', want b'x'
+OK   D1 poll after writer closed: got HUP, want HUP
+OK   D2 epoll after writer closed: got HUP, want HUP
+OK   D3 read after writer closed: got b'', want b''
+OK   E1 poll, writer wrote+closed: got IN|HUP, want IN|HUP
+OK   E2 read data: got b'yz', want b'yz'
+OK   E3 poll after drain: got HUP, want HUP
+OK   F1 poll, writer came and left, no data: got HUP, want HUP
+OK   G1 poll, new writer open: got none, want none
+OK   H1 epoll wakes when a late writer writes: got IN|HUP, want IN|HUP
+     (woke after 0.30s)
+OK   H2 read late data: got b'late', want b'late'
+OK   W1 write open, no reader: got ENXIO, want ENXIO
+OK   W2 write open after reader: got opened, want opened
+ALL OK
+kernel 6.17.0-41-generic
