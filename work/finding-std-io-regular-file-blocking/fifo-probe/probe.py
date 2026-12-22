@@ -15,7 +15,7 @@ def check(name, got, want):
     print(f"{'OK  ' if got == want else 'FAIL'} {name}: got {got}, want {want}")
     return got == want
 ok = True
-d = tempfile.mkdtemp(); p = os.path.join(d, 'f'); os.mkfifo(p)
+d = tempfile.mkdtemp(); p = os.path.join(d, 'f'); os.mkfifo(p)  # drift-tmp-root-audit: allow standalone FIFO probe, not run by tests
 
 # A. read side, no writer ever
 r = os.open(p, os.O_RDONLY | os.O_NONBLOCK)

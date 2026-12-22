@@ -23,7 +23,10 @@
 # TMPDIR, XDG_CACHE_HOME and PYTHONPYCACHEPREFIX are on the Run's disk-backed
 # temp space and allow execution. PEX_ROOT and XDG_CACHE_HOME are pointed under
 # $TMPDIR; the warmed pex cache is copied there first so the Python download is
-# not repeated; resolving wheels still reaches the package index.
+# not repeated; resolving wheels still reaches the package index. DRIFT_TMP_ROOT
+# is pointed under $TMPDIR too, so the tests' session temp root (compiled test
+# programs, several GiB) stays out of the checkout: Baton counts every file in
+# the checkout, git-ignored ones included, against its size ceiling.
 set -eu
 
 : "${TMPDIR:?TMPDIR must name a writable, disk-backed scratch directory}"
@@ -37,8 +40,9 @@ cd "$repo_root"
 
 PEX_ROOT="$TMPDIR/pex"
 XDG_CACHE_HOME="$TMPDIR/cache"
-export PEX_ROOT XDG_CACHE_HOME
-mkdir -p "$PEX_ROOT" "$XDG_CACHE_HOME"
+DRIFT_TMP_ROOT="$TMPDIR/drift-tmp"
+export PEX_ROOT XDG_CACHE_HOME DRIFT_TMP_ROOT
+mkdir -p "$PEX_ROOT" "$XDG_CACHE_HOME" "$DRIFT_TMP_ROOT"
 cp -a /opt/drift-pex-root/. "$PEX_ROOT"/
 df -h "$TMPDIR"
 

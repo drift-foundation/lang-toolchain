@@ -107,6 +107,8 @@ def _audit_root_paths(repo_root: Path) -> list[Path]:
 
 def _looks_like_elf(path: Path) -> bool:
 	"""Cheap ELF magic check.  Avoids nm-ing every random file under tmp."""
+	if not path.is_file():  # a FIFO left by a test would block open() forever
+		return False
 	try:
 		with path.open("rb") as fh:
 			return fh.read(4) == b"\x7fELF"
