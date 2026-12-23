@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # PYTEST_DEBUG_TEMPROOT).  See doc/conventions/tmp-root.md.
 sys.path.insert(0, str(ROOT))
 from lang.test_support.drift_tmp import session_root as _drift_session_root
+from lang.versions import PYTHON_FLOOR, PYTHON_FLOOR_SOURCE
 
 
 def _run(cmd: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None, timeout: int = 30) -> subprocess.CompletedProcess[str]:
@@ -35,6 +36,21 @@ def _warn(msg: str) -> None:
 	print(f"deps-check: warning: {msg}", file=sys.stderr)
 
 
+def python_floor_problem(version_info: tuple = sys.version_info, executable: str = sys.executable) -> str | None:
+	"""Why this interpreter is below the toolchain floor, or None when it is not.
+
+	The floor is lang/versions.py PYTHON_FLOOR.  A `.venv` made from an older
+	Python would build, test and deploy (scies bundle its major.minor) on it.
+	"""
+	found = tuple(version_info[:2])
+	if found >= PYTHON_FLOOR:
+		return None
+	return (
+		f"Python {found[0]}.{found[1]} ({executable}) is below the toolchain floor "
+		f"{PYTHON_FLOOR[0]}.{PYTHON_FLOOR[1]}; {PYTHON_FLOOR_SOURCE}"
+	)
+
+
 def _check_pkg_lib(lib: str) -> bool:
 	res = _run(["pkg-config", "--exists", lib])
 	return res.returncode == 0
@@ -43,7 +59,16 @@ def _check_pkg_lib(lib: str) -> bool:
 def main() -> int:
 	ap = argparse.ArgumentParser()
 	ap.add_argument("--quiet", action="store_true", help="suppress success output")
+	ap.add_argument("--python-only", action="store_true", help="check only the Python floor (used by `just venv`)")
 	args = ap.parse_args()
+
+	floor_problem = python_floor_problem()
+	if floor_problem is not None:
+		return _fail(floor_problem)
+	if args.python_only:
+		if not args.quiet:
+			print("deps-check: python ok")
+		return 0
 
 	clang = _check_cmd("clang")
 	if clang is None:

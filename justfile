@@ -19,18 +19,39 @@ default: deps-check test
 deps-check:
 	PYTHONPATH=. ./.venv/bin/python3 tools/deps_check.py
 
+# Python that `just venv` makes a missing ./.venv from.  It must be at
+# least the toolchain floor (lang/versions.py PYTHON_FLOOR, 3.15); see
+# README.md "Prerequisites" for where to get it.  Override on the command
+# line, e.g. `just VENV_PYTHON=$HOME/.local/python/3.15.3/bin/python3 venv`.
+VENV_PYTHON := "python3.15"
+
 # Bootstrap the local Python venv (`./.venv`) that every other recipe
 # assumes exists.  Run once after a fresh clone, before `just test`.
 # Idempotent: with a healthy existing venv this is just a cheap
 # deps-check; a broken/incomplete venv gets requirements (re)installed;
-# a missing venv is created from scratch.  Normal test targets do NOT
-# depend on this recipe and never reinstall dependencies themselves.
+# a missing venv is created from scratch from VENV_PYTHON.  An
+# interpreter (VENV_PYTHON, or an existing ./.venv) below the Python
+# floor is refused; an old ./.venv is left in place for you to remove.
+# Normal test targets do NOT depend on this recipe and never reinstall
+# dependencies themselves.
 venv:
 	#!/usr/bin/env bash
 	set -euo pipefail
 	if [[ ! -x .venv/bin/python3 ]]; then
-		echo "[venv] creating ./.venv ..."
-		python3 -m venv .venv
+		py={{quote(VENV_PYTHON)}}
+		if ! command -v "${py}" >/dev/null 2>&1; then
+			echo "[venv] error: VENV_PYTHON '${py}' not found; set VENV_PYTHON to a CPython 3.15+ interpreter (see README.md \"Prerequisites\")" >&2
+			exit 1
+		fi
+		if ! PYTHONPATH=. "${py}" tools/deps_check.py --python-only --quiet; then
+			echo "[venv] error: refusing to make ./.venv from '${py}'; set VENV_PYTHON to a CPython 3.15+ interpreter" >&2
+			exit 1
+		fi
+		echo "[venv] creating ./.venv from ${py} ..."
+		"${py}" -m venv .venv
+	elif ! PYTHONPATH=. ./.venv/bin/python3 tools/deps_check.py --python-only --quiet; then
+		echo "[venv] error: ./.venv failed the Python floor check; remove it (rm -rf .venv) and run \`just VENV_PYTHON=<CPython 3.15+> venv\`" >&2
+		exit 1
 	elif PYTHONPATH=. ./.venv/bin/python3 tools/deps_check.py >/dev/null 2>&1; then
 		echo "[venv] ./.venv OK (deps-check passed)."
 		exit 0
@@ -589,6 +610,9 @@ deploy *ARGS:
 	if [[ ${#args[@]} -gt 0 && "${args[0]}" == "--" ]]; then
 		args=("${args[@]:1}")
 	fi
+	# Refuse a .venv below the Python floor before the prepublish step or
+	# deploy.py builds anything: the scies bundle its major.minor.
+	PYTHONPATH=. ./.venv/bin/python3 tools/deps_check.py --python-only --quiet
 	# Pick up author identity from env ONLY when the caller didn't
 	# pass the corresponding flag explicitly.  Explicit CLI args
 	# always win -- argparse uses the LAST occurrence of a repeated

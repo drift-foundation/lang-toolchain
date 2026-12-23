@@ -76,14 +76,26 @@ The goal is to confirm your environment can run the full Drift pipeline (parser/
 
 Install these host packages up front for a normal full build/test workflow:
 
-- Python 3.13+
-- `python3-venv`
+- CPython 3.15+ (the floor: `just venv`, `just deps-check` and `just deploy` refuse anything older; see below)
 - `just`
 - LLVM/Clang (`clang` on PATH; clang-20 recommended)
 - `pkg-config`
 - `binutils-gold` (`ld.gold`)
 - `libdw-dev`, `libunwind-dev`, `libelf-dev`
 - `ripgrep` (`rg`) (needed by stdlib package build/publish recipes)
+
+Neither Ubuntu 25.10 nor Debian 13 packages Python 3.15. Install the python-build-standalone `install_only`
+build, pinned by release and sha256. It is the same CPython the deployed `driftc`/`drift` scies bundle (the deploy
+bundles its own interpreter's `major.minor`), and it includes `venv`, `pip` and the headers:
+
+```bash
+# CPython 3.15.3, python-build-standalone release 20261215, install_only build (x86_64 Linux)
+f=cpython-3.15.3+20261215-x86_64-unknown-linux-gnu-install_only.tar.gz
+curl -fL -o "$f" "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.15.3%2B20261215-x86_64-unknown-linux-gnu-install_only.tar.gz" &&
+echo "77d546b24ce1aa47a12680ce41ed6daab65f55777fe56de6592a1bab71dbe49f  $f" | sha256sum -c - &&
+mkdir -p "$HOME/.local/python/3.15.3" &&
+tar -xzf "$f" -C "$HOME/.local/python/3.15.3" --strip-components=1
+```
 
 Then create the venv, install Python deps, and run `just deps-check` as the final wiring check.
 
@@ -97,7 +109,15 @@ For **deploy** (`just deploy`), you also need `pex` in the project venv. It is p
 ### 1.2 Create virtualenv and install Python deps
 
 ```bash
-python3 -m venv .venv
+just VENV_PYTHON="$HOME/.local/python/3.15.3/bin/python3" venv
+```
+
+`just venv` makes `.venv` from `VENV_PYTHON` (default: `python3.15` on `PATH`) and installs `requirements.txt`.
+It refuses an interpreter below 3.15, and an existing `.venv` below 3.15: remove that one (`rm -rf .venv`) and run
+the recipe again. By hand, the same steps are:
+
+```bash
+"$HOME/.local/python/3.15.3/bin/python3" -m venv .venv
 ./.venv/bin/python3 -m pip install -U pip
 ./.venv/bin/python3 -m pip install -r requirements.txt
 ```

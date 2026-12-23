@@ -1,5 +1,52 @@
 # Drift development history
 
+## 2026-12-23 (0.39.0: the toolchain moves to CPython 3.15; Python floor 3.15 enforced by `just venv`, `just deps-check` and the deploy)
+
+**Python.**  The toolchain is built, tested and deployed on CPython 3.15
+(3.15.3, python-build-standalone `install_only`, release `20261215`, sha256
+`77d546b24ce1aa47a12680ce41ed6daab65f55777fe56de6592a1bab71dbe49f`).  The
+deployed `bin/driftc` and `bin/drift` scies bundle the deploy interpreter's
+`major.minor`, so they now bundle CPython 3.15.  The phase-1 probe found every
+pin installs from a cp315/abi3/pure wheel, the deploy gate passes and compile
+time is about 7 % lower than on 3.13; no source change was needed.
+
+**One floor, refused below.**  `lang/versions.py` `PYTHON_FLOOR = (3, 15)`
+(with `PYTHON_FLOOR_SOURCE`, where to get it) is the one floor:
+- `just deps-check` (`tools/deps_check.py`) fails first thing on an interpreter
+  below it; `--python-only` runs only that check.
+- `just venv` makes a missing `.venv` from `VENV_PYTHON` (new variable, default
+  `python3.15` on `PATH`) and refuses one below the floor or not found.  An
+  existing `.venv` below the floor is refused and left in place, not upgraded.
+- The deploy refuses an interpreter below the floor before building anything:
+  `just deploy` checks `.venv` before the author prepublish step, `deploy.py`
+  right after parsing its arguments, and `build_driftc_pex` /
+  `build_drift_pex` before running pex (`require_python_floor()` in
+  `tools/deploy/steps/pex.py`), so an old venv cannot ship an old scie.
+- Pinned by `tools/deploy/test_python_floor.py`, against a stand-in
+  interpreter that reports 3.13/3.14 (refused) or 3.15+ (accepted).
+
+**Dependencies.**  `requirements.txt` exact-pins the transitive packages that
+came in unpinned: cffi 2.1.1 (via cryptography; cryptography requires
+`cffi>=2.1.1` on 3.15), pycparser 3.12 (via cffi) and execnet 2.1.2 (via
+pytest-xdist), each its latest release.  `tomli` and `exceptiongroup` are
+dropped: they are backports pytest requires only below Python 3.11, and nothing
+in the tree imports them.
+
+**Docs.**  `README.md` and `doc/toolchain-build-workflow.md` give the 3.15
+floor, the python-build-standalone download with its sha256, and how to make
+`.venv` from it (`just VENV_PYTHON=... venv`); `python3-venv` is no longer a
+prerequisite.  `doc/perf-analysis-mypyc.md` is labelled a 3.13-era record.
+
+**Migration.**  Install CPython 3.15 (README "Prerequisites": the
+python-build-standalone 3.15.3 archive, checked against its sha256, unpacked
+to e.g. `$HOME/.local/python/3.15.3`).  Recreate the venv, since a 3.13 `.venv`
+is refused: `rm -rf .venv && just VENV_PYTHON="$HOME/.local/python/3.15.3/bin/python3" venv`.
+Redeploy for the 3.15 scies.  The ownership-corpus baseline records the
+Python version in its toolchain fingerprint and must be re-observed on 3.15
+(`just ownership-corpus-verify` / promote).  No language, stdlib,
+package-format or runtime ABI change (`DRIFT_RT_ABI_VERSION` stays 23); the
+minor bump is for the changed prerequisite and the bundled CPython.
+
 ## 2026-12-23 (0.38.0: toolchain Python dependencies at current releases; pex and zstandard pinned; llvmlite out of the driftc PEX)
 
 **Dependency refresh.**  `requirements.txt` moves every pin to its latest

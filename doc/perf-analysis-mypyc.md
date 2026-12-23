@@ -10,6 +10,12 @@ Environment: Linux x86_64, Python 3.13, `mypy[mypyc]==2.1.0`
 installed into the project venv (system needed
 `python3.13-dev` for `Python.h`).
 
+This is a 3.13-era record (0.32.22): the numbers and the install notes are
+from Python 3.13. Since 0.39.0 the toolchain floor is CPython 3.15 from
+python-build-standalone, which ships `Python.h` itself
+(`include/python3.15/`), so the `python3.13-dev` step below is not needed
+to reproduce the spike on the current toolchain.
+
 ## Goal
 
 Evaluate whether mypyc can compile driftc mostly as-is, and whether
@@ -181,7 +187,8 @@ the above sequence still leaves driftc uncompetitive on cold-start
 
 ```bash
 .venv/bin/pip install 'mypy[mypyc]'
-# system: sudo apt install python3.13-dev  (one-time, for Python.h)
+# 3.13-era: sudo apt install python3.13-dev  (one-time, for Python.h); not needed with the
+# python-build-standalone 3.15 .venv, which ships Python.h
 
 cat > /tmp/mypyc_spike/setup.py <<'PY'
 from setuptools import setup

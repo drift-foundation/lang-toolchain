@@ -480,3 +480,167 @@ echo "run-all-tests.sh rc=$rc_suite; ownership-corpus-verify rc=$rc_corpus; depl
   from the pbs interpreter, test temp trees under `$DRIFT_TMP_ROOT`). It is not kept.
 - Not run, by the brief's rules: the full suite, the memcheck and ASAN lanes, the ownership corpus and a
   signed deploy. They are listed above for the owner.
+
+# Progress: Python upgrade, phase 2 (the switch to CPython 3.15, 0.39.0)
+
+Implementer-owned. Written for the Job that replaces 00F (brief: `JOB-switch.md`). Source: `bc2fdf95`. Run
+2026-12-23 in the worker image (image v6: `/opt/drift-venv` is python-build-standalone 3.15.3, `Python 3.15.3
+(main, Dec 15 2026, 20:44:05) [Clang 23.1.3 ]`). Owner rulings applied as written in `JOB-switch.md`; the Job
+inbox and the ruling history were empty.
+
+## Phase-1 "fixes phase 2 needs", revalidated against `bc2fdf95`
+
+All still applied: `just venv` used `python3` on PATH; `tools/deps_check.py` had no Python check; the deploy
+bundled whatever `major.minor` ran it; the docs said "Python 3.13+"; `driftc-wrapper.sh` said "Python 3.10+";
+`doc/perf-analysis-mypyc.md` named `python3.13-dev`. Nothing in the tree imports `tomli` or `exceptiongroup`
+(`git grep`), and pytest 9.2.0 requires them only below 3.11 (`exceptiongroup>=1; python_version < "3.11"`,
+`tomli>=2; python_version < "3.11"`, from its installed metadata). cryptography 51.0.1 requires
+`cffi>=2.1.1` on 3.15.
+
+## What changed
+
+- **One floor.** `lang/versions.py`: `PYTHON_FLOOR = (3, 15)` and `PYTHON_FLOOR_SOURCE` (where to get it; the
+  refusals print it). `from __future__ import annotations` added so the module still imports on an old Python
+  that is about to be refused.
+- **`just deps-check`** (`tools/deps_check.py`): `python_floor_problem()` runs first in `main()`, before clang,
+  pkg-config or the compile; below the floor it fails with the found version, the interpreter path, the floor and
+  the source. New `--python-only` runs only that check (`just venv` and `just deploy` use it).
+- **`just venv`**: new `VENV_PYTHON` variable, default `python3.15` (the name distro, deadsnakes and pbs installs
+  all provide). A missing `.venv` is made from it only if it exists and passes `deps_check.py --python-only`;
+  otherwise the recipe refuses with a message naming `VENV_PYTHON` and README "Prerequisites". An existing
+  `.venv` that fails the floor check is refused and left in place (no `rm -rf` from the recipe; the message says
+  to remove it and rerun), instead of the old path that would reinstall requirements into it.
+- **The deploy**: `require_python_floor()` in `tools/deploy/steps/pex.py`, called
+  - by `deploy.py` right after argument parsing, before the key check, metadata, runtime archives or PEX;
+  - at the top of `build_driftc_pex` / `build_drift_pex`, before pex runs, so the other entry points (the
+    `justfile` pex-e2e recipe, tests) are covered too;
+  - and `just deploy` runs `deps_check.py --python-only` on `.venv` before `deploy-prepublish-stdlib-author`,
+    which would otherwise build and sign the stdlib first.
+  `detect_python_version()` is unchanged: a 3.15 interpreter still bundles 3.15.
+- **`requirements.txt`**: `cffi==2.1.1`, `pycparser==3.12`, `execnet==2.1.2` added (each the latest release on
+  PyPI, `pip index versions`, 2026-12-23; the same versions the image venv resolved); `tomli` and
+  `exceptiongroup` removed. A fresh venv from the image's 3.15.3 installs exactly the 15 pins plus pip, and
+  `pip check` reports no broken requirements (checked by hand under `$TMPDIR`, not kept).
+- **Docs**: `README.md` and `doc/toolchain-build-workflow.md` give the floor, say neither Ubuntu 25.10 nor
+  Debian 13 packages 3.15, give the pbs download (URL, file name, sha256 check, unpack to
+  `$HOME/.local/python/3.15.3`) and `just VENV_PYTHON=... venv`; `python3-venv` is dropped from the
+  prerequisites (pbs ships `venv`). `doc/perf-analysis-mypyc.md` is labelled a 3.13-era record and its
+  `python3.13-dev` hint says pbs 3.15 ships `Python.h`.
+- **`tools/deploy/driftc-wrapper.sh`**: nothing installs it (no reference in `tools/deploy/steps`, `deploy.py` or
+  the `justfile`; `bin/driftc` is the PEX scie). Only two existing tests mention it, in a docstring and an
+  assertion message (`lang/tests/driver/test_deploy_runtime_readonly.py:127,236`). Deleting it would mean
+  editing those existing tests, which AGENTS.md reserves for an explicit OK, so I fixed the comment
+  ("Python 3.15+ (the toolchain floor, lang/versions.py PYTHON_FLOOR)") and leave the deletion to the owner.
+- **Version**: `DRIFTC_VERSION` 0.38.0 → 0.39.0; `DRIFT_RT_ABI_VERSION` stays 23. `doc/history.md` entry with
+  the migration (install 3.15, `rm -rf .venv`, `just VENV_PYTHON=... venv`, redeploy, re-observe the
+  ownership-corpus baseline).
+
+Not changed: `lang/tests/driver/test_deps.py` (it runs the whole deps-check, which needs pkg-config; the owner runs
+it), clang/LLVM, the worker image, the ownership-corpus baseline.
+
+## Regressions: `tools/deploy/test_python_floor.py` (21 tests after correction 1; 19 in the first proposal)
+
+In `tools/deploy` so the declared gate collects them. A stand-in interpreter (a `sh` wrapper that runs the test
+interpreter with a `sitecustomize` setting `sys.version_info` to a chosen version, and records each invocation)
+stands for an old Python.
+
+- deps-check: 3.13 and 3.14 refused by the full `deps_check.py` (one `deps-check:` line, so nothing after the
+  floor ran); `--python-only` refuses 3.13 and accepts 3.15, 3.16, 4.0.
+- deploy: `deploy.py` under 3.13 exits 1 with the floor message, prints no `[deploy]` line and creates nothing
+  under `--dest`'s parent; `build_driftc_pex` / `build_drift_pex` under a patched `sys.version_info` 3.13 raise
+  `SystemExit(1)` without running pex (patched `subprocess.run` asserts) or creating `dist`;
+  `require_python_floor()` accepts 3.15.3 and 3.16.0; `just deploy` with a 3.13 `.venv` fails on the floor before
+  the prepublish step (no `DRIFT_SIGN_KEY_FILE` complaint, no `build/`, the only recipe call to the venv Python
+  is the floor check).
+- venv: `VENV_PYTHON` defaults to `python3.15`; a 3.13 `VENV_PYTHON` is refused and no `.venv` is made; a missing
+  one is refused; a 3.15 one is accepted and asked for `-m venv .venv` (the stand-in fails that step on purpose,
+  so no real venv is built); an existing 3.13 `.venv` is refused, left untouched, and nothing is installed.
+- `PYTHON_FLOOR == (3, 15)`; the stand-in really reports the chosen version, and records and refuses `-m venv`
+  (exit 3) and `-m pip` (exit 4) before exec, so no test can reach pip in the interpreter running pytest.
+
+The `venv`/`deploy` tests copy the `justfile` into a temp checkout with `lang/` and `tools/` symlinked to the real
+tree. The recorded calls ignore `tools/pytest_jobs.py`: the `justfile` runs `.venv/bin/python3
+tools/pytest_jobs.py` at parse time for `PYTEST_AUTO_JOBS`.
+
+## Verification (attachments `logs/`, each with `.log` and `.ledger.json`)
+
+Runs were sequential, in copies under `$TMPDIR` so the gate's `build/runtime_libs` and pytest cache stayed out of
+the checkout: the base is `git archive bc2fdf95` (tree `b812714b…`, equal to `bc2fdf95^{tree}`); the candidate is
+`cp -a` of the checkout, `diff -r -x .git` identical to it at run time. Environment: as `tools/baton/verify.sh`
+sets it (`PEX_ROOT`, `XDG_CACHE_HOME`, `DRIFT_TMP_ROOT` under `$TMPDIR`), pytest `-n8`, 32 cores.
+
+| run | command | result | duration |
+|---|---|---|---|
+| `base-gate` | `sh tools/baton/verify.sh lang/tests/driver/test_deploy_pex_scie.py -rA --junitxml=…` on base | rc 0; 36 collected, 36 executed, 36 passed, 0 skipped | 63.0 s |
+| `base-plus-new-regressions` | the new test file on base | rc 1; collection error: base `lang.versions` has no `PYTHON_FLOOR` | 0.9 s |
+| `base-plus-new-regressions-literal-floor` | the same file with that import replaced by `PYTHON_FLOOR = (3, 15)` (`base-variant-test_python_floor.py`) on base | rc 1; 19 collected, 19 executed, 2 passed, 17 failed: every behaviour test fails on base; the two passing are the constant and the stand-in self-check | 1.6 s |
+| `candidate-gate` | `sh tools/baton/verify.sh lang/tests/driver/test_deploy_pex_scie.py -rA --junitxml=…` on the candidate | rc 0; **55 collected, 55 executed, 55 passed, 0 failed, 0 skipped** (the 36 above plus the 19 new) | 58.7 s |
+| `candidate-driftc-version` | `PYTHONPATH=. /opt/drift-venv/bin/python3 -m lang.driftc --version` | `driftc 0.39.0 (ABI 23)` | 0.5 s |
+
+The gate builds the driftc/drift scies on the image's 3.15.3 and checks that the scie's interpreter `major.minor`
+equals the build interpreter's, so it covers "3.15 ships 3.15". After these runs only this file changed
+(`work/` only); no code or test byte differs from what was tested.
+
+## Owner host commands (on a host with 3.15)
+
+```sh
+# 1. CPython 3.15.3 and a fresh .venv (README "Prerequisites" has the download and sha256 check)
+rm -rf .venv && just VENV_PYTHON="$HOME/.local/python/3.15.3/bin/python3" venv
+just deps-check
+# 2. the floor regressions and the deps smoke the image cannot run (no pkg-config there)
+PYTHONPATH=. ./.venv/bin/python3 -m pytest -v tools/deploy/test_python_floor.py lang/tests/driver/test_deps.py
+# 3. full suite
+./run-all-tests.sh
+# 4. signed deploy to a fresh destination, then check the bundled CPython.
+#    Needs DRIFT_SIGN_KEY_FILE already exported (the host's provisioned base64 32-byte Ed25519 seed file).
+: "${DRIFT_SIGN_KEY_FILE:?export DRIFT_SIGN_KEY_FILE first}"
+dest=$(mktemp -d)/drift
+just deploy -- --dest "$dest"
+"$dest/bin/driftc" --version                      # driftc 0.39.0 (ABI 23)
+SCIE=inspect "$dest/bin/driftc" | grep -F cpython-3.15.3+20261215
+echo "deploy tree: $dest"
+# 5. ownership corpus: the baseline fingerprint records Python 3.13.7; re-observe on 3.15, then promote
+just ownership-corpus-verify
+just ownership-corpus-promote
+```
+
+Optional: with the old 3.13 `.venv` kept aside, `just venv` and `just deps-check` should both refuse it.
+
+## Open, for the owner
+
+- `typing_extensions==4.16.0` stays pinned: cryptography needs it only below 3.11 and nothing in the tree imports
+  it, so it is in the same position as tomli/exceptiongroup, but the ruling named only those two.
+- `tools/deploy/driftc-wrapper.sh` is dead (see above); deleting it needs the two test-text edits.
+- The cross-team release announcement (AGENTS.md "Announcements") is the host's to publish; not done here.
+
+## Correction 1 (review of the first proposal, checkpoint `e2b907d7`)
+
+1. Stand-in isolation. The stand-in `python3` (`tools/deploy/test_python_floor.py` `_WRAPPER`) now records and
+   refuses `-m pip` (exit 4) as well as `-m venv` (exit 3) before it execs the test interpreter, so a regressed
+   recipe cannot upgrade or install into the environment running pytest. New self-check
+   `test_stand_in_refuses_venv_and_pip[venv-3|pip-4]`: nothing is printed, the call is logged.
+   `test_venv_refuses_existing_venv_below_floor` keeps its assertion that the only recorded call is the floor
+   check (no install attempted). Mutation check (`logs/mutant-existing-venv-guard-removed.log`, a `git archive
+   e2b907d7` copy under `$TMPDIR` with the candidate test file and the existing-venv `elif` guard deleted from the
+   `justfile`): the recipe reaches `-m pip install --upgrade pip`, the stand-in refuses it, `just` fails with exit
+   code 4 and the test fails; `/opt/drift-venv` `pip --version` and `pip freeze` digest were identical before and
+   after.
+2. Owner host commands, step 4: requires an already exported `DRIFT_SIGN_KEY_FILE` (`${…:?}` check), saves the
+   destination in `dest`, and reuses it for `just deploy -- --dest`, `driftc --version` and `SCIE=inspect`, as in
+   the phase-1 owner script. `bash -n` parses the block.
+3. README.md and `doc/toolchain-build-workflow.md`: download, `sha256sum -c`, `mkdir` and `tar` are chained with
+   `&&`. Checked by running the block with the download replaced by a bogus file: `sha256sum` fails, rc 1, and no
+   install directory is created.
+
+Verification, sequential, on `/opt/drift-venv` (CPython 3.15.3), `tools/baton/verify.sh` with `-n8`:
+
+| run | command | result | duration |
+|---|---|---|---|
+| `base-gate` | `sh tools/baton/verify.sh lang/tests/driver/test_deploy_pex_scie.py -rA --junitxml=…` on a `git archive e2b907d7` copy | rc 0; 55 collected, 55 executed, 55 passed, 0 skipped | 61 s |
+| `candidate-gate` | the same, in this checkout (correction 1) | rc 0; **57 collected, 57 executed, 57 passed, 0 failed, 0 skipped** (55 + the two stand-in self-checks) | 58 s |
+| `mutant-existing-venv-guard-removed` | `pytest -v tools/deploy/test_python_floor.py -k "existing_venv or stand_in"` on the mutant copy | rc 1; 4 selected, 3 passed, 1 failed (the intended failure, recipe exit 4 on the refused pip) | <1 s |
+
+Changed paths in this correction: `tools/deploy/test_python_floor.py`, `README.md`,
+`doc/toolchain-build-workflow.md`, `work/finding-python-upgrade/PROGRESS.md`.
+
+State: awaiting review.

@@ -144,8 +144,7 @@ for the packaging/signing workflow.
 
 Build/test requirements (Linux):
 
-- Python 3.13+
-- `python3-venv`
+- CPython 3.15+ (the floor: `just venv`, `just deps-check` and `just deploy` refuse anything older)
 - LLVM/Clang (`clang` on PATH; clang-20 recommended)
 - `just` (task runner)
 - `pkg-config`
@@ -154,6 +153,27 @@ Build/test requirements (Linux):
 - `ripgrep` (`rg`) for stdlib package publish/build recipes
 - `pex` (Python package; deploy only) — pinned in `requirements.txt`; `just venv` installs it
 
-After installing those, create the venv and run `just deps-check` to verify the machine is fully wired for the current runtime/test flow.
+Neither Ubuntu 25.10 nor Debian 13 packages Python 3.15. Use the python-build-standalone `install_only`
+build: the same CPython the deployed `driftc`/`drift` bundle. It includes `venv`, `pip` and the headers:
+
+```bash
+# CPython 3.15.3, python-build-standalone release 20261215, install_only build (x86_64 Linux)
+f=cpython-3.15.3+20261215-x86_64-unknown-linux-gnu-install_only.tar.gz
+curl -fL -o "$f" "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.15.3%2B20261215-x86_64-unknown-linux-gnu-install_only.tar.gz" &&
+echo "77d546b24ce1aa47a12680ce41ed6daab65f55777fe56de6592a1bab71dbe49f  $f" | sha256sum -c - &&
+mkdir -p "$HOME/.local/python/3.15.3" &&
+tar -xzf "$f" -C "$HOME/.local/python/3.15.3" --strip-components=1
+```
+
+After installing those, create the venv from that interpreter and run `just deps-check` to verify the machine is
+fully wired for the current runtime/test flow:
+
+```bash
+just VENV_PYTHON="$HOME/.local/python/3.15.3/bin/python3" venv
+just deps-check
+```
+
+`VENV_PYTHON` defaults to `python3.15` on `PATH`. A `.venv` made from an older Python is refused, not upgraded:
+remove it (`rm -rf .venv`) and run `just venv` again.
 
 See the full language specification in [doc/design/drift-lang-spec.md](doc/design/drift-lang-spec.md) for semantics and examples. The full formal grammar lives in [doc/design/drift-lang-grammar.md](doc/design/drift-lang-grammar.md).

@@ -21,6 +21,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
 	sys.path.insert(0, str(_REPO_ROOT))
 from lang.test_support.drift_tmp import session_root as _drift_session_root
+from lang.versions import PYTHON_FLOOR, PYTHON_FLOOR_SOURCE
 
 
 # Every `tools.<pkg>` package that the deployed `drift` PEX dispatches
@@ -59,6 +60,22 @@ def detect_python_version() -> str:
 	return f"{sys.version_info.major}.{sys.version_info.minor}"
 
 
+def require_python_floor() -> None:
+	"""Refuse a deploy interpreter below the toolchain floor (lang/versions.py).
+
+	The scies bundle the deploy interpreter's major.minor
+	(`detect_python_version()`), so an older interpreter would ship an older
+	CPython.  Called before anything is built.
+	"""
+	found = (sys.version_info[0], sys.version_info[1])
+	if found >= PYTHON_FLOOR:
+		return
+	print(f"error: the Python running the deploy ({sys.executable}) is {found[0]}.{found[1]}, below the toolchain floor {PYTHON_FLOOR[0]}.{PYTHON_FLOOR[1]}", file=sys.stderr)
+	print(f"  the deployed driftc/drift bundle that interpreter's major.minor; deploy from a .venv made from CPython {PYTHON_FLOOR[0]}.{PYTHON_FLOOR[1]}+ (`just venv`)", file=sys.stderr)
+	print(f"  {PYTHON_FLOOR_SOURCE}", file=sys.stderr)
+	raise SystemExit(1)
+
+
 def pex_available() -> bool:
 	"""True when pex is importable by the interpreter running the deploy.
 
@@ -73,6 +90,7 @@ def build_driftc_pex(repo_root: Path, dist: Path) -> Path:
 
 	Returns path to the built executable.
 	"""
+	require_python_floor()
 	_require_pex(repo_root)
 
 	lark_req = read_pinned_version(repo_root, "lark")
@@ -117,6 +135,7 @@ def build_drift_pex(repo_root: Path, dist: Path) -> Path:
 
 	Returns path to the built executable.
 	"""
+	require_python_floor()
 	_require_pex(repo_root)
 
 	crypto_req = read_pinned_version(repo_root, "cryptography")

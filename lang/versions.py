@@ -12,9 +12,23 @@
 # boundary (struct/variant/frame payload ABI), calling conventions, or
 # ownership/drop contract changes.
 # Do not bump for pure internal refactors with no boundary change.
+#
+# PYTHON_FLOOR: the oldest CPython (major, minor) the toolchain is built,
+# tested and deployed with.  The deployed `driftc` / `drift` scies bundle
+# the deploy interpreter's major.minor, so `just venv`, `just deps-check`
+# and the deploy refuse an interpreter below it.  PYTHON_FLOOR_SOURCE says
+# where to get one; the refusals print it.
 
-DRIFTC_VERSION: str = "0.38.0"
+from __future__ import annotations
+
+DRIFTC_VERSION: str = "0.39.0"
 DRIFT_RT_ABI_VERSION: int = 23
+
+PYTHON_FLOOR: tuple[int, int] = (3, 15)
+PYTHON_FLOOR_SOURCE: str = (
+	"get CPython 3.15 from python-build-standalone (install_only, release 20261215), "
+	"see README.md \"Prerequisites\""
+)
 
 # Build-time source commit stamp.  Empty in the source tree; populated by
 # the deploy bundle step so that deployed toolchains report the exact commit

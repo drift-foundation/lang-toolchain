@@ -7,7 +7,8 @@
 # The stdlib is loaded from a signed DMIR package (lib/stdlib/std.dmp).
 # Signature verification uses the bundled core trust store automatically.
 #
-# Prerequisites: Python 3.10+ and clang linker.
+# Prerequisites: Python 3.15+ (the toolchain floor, lang/versions.py
+# PYTHON_FLOOR) and clang linker.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

@@ -40,7 +40,7 @@ from tools.deploy.steps.bundle import (
 	install_flocker,
 )
 from tools.deploy.steps.metadata import load_deploy_metadata
-from tools.deploy.steps.pex import build_drift_pex, build_driftc_pex
+from tools.deploy.steps.pex import build_drift_pex, build_driftc_pex, require_python_floor
 from tools.deploy.steps.publish import (
 	generate_manifest,
 	publish_flat,
@@ -78,6 +78,10 @@ def main(argv: list[str] | None = None) -> int:
 		"which claim body is signed at which step, not about forcing "
 		"two distinct on-disk keys.")
 	args = parser.parse_args(argv)
+
+	# Refuse an interpreter below the Python floor before anything is built:
+	# the scies bundle this interpreter's major.minor.
+	require_python_floor()
 
 	repo_root = Path(__file__).resolve().parent.parent.parent
 	dest = args.dest.expanduser().resolve()
