@@ -30,12 +30,17 @@ came in unpinned: cffi 2.1.1 (via cryptography; cryptography requires
 `cffi>=2.1.1` on 3.15), pycparser 3.12 (via cffi) and execnet 2.1.2 (via
 pytest-xdist), each its latest release.  `tomli` and `exceptiongroup` are
 dropped: they are backports pytest requires only below Python 3.11, and nothing
-in the tree imports them.
+in the tree imports them.  `typing_extensions` is dropped for the same reason:
+cryptography requires it only below Python 3.11.
 
 **Docs.**  `README.md` and `doc/toolchain-build-workflow.md` give the 3.15
 floor, the python-build-standalone download with its sha256, and how to make
 `.venv` from it (`just VENV_PYTHON=... venv`); `python3-venv` is no longer a
 prerequisite.  `doc/perf-analysis-mypyc.md` is labelled a 3.13-era record.
+
+**Removed.**  `tools/deploy/driftc-wrapper.sh`, an old bash wrapper that nothing
+installed any more (the deployed `bin/driftc` is the PEX scie, entry
+`tools/deploy/pex_entry.py`).
 
 **Migration.**  Install CPython 3.15 (README "Prerequisites": the
 python-build-standalone 3.15.3 archive, checked against its sha256, unpacked

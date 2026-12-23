@@ -124,7 +124,7 @@ def test_deployed_wrapper_links_directly_from_dist_tree_lib_runtime(
 	silent-Frankenstein hazard: a stale cache could survive a
 	toolchain upgrade and link the previous toolchain's runtime
 	against the new compiler's IR.  See `tools/deploy/pex_entry.py`
-	+ `tools/deploy/driftc-wrapper.sh` for the actual resolution.
+	for the actual resolution.
 	"""
 	dist = tmp_path / "dist"
 	dist.mkdir(parents=True, exist_ok=True)
@@ -232,8 +232,7 @@ pub fn main() nothrow -> Int {
 	assert not leaked_drift_cache.exists(), (
 		f"deployed wrapper wrote to {leaked_drift_cache} — the new "
 		f"contract forbids any drift-level user-home cache.  If this "
-		f"fails, `tools/deploy/pex_entry.py` or "
-		f"`tools/deploy/driftc-wrapper.sh` has regressed to the "
+		f"fails, `tools/deploy/pex_entry.py` has regressed to the "
 		f"pre-#101 seed-into-~/.cache behavior."
 	)
 
@@ -305,7 +304,7 @@ def test_deployed_wrapper_explicit_env_override_respected(
 	out = tmp_path / "a.out"
 
 	# Operator override: point at a test-local scratch directory.
-	# pex_entry.py / driftc-wrapper.sh must honor this verbatim and
+	# pex_entry.py must honor this verbatim and
 	# NOT redirect to the dist tree.
 	rt_scratch = tmp_path / "rt_scratch"
 	fake_home = tmp_path / "isolated_home"
