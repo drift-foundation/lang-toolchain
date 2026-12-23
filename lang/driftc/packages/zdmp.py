@@ -34,7 +34,7 @@ try:
 except ModuleNotFoundError as _err:
 	raise ModuleNotFoundError(
 		"zstandard is required to load compressed packages (.zdmp). "
-		"Install it with: pip install 'zstandard>=0.23.0'"
+		"Install it with: pip install 'zstandard==0.26.0'"
 	) from _err
 
 # ── Pinned compression settings ──────────────────────────────────────

@@ -22,6 +22,9 @@ Coverage:
      them, not from a checkout .venv: PEX and stdlib package builds from a
      checkout with no .venv, and the missing-pex refusal names that
      interpreter
+  10. bin/driftc bundles exactly the compiler's third-party deps (lark,
+     cryptography, zstandard) at their requirements.txt pins; llvmlite (a
+     dev/test dependency the compiler never imports) is not bundled
 
 Out of scope:
 
@@ -288,7 +291,7 @@ def test_pex_deployed_self_sufficient_no_ambient_python(
 	Deployed PEX executable works without ambient Python packages.
 
 	Verifies the key deploy contract: the PEX embeds its own interpreter
-	and third-party deps (lark, llvmlite, cryptography).  No pip-installed
+	and third-party deps (lark, cryptography, zstandard).  No pip-installed
 	packages on the host should be required.
 	"""
 	src = _write_consumer(tmp_path)
@@ -311,6 +314,58 @@ def test_pex_deployed_self_sufficient_no_ambient_python(
 		cwd=tmp_path,
 		timeout=sanitizer_timeout(180),
 	)
+	assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
+	assert out_ir.exists()
+
+
+_BUNDLE_PROBE = "import importlib.util, json, os; info = json.load(open(os.path.join(os.environ['__PEX_ENTRY_POINT__'], 'PEX-INFO'))); print(json.dumps({'requirements': sorted(info['requirements']), 'found': {m: importlib.util.find_spec(m) is not None for m in ('lark', 'cryptography', 'zstandard', 'llvmlite')}}))"
+
+
+@_skip_no_pex
+@_skip_deploy_disabled
+def test_pex_driftc_bundles_pinned_deps_without_llvmlite(
+	tmp_path: Path, _shared_deploy_dist: Path, _shared_scie_base: Path,
+) -> None:
+	"""bin/driftc bundles lark, cryptography and zstandard at their pins, not llvmlite, and still compiles.
+
+	Regression (0.38.0): the driftc PEX used to bundle llvmlite, which the
+	compiler never imports (it is a dev/test dependency with its own LLVM).
+	"""
+	env = _pex_run_env(_shared_scie_base)
+	env["HOME"] = str(tmp_path / "home")
+	env["PEX_ROOT"] = str(tmp_path / "pex-root")
+	env["PEX_INTERPRETER"] = "1"
+	driftc = _shared_deploy_dist / "bin" / "driftc"
+	probe = subprocess.run([str(driftc), "-c", _BUNDLE_PROBE], text=True, capture_output=True, env=env, cwd=tmp_path, timeout=sanitizer_timeout(180))
+	assert probe.returncode == 0, f"stdout={probe.stdout}\nstderr={probe.stderr}"
+	info = json.loads(probe.stdout.strip().splitlines()[-1])
+	want = sorted(read_pinned_version(ROOT, dep) for dep in ("lark", "cryptography", "zstandard"))
+	assert all("==" in req for req in want), want
+	assert info["requirements"] == want
+	assert not any(req.lower().startswith("llvmlite") for req in info["requirements"]), info
+	assert info["found"] == {"lark": True, "cryptography": True, "zstandard": True, "llvmlite": False}, info
+
+	src = tmp_path / "main.drift"
+	_write_file(
+		src,
+		"""module main;
+
+pub fn main() nothrow -> Int {
+	return 0;
+}
+""",
+	)
+	out_ir = tmp_path / "out.ll"
+	run_env = _pex_run_env(_shared_scie_base)
+	result = subprocess.run(
+		[str(driftc), "-M", str(tmp_path), str(src), "--target-word-bits", str(host_word_bits()), "--emit-ir", str(out_ir), "--json"],
+		text=True,
+		capture_output=True,
+		env=run_env,
+		cwd=tmp_path,
+		timeout=sanitizer_timeout(180),
+	)
+	assert "ModuleNotFoundError" not in result.stderr, result.stderr
 	assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
 	assert out_ir.exists()
 
@@ -738,7 +793,7 @@ def test_pex_step_without_pex_refuses_naming_the_running_interpreter(tmp_path: P
 	result = subprocess.run([str(python), "-c", code], text=True, capture_output=True, env=env, cwd=tmp_path, timeout=sanitizer_timeout(120))
 	assert result.returncode == 1, f"stdout={result.stdout}\nstderr={result.stderr}"
 	assert f"error: pex is not installed for the Python running the deploy ({python})" in result.stderr, result.stderr
-	pex_req = read_pinned_version(ROOT, "pex", allow_gte=True)
+	pex_req = read_pinned_version(ROOT, "pex")
 	assert f"{python} -m pip install '{pex_req}'" in result.stderr, result.stderr
 	assert ".venv" not in result.stderr, result.stderr
 	assert not dist.exists()
@@ -760,7 +815,7 @@ def test_pex_missing_hint_quotes_interpreter_path_with_space(tmp_path: Path) -> 
 	code = f"from pathlib import Path; from tools.deploy.steps.pex import build_driftc_pex; build_driftc_pex(Path({str(checkout)!r}), Path({str(dist)!r}))"
 	result = subprocess.run([str(python), "-c", code], text=True, capture_output=True, env=env, cwd=tmp_path, timeout=sanitizer_timeout(120))
 	assert result.returncode == 1, f"stdout={result.stdout}\nstderr={result.stderr}"
-	pex_req = read_pinned_version(ROOT, "pex", allow_gte=True)
+	pex_req = read_pinned_version(ROOT, "pex")
 	hints = [line.strip() for line in result.stderr.splitlines() if " -m pip install " in line]
 	assert len(hints) == 1, result.stderr
 	assert hints[0] == f"{shlex.quote(str(python))} -m pip install '{pex_req}'", result.stderr

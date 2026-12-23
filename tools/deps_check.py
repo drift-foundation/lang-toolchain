@@ -173,7 +173,8 @@ def main() -> int:
 	# pex — required for deploy (PEX --scie eager packaging).
 	venv_pex = ROOT / ".venv" / "bin" / "pex"
 	if not venv_pex.exists():
-		_warn("pex not installed in .venv (needed for deploy); install: ./.venv/bin/pip install pex")
+		from tools.deploy.steps.pex import read_pinned_version
+		_warn(f"pex not installed in .venv (needed for deploy); install: ./.venv/bin/pip install '{read_pinned_version(ROOT, 'pex')}'")
 
 	if not args.quiet:
 		print("deps-check: ok")

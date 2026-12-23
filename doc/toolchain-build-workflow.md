@@ -87,10 +87,11 @@ Install these host packages up front for a normal full build/test workflow:
 
 Then create the venv, install Python deps, and run `just deps-check` as the final wiring check.
 
-For **deploy** (`just deploy`), you also need `pex` in the project venv:
+For **deploy** (`just deploy`), you also need `pex` in the project venv. It is pinned in `requirements.txt`
+(`pex==2.109.4`), so the install below provides it; to add it to an existing venv:
 
 ```bash
-./.venv/bin/pip install pex
+./.venv/bin/pip install 'pex==2.109.4'
 ```
 
 ### 1.2 Create virtualenv and install Python deps

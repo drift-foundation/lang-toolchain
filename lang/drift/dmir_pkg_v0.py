@@ -61,7 +61,7 @@ def _decompress_if_zdmp(pkg_path: Path, data: bytes) -> bytes:
 		except ModuleNotFoundError as err:
 			raise ModuleNotFoundError(
 				"zstandard is required to load compressed packages (.zdmp). "
-				"Install it with: pip install 'zstandard>=0.23.0'"
+				"Install it with: pip install 'zstandard==0.26.0'"
 			) from err
 		dctx = zstandard.ZstdDecompressor()
 		return dctx.decompress(data)

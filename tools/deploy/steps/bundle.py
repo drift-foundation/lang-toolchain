@@ -264,7 +264,7 @@ driftc my_program.drift -o my_program
 
 `bin/driftc` is a PEX --scie eager executable that bundles:
 - An embedded CPython interpreter
-- All third-party Python dependencies (lark, llvmlite, cryptography, zstandard)
+- All third-party Python dependencies (lark, cryptography, zstandard)
 
 ## Drift CLI tool
 

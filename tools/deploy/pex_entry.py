@@ -18,7 +18,7 @@ Resource layout assumed (relative to the executable at <dist>/bin/driftc):
                             (std.dmp + std.author-claim + std.cert-claim.<kid>.json)
 
 The PEX itself bundles the Python interpreter (--scie eager) and third-party
-dependencies (lark, llvmlite, cryptography, zstandard).  The compiler sources remain in
+dependencies (lark, cryptography, zstandard).  The compiler sources remain in
 lib/compiler/ so that __file__-relative resource lookups (grammar.lark,
 core_trust_v1.json, C/H/S sources for runtime archive rebuilds) continue to
 resolve correctly.

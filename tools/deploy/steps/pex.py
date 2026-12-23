@@ -38,11 +38,10 @@ BUNDLED_TOOLS_PACKAGES: tuple[str, ...] = (
 )
 
 
-def read_pinned_version(repo_root: Path, package: str, *, allow_gte: bool = False) -> str:
-	"""Read a pinned version from requirements.txt.
+def read_pinned_version(repo_root: Path, package: str) -> str:
+	"""Read an exact pin from requirements.txt.
 
 	Returns 'package==X.Y.Z' if pinned, or bare 'package' if not found.
-	If allow_gte is True, also accepts '>=' constraints.
 	"""
 	req_file = repo_root / "requirements.txt"
 	if not req_file.exists():
@@ -52,11 +51,6 @@ def read_pinned_version(repo_root: Path, package: str, *, allow_gte: bool = Fals
 	for line in text.splitlines():
 		if re.match(rf"^{re.escape(package)}==", line, re.IGNORECASE):
 			return line.strip()
-	# Optional >= fallback.
-	if allow_gte:
-		for line in text.splitlines():
-			if re.match(rf"^{re.escape(package)}>=", line, re.IGNORECASE):
-				return line.strip()
 	return package
 
 
@@ -82,7 +76,6 @@ def build_driftc_pex(repo_root: Path, dist: Path) -> Path:
 	_require_pex(repo_root)
 
 	lark_req = read_pinned_version(repo_root, "lark")
-	llvmlite_req = read_pinned_version(repo_root, "llvmlite")
 	crypto_req = read_pinned_version(repo_root, "cryptography")
 	zstd_req = read_pinned_version(repo_root, "zstandard")
 	python_version = detect_python_version()
@@ -98,12 +91,12 @@ def build_driftc_pex(repo_root: Path, dist: Path) -> Path:
 		out = dist / "bin" / "driftc"
 		out.parent.mkdir(parents=True, exist_ok=True)
 
-		deps = f"{lark_req}, {llvmlite_req}, {crypto_req}, {zstd_req}"
+		deps = f"{lark_req}, {crypto_req}, {zstd_req}"
 		print(f"[deploy] building PEX --scie eager executable (deps: {deps})...", flush=True)
 
 		subprocess.run([
 			sys.executable, "-m", "pex",
-			lark_req, llvmlite_req, crypto_req, zstd_req,
+			lark_req, crypto_req, zstd_req,
 			"-D", str(entry_dir),
 			"-e", "pex_entry:main",
 			"--scie", "eager",
@@ -127,7 +120,7 @@ def build_drift_pex(repo_root: Path, dist: Path) -> Path:
 	_require_pex(repo_root)
 
 	crypto_req = read_pinned_version(repo_root, "cryptography")
-	zstd_req = read_pinned_version(repo_root, "zstandard", allow_gte=True)
+	zstd_req = read_pinned_version(repo_root, "zstandard")
 	python_version = detect_python_version()
 
 	# Stage entry point + tools.* packages (see BUNDLED_TOOLS_PACKAGES
@@ -192,7 +185,7 @@ def _require_pex(repo_root: Path) -> None:
 	"""Refuse unless pex is installed for the interpreter running the deploy."""
 	if pex_available():
 		return
-	pex_req = read_pinned_version(repo_root, "pex", allow_gte=True)
+	pex_req = read_pinned_version(repo_root, "pex")
 	print(f"error: pex is not installed for the Python running the deploy ({sys.executable})", file=sys.stderr)
 	print("  the PEX steps run that interpreter's pex (`python -m pex`); install it there:", file=sys.stderr)
 	print(f"    {shlex.quote(sys.executable)} -m pip install '{pex_req}'", file=sys.stderr)

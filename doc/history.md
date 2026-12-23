@@ -1,5 +1,45 @@
 # Drift development history
 
+## 2026-12-23 (0.38.0: toolchain Python dependencies at current releases; pex and zstandard pinned; llvmlite out of the driftc PEX)
+
+**Dependency refresh.**  `requirements.txt` moves every pin to its latest
+release (PyPI, 2026-12-23), with one exception: cryptography 42.0.8 → 51.0.1,
+zstandard `>=0.23.0` → `==0.26.0`, pytest 9.0.1 → 9.2.0, pytest-xdist 3.8.0 →
+3.9.0, pluggy 1.6.0 → 1.7.0, iniconfig 2.3.0 → 2.3.1, packaging 25.0 → 26.4,
+Pygments 2.19.2 → 2.21.1, exceptiongroup 1.3.1 → 1.3.2, tomli 2.3.0 → 2.5.0,
+typing_extensions 4.15.0 → 4.16.0; lark stays 1.3.1 (already latest).
+No source change was needed for these releases: the Ed25519 sign/verify and
+raw key serialization Drift uses are unchanged in cryptography 51.
+llvmlite stays 0.44.0 (latest 0.50.0): from 0.45.0 on,
+`llvmlite.binding.initialize()` raises `RuntimeError`, and the `just
+lang-llvm-test` smoke (`tools/test-llvm/test_codegen.py`) still calls it.
+Removing that call is the open follow-up that unblocks llvmlite 0.50.0; the
+script then passes on both 0.44.0 and 0.50.0.
+
+**Deploy bundle.**
+- `bin/driftc` and `bin/drift` bundle cryptography 51.0.1 (its wheels carry
+  OpenSSL) and zstandard 0.26.0.
+- `bin/driftc` no longer bundles llvmlite: the compiler never imports it.
+  llvmlite stays in `requirements.txt` for the dev tools that use it
+  (`tools/test-llvm`, `tests/`).  Pinned by
+  `test_pex_driftc_bundles_pinned_deps_without_llvmlite`
+  (`lang/tests/driver/test_deploy_pex_scie.py`): the PEX's requirements are
+  exactly the lark, cryptography and zstandard pins, llvmlite is not
+  importable inside it, and it still compiles a program.
+- `pex` is pinned in `requirements.txt` (`pex==2.109.4`).  The deploy's
+  missing-pex hint, `tools/deps_check.py` and
+  `doc/toolchain-build-workflow.md` name that pin.
+- One pin contract: the deploy reads exact `==` pins only
+  (`read_pinned_version` loses its `allow_gte` path, used for zstandard and
+  pex).  The zstandard "Install it with" hints in `lang/drift/dmir_pkg_v0.py`
+  and `lang/driftc/packages/zdmp.py` name the pin.
+
+**Migration.**  Refresh the project venv: `./.venv/bin/python3 -m pip install
+-r requirements.txt` (this now also installs pex).  Redeploy for the new
+bundle.  No language, stdlib, package-format or runtime ABI change
+(`DRIFT_RT_ABI_VERSION` stays 23); the minor bump is for the changed deployed
+bundle.
+
 ## 2026-12-22 (0.37.0: std.io file IO off the carrier — open/read/write/close on the blocking pool, FIFOs nonblocking on Linux; ABI 23)
 
 **LANGUAGE_BUG (runtime/stdlib boundary).**  `std.io` files broke the stdlib IO
