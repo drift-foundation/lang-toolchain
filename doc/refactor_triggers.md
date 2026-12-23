@@ -732,9 +732,14 @@ opportunistic uplifts)" for the full rule.
   projected capture (outside what was mutation-tested) is untested — see
   `work/callback-env-uaf-ref-args/REPORT-0.33.70-projected-capture-lowering.md`.
 
-- **Found during 0.33.70 review, NOT fixed (out of this branch's scope,
+- **Resolved in 0.33.75 (String Scope A):** the HVar visitor's inline
+  whole-root REF/REF_MUT capture read described below now applies the
+  central alias contract (`_mark_ref_alias_if_non_bitcopy`), with the other
+  read paths; see `doc/history.md`, 0.33.75. The note is kept as history.
+
+- ~~**Found during 0.33.70 review, NOT fixed (out of this branch's scope,
   pre-existing, whole-root capture — not the projected `p.field` path this
-  branch targets):** a FOURTH parallel lowering path with the same shape.
+  branch targets):**~~ a FOURTH parallel lowering path with the same shape.
   `hir_to_mir.py`'s `HVar` visitor has its own inline REF/REF_MUT capture
   read (the exact-`HVar` capture-slot branch that does its own `LoadRef`
   when the captured key is a bare root, not a projection) that bypasses
