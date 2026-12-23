@@ -21,7 +21,7 @@ try:
 except ModuleNotFoundError as _err:
 	raise ModuleNotFoundError(
 		"zstandard is required for provenance bundles (.provenance.zst). "
-		"Install it with: pip install 'zstandard>=0.23.0'"
+		"Install it with: pip install 'zstandard==0.26.0'"
 	) from _err
 
 

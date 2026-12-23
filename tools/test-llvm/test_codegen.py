@@ -12,7 +12,6 @@ def main() -> int:
     out_path = sys.argv[1]
 
     # --- LLVM init ---
-    llvm.initialize()
     llvm.initialize_native_target()
     llvm.initialize_native_asmprinter()
 
