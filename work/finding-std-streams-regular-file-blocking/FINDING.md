@@ -1,6 +1,6 @@
 # Finding: std streams redirected to a regular file block the carrier
 
-Parent context: `work/finding-std-io-regular-file-blocking/` (Job 004 fixes `ConfiguredFile`/`FileBuilder` only;
+Parent context: the 0.37.0 std.io pool change (`doc/history.md`, entry 0.37.0; it fixes `ConfiguredFile`/`FileBuilder` only;
 owner ruling 2026-12-22 keeps the std streams out of it).
 
 - **Confirmed (from that finding):** `stdin()/stdout()/stderr()` and their builders set the std fds `O_NONBLOCK` and

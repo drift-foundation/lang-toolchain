@@ -1,6 +1,6 @@
 # Finding: std.fs.read_to_bytes / read_to_string make one pool hop per chunk
 
-Parent context: `work/finding-std-io-regular-file-blocking/` (PLAN.md "Cost"; owner ruling 2026-12-22: follow-up Job,
+Parent context: the 0.37.0 std.io pool change (`doc/history.md`, entry 0.37.0; owner ruling 2026-12-22: follow-up Job,
 not part of Job 004).
 
 - **Confirmed:** `read_to_*` open, read in 64 KiB chunks and close through `std.io` `ConfiguredFile`
