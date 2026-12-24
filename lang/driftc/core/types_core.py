@@ -2659,6 +2659,29 @@ class TypeTable:
 				if inst is None or inst.base_id not in self.variant_schemas:
 					raise AssertionError(f"structural copy cache on unresolvable variant {tid}:{td.name}")
 
+		def _has_destructor(tid: TypeId, td: TypeDef) -> bool:
+			"""A Destructible struct or variant is never structurally Copy —
+			its destructor must run exactly once, regardless of layout."""
+			if self.is_destructible(tid):
+				return True
+			# Also check destructor_fns — is_destructible relies on the
+			# trait prover which may not resolve cross-package generic
+			# types.  destructor_fns is the authoritative source; if any
+			# registered destructor shares this type's (name, module_id),
+			# it's Destructible and therefore not Copy.
+			_dfns = getattr(self, "destructor_fns", None)
+			if not isinstance(_dfns, dict):
+				return False
+			if _dfns.get(tid) is not None:
+				return True
+			if td.module_id is None:
+				return False
+			for _dtid in _dfns:
+				_dtd = self.get(_dtid)
+				if _dtd.name == td.name and _dtd.module_id == td.module_id:
+					return True
+			return False
+
 		def _is_copy_structural(tid: TypeId) -> bool:
 			if tid in cache_structural:
 				return cache_structural[tid]
@@ -2705,30 +2728,10 @@ class TypeTable:
 					if drift_debug.enabled("copy_cache"):
 						print(f"[drift:debug][copy_cache] struct_no_instance ty={tid} name={td.name} module={td.module_id}", file=sys.stderr)
 					return False
-				# A Destructible struct is never Copy — its destructor
-				# must run exactly once, regardless of field layout.
-				if self.is_destructible(tid):
+				if _has_destructor(tid, td):
 					_assert_structural_cacheable(tid)
 					cache_structural[tid] = False
 					return False
-				# Also check destructor_fns — is_destructible relies on the
-				# trait prover which may not resolve cross-package generic
-				# types.  destructor_fns is the authoritative source; if any
-				# registered destructor shares this type's (name, module_id),
-				# it's Destructible and therefore not Copy.
-				_dfns = getattr(self, "destructor_fns", None)
-				if isinstance(_dfns, dict):
-					if _dfns.get(tid) is not None:
-						_assert_structural_cacheable(tid)
-						cache_structural[tid] = False
-						return False
-					if td.module_id is not None:
-						for _dtid in _dfns:
-							_dtd = self.get(_dtid)
-							if _dtd.name == td.name and _dtd.module_id == td.module_id:
-								_assert_structural_cacheable(tid)
-								cache_structural[tid] = False
-								return False
 				ok = all(_field_propagates_structural_copy(f) for f in inst.field_types)
 				_assert_structural_cacheable(tid)
 				cache_structural[tid] = ok
@@ -2738,6 +2741,10 @@ class TypeTable:
 				if inst is None:
 					if drift_debug.enabled("copy_cache"):
 						print(f"[drift:debug][copy_cache] variant_no_instance ty={tid} name={td.name} module={td.module_id}", file=sys.stderr)
+					return False
+				if _has_destructor(tid, td):
+					_assert_structural_cacheable(tid)
+					cache_structural[tid] = False
 					return False
 				ok = True
 				for arm in inst.arms:

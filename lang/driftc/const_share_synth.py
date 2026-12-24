@@ -19,6 +19,13 @@ No implicit constraint strengthening.  This slice handles
 direct-typevar fields only (`value: T`); concrete-generic-with-
 typevar-args fields (e.g. `ConstArc<T>`) defer.
 
+**A type that implements `Destructible` never derives**, whatever
+its fields.  The derived body rebuilds the value field by field, so
+for such a type it would make a second value with its own `destroy`,
+not another owner of the same one.  A type that merely CONTAINS a
+Destructible field is excluded by the composition rule itself: that
+field does not qualify.
+
 Runs at driver level (not parser-local).  Inserted into the main
 flow between `_build_linked_world` and the `_pre_typecheck_hirs`
 snapshot (`driftc.py`), so synthesized HIR + signatures + impl
@@ -70,6 +77,8 @@ _COPY_TRAIT_NAME = "Copy"
 _COPY_TRAIT_MODULE = "std.core.copy"
 _FROZEN_TRAIT_NAME = "Frozen"
 _FROZEN_TRAIT_MODULE = "std.core.shareable"
+_DESTRUCTIBLE_TRAIT_NAME = "Destructible"
+_DESTRUCTIBLE_TRAIT_MODULE = "std.core"
 
 # Defensive cap on the discovery fixed-point iteration count.  Each
 # successful iteration adds at least one candidate to `derived`, so
@@ -199,15 +208,21 @@ def synthesize_const_share_phase1(
 	#   - non-generic (no type_params),
 	#   - non-empty fields,
 	#   - module declared (def_module known),
-	#   - not already covered by a hand-written ConstShare impl.
+	#   - not already covered by a hand-written ConstShare impl,
+	#   - no `Destructible` impl (duplicating the fields would run
+	#     `destroy` once per duplicate; see the module docstring).
 	#
 	# For each, resolve concrete field TypeIds via the struct
 	# instance (base_id == instance_id for non-generic structs).
 	candidates: List[_Candidate] = []
-	user_impl_targets: set[Tuple[str, str]] = _existing_const_share_targets(
-		linked_world,
-		cs_key,
+	excluded_targets: set[Tuple[str, str]] = _trait_impl_targets(linked_world, cs_key)
+	destructible_key = _resolve_trait_key(
+		linked_world.global_world,
+		module=_DESTRUCTIBLE_TRAIT_MODULE,
+		name=_DESTRUCTIBLE_TRAIT_NAME,
 	)
+	if destructible_key is not None:
+		excluded_targets |= _trait_impl_targets(linked_world, destructible_key)
 	struct_bases = getattr(type_table, "struct_bases", None)
 	if not isinstance(struct_bases, dict):
 		return 0
@@ -240,7 +255,7 @@ def synthesize_const_share_phase1(
 		fields = list(getattr(schema, "fields", []) or [])
 		if not fields:
 			continue
-		if (mid, schema.name) in user_impl_targets:
+		if (mid, schema.name) in excluded_targets:
 			continue
 		schema_type_params = list(getattr(schema, "type_params", []) or [])
 		decl_loc = getattr(schema, "decl_loc", None)
@@ -379,7 +394,7 @@ def synthesize_const_share_phase1(
 				continue
 			if source_modules is not None and mid not in source_modules:
 				continue
-			if (mid, schema.name) in user_impl_targets:
+			if (mid, schema.name) in excluded_targets:
 				continue
 			if list(getattr(schema, "type_params", []) or []):
 				# Phase 4 (this slice): non-generic variants only.
@@ -520,17 +535,19 @@ def synthesize_const_share_phase1(
 	return synthesized
 
 
-def _existing_const_share_targets(
+def _trait_impl_targets(
 	linked_world: LinkedWorld,
-	cs_key: TraitKey,
+	trait_key: TraitKey,
 ) -> set[Tuple[str, str]]:
-	"""Returns the set of (module, name) for types that already have a
-	hand-written ConstShare impl in the linked world.  Synthesis must
-	NOT produce a duplicate for these."""
+	"""Returns the set of (module, name) for types with a hand-written
+	impl of `trait_key` anywhere in the linked world.  An impl on some
+	instantiations of a generic type counts for the whole type: a
+	derived impl is written for the generic type, so it cannot exclude
+	just those instantiations."""
 	out: set[Tuple[str, str]] = set()
 	for trait_world in linked_world.trait_worlds.values():
 		for impl in trait_world.impls:
-			if impl.trait != cs_key:
+			if impl.trait != trait_key:
 				continue
 			tgt = impl.target
 			if tgt.module is not None:

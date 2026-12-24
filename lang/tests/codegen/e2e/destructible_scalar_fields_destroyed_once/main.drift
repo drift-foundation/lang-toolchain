@@ -1,0 +1,99 @@
+// Positive companion of destructible_scalar_fields_bare_read_rejected: a struct with a destructor and only
+// scalar / String fields is transferred with `move`, or borrowed, and each value is destroyed exactly once.
+// Types without a destructor still duplicate on a bare read.
+module main;
+import std.core as core;
+import std.console as console;
+
+pub struct Res { pub tag: String, pub n: Int }
+implement core.Destructible for Res {
+	pub fn destroy(self: Res) nothrow -> Void { console.println(f"destroy {self.tag}{self.n}"); }
+}
+
+pub variant Slot { Open(fd: Int), Closed }
+implement core.Destructible for Slot {
+	pub fn destroy(self: Slot) nothrow -> Void { console.println("destroy slot"); }
+}
+
+pub struct Holder { pub r: Res }
+pub struct SlotHolder { pub slot: Slot }
+
+// No destructor: `Id` is declared Copy, `Label` derives ConstShare from its String field.
+pub struct Id { pub n: Int }
+implement core.Copy for Id {}
+pub struct Label { pub text: String, pub n: Int }
+
+fn mk(n: Int) nothrow -> Res { return Res(tag = "r", n = n); }
+fn consume(r: Res) nothrow -> Int { return r.n; }
+fn borrow(r: &Res) nothrow -> Int { return r.n; }
+fn forward(r: Res) nothrow -> Res { return move r; }
+fn label_len(l: Label) nothrow -> Int { return l.text.byte_length() + l.n; }
+
+fn transfers() nothrow -> Int {
+	val a = mk(1);
+	val b = move a;
+	val c = forward(move b);
+	return consume(move c);
+}
+
+fn borrows() nothrow -> Int {
+	val a = mk(2);
+	return borrow(a) + borrow(a);
+}
+
+fn containers() nothrow -> Int {
+	val a = mk(3);
+	val h = Holder(r = move a);
+	val h2 = move h;
+	val b = mk(4);
+	var xs: Array<Res> = [];
+	xs.push(move b);
+	return h2.r.n + xs.len;
+}
+
+fn overwrite() nothrow -> Int {
+	val a = mk(6);
+	var b = mk(5);
+	b = move a;
+	return b.n;
+}
+
+fn variants() nothrow -> Int {
+	val s = Slot::Open(1);
+	val h = SlotHolder(slot = move s);
+	val h2 = move h;
+	return 1;
+}
+
+// `ConstArc<T>` shares one `Res` between owners: implicit duplication adds an owner, not a second value.
+fn shared() nothrow -> Int {
+	val a = core.const_arc<type Res>(mk(7));
+	val b = a;
+	return a.get().n + b.get().n;
+}
+
+fn duplicates() nothrow -> Int {
+	val i = Id(n = 1);
+	val j = i;
+	val l = Label(text = "ab", n = 1);
+	val m = l;
+	return i.n + j.n + label_len(l) + label_len(m);
+}
+
+pub fn main() nothrow -> Int {
+	console.println("transfers");
+	if transfers() != 1 { return 1; }
+	console.println("borrows");
+	if borrows() != 4 { return 2; }
+	console.println("containers");
+	if containers() != 4 { return 3; }
+	console.println("overwrite");
+	if overwrite() != 6 { return 4; }
+	console.println("variants");
+	if variants() != 1 { return 5; }
+	console.println("shared");
+	if shared() != 14 { return 6; }
+	console.println("duplicates");
+	if duplicates() != 8 { return 7; }
+	return 0;
+}

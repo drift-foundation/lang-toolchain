@@ -1,0 +1,5 @@
+{
+  "description": "A `core.Destructible` struct/variant with only scalar / String fields is destroyed exactly once when moved (let, call, return, struct field, array push, overwrite) or borrowed; a ConstArc over it adds owners, not values; types without a destructor (declared Copy, or derived ConstShare) still duplicate on a bare read.",
+  "exit_code": 0,
+  "stdout": "transfers\ndestroy r1\nborrows\ndestroy r2\ncontainers\ndestroy r4\ndestroy r3\noverwrite\ndestroy r5\ndestroy r6\nvariants\ndestroy slot\nshared\ndestroy r7\nduplicates\n"
+}

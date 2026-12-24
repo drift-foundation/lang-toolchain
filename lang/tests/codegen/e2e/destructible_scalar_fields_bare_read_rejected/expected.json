@@ -1,0 +1,10 @@
+{
+  "description": "Negative: `val a = h` on a `core.Destructible` struct whose only field is an Int is rejected with the move hint; it used to be duplicated through a derived ConstShare impl and destroyed twice.",
+  "diagnostics": [
+    {
+      "message_contains": "cannot copy 'h': type 'Res' is not Copy (use move h)",
+      "phase": "typecheck"
+    }
+  ],
+  "exit_code": 1
+}

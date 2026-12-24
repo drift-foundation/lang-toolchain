@@ -4322,6 +4322,17 @@ class TypeChecker:
 				return False
 			return self.type_table.copy_status(inner_ty) is True or _proves_const_share(inner_ty)
 
+		def _slot_type_mismatch_message(slot: str, have_ty: TypeId, declared_ty: TypeId) -> str:
+			"""Message for a value that does not fit its declared slot
+			(`slot` is "return" or "initializer").  A `&T` offered to an
+			owned `T` slot was refused by `_ref_to_value_coerce_applies`
+			because `T` may not be duplicated: say so, instead of naming
+			the reference."""
+			have = self.type_table.get(have_ty)
+			if have.kind is TypeKind.REF and list(have.param_types or []) == [declared_ty] and self.type_table.copy_status(declared_ty) is False:
+				return f"cannot copy value of type '{self._pretty_type_name(declared_ty, current_module=current_module_name)}' (use move <expr>)"
+			return f"{slot} type '{have.name}' does not match declared type '{self.type_table.get(declared_ty).name}'"
+
 		def _rewrite_ref_to_value(expr: H.HExpr, inner_ty: TypeId) -> H.HExpr | None:
 			"""Wrap `expr` (whose type is `&inner_ty`) into an
 			`HUnary(DEREF, expr)` value-position expression of type
@@ -12679,7 +12690,7 @@ class TypeChecker:
 					if not (is_int_lit and decl_name in ("Int", "Uint") and inf_name == "Int") and not (is_uint_lit and decl_name == "Uint" and inf_name == "Uint") and not (is_uint64_lit and decl_name == "Uint64" and inf_name == "Uint64"):
 						diagnostics.append(
 							_tc_diag(
-								message=f"return type '{inf_name}' does not match declared type '{decl_name}'",
+								message=_slot_type_mismatch_message("return", inferred, expected_ret),
 								severity="error",
 								span=span,
 							)
@@ -12919,7 +12930,7 @@ class TypeChecker:
 							elif not (is_int_lit and decl_name in ("Int", "Uint") and inf_name == "Int") and not (is_uint_lit and decl_name == "Uint" and inf_name == "Uint") and not (is_uint64_lit and decl_name == "Uint64" and inf_name == "Uint64"):
 								diagnostics.append(
 									_tc_diag(
-										message=f"initializer type '{inf_name}' does not match declared type '{decl_name}'",
+										message=_slot_type_mismatch_message("initializer", inferred_ty, declared_ty),
 										severity="error",
 										span=getattr(stmt, "loc", Span()),
 									)
@@ -14042,15 +14053,15 @@ class TypeChecker:
 				# Args to consume intrinsics (`core.drop_value`,
 				# `mem.write`, `mem.maybe_write`, `mem.replace`,
 				# `mem.ptr_write`) are CONSUMED by the intrinsic — the
-				# source local must be moved out, not retained.  But the
-				# auto-`ConstShare`-by-composition rule auto-derives
-				# `core.ConstShare` for plain structs whose fields are
-				# all-`ConstShare` even when the struct ALSO has a
-				# user `core.Destructible` impl.  Without this gate, the
-				# implicit-const-share walker rewrites `inner` (HVar) to
-				# `inner.const_share()` (HMethodCall) at the consume
-				# site, which retains a +1 owner that the intrinsic
-				# destroys — leaving the source still LIVE.
+				# source local must be moved out, not retained.  Without
+				# this gate, the implicit-const-share walker rewrites a
+				# ConstShare `inner` (HVar) to `inner.const_share()`
+				# (HMethodCall) at the consume site, which retains a +1
+				# owner that the intrinsic destroys — leaving the source
+				# still LIVE.  (Before 0.40.0 this double-destroyed types
+				# with a user `core.Destructible` impl, which could then
+				# derive ConstShare; `const_share_synth.py` now excludes
+				# them.)
 				# `cleanup_authoring` then emits a redundant scope-exit
 				# destructor → double-destroy / UAF when destroy()
 				# touches heap.  Pinned by

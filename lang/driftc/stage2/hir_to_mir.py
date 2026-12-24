@@ -9636,24 +9636,18 @@ class HIRToMIR:
 			# twice for the same logical instance (UAF when destroy
 			# touches heap; latent for empty destructors).
 			#
-			# The pre-fix gate (`not _should_copy_value(arg_ty)`) only
-			# moved when `_drop_policy.is_cheap_copy` was False.  But a
-			# plain struct with all-`ConstShare` fields AND a
-			# user-declared `core.Destructible for T` impl can have
-			# `is_cheap_copy=True` (auto-`ConstShare` is currently not
-			# disqualified by the presence of `Destructible`).  At
-			# consume sites that's the source of the double-destroy
-			# class K flagged across `core.drop_value`, `mem.write`,
-			# `mem.maybe_write`, `mem.replace`, `mem.ptr_write`, and
-			# the `MaybeUninit` standalone-local lowering.
+			# `not _should_copy_value(arg_ty)` alone is not enough: a type
+			# that declares both `core.Copy` and `core.Destructible` has
+			# `is_cheap_copy=True`, and its consume must still move
+			# (`core.drop_value`, `mem.write`, `mem.maybe_write`,
+			# `mem.replace`, `mem.ptr_write`, and the `MaybeUninit`
+			# standalone-local lowering).  A Destructible type without a
+			# `Copy` impl is never cheap-copy (`TypeTable.copy_status`)
+			# and never derives ConstShare (`const_share_synth.py`).
 			#
 			# Pinned by `test_drop_value_intrinsic_ownership.py::
 			# test_lowering_drop_value_emits_moveout_for_non_copy_local`
-			# and the consume-intrinsic / maybe-uninit siblings.  The
-			# auto-`ConstShare`-with-`Destructible` gap remains a
-			# separate phase (synthesis-side disqualification); this
-			# patch hardens the consume-side decision so the gap does
-			# not leak into runtime double-destroy.
+			# and the consume-intrinsic / maybe-uninit siblings.
 			must_move = arg_ty is not None and (
 				not self._should_copy_value(arg_ty)
 				or self._drop_policy(arg_ty).is_destructible

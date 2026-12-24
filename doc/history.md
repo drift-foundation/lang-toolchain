@@ -1,6 +1,6 @@
 # Drift development history
 
-## 2026-12-24 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; ABI 23)
+## 2026-12-24 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; ABI 23)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`
 and `JsonNode.clone_deep` / `JsonHandle.clone_deep` recursed once per nesting
@@ -37,6 +37,48 @@ on a default fiber, normal / debug, worst of three shapes:
 these two operations on a fiber with an enlarged stack only for deep documents
 can go back to the default, as long as the value is no deeper than its drop
 allows (figures above).  `DRIFT_RT_ABI_VERSION` stays 23.
+
+### A type with a destructor is never implicitly copied
+
+**LANGUAGE_BUG: a bare read of a `Destructible` struct with scalar / `String` fields copied it.**
+`pub struct Res { pub n: Int }` with `implement core.Destructible for Res`, then
+`val h = Res(n = 42); val a = h;` compiled, built one value and ran `destroy`
+twice.  The same happened for an assignment, a call argument, a return, a
+struct or variant field initializer, a ternary branch, a match-arm binder, a
+struct or variant containing such a value, and a `Destructible` variant.  A
+file-descriptor wrapper has exactly this shape.  It is now rejected as §1.3 and
+§4.2 of the specification require: `cannot copy 'h': type 'Res' is not Copy
+(use move h)`.
+
+- Root cause 1 (`lang/driftc/const_share_synth.py`): `ConstShare` was derived
+  from the fields alone, so a type with a destructor derived it, and the
+  checker then turned each bare read into `const_share()`, which builds a second
+  value field by field.  A type with a `Destructible` impl no longer derives
+  `ConstShare` (struct, generic struct or variant), so neither does a type that
+  contains one.  `core.ConstArc<T>` over such a type still shares one value.
+- Root cause 2 (`TypeTable.copy_status`, `lang/driftc/core/types_core.py`): the
+  structural Copy walk checked for a destructor on structs but not on variants,
+  so a struct holding a `Destructible` variant was Copy.
+- Not changed: a struct or variant without a destructor still duplicates on a
+  bare read when it is Copy or derives `ConstShare`.  A type that declares both
+  `core.Copy` and `core.Destructible` is still copied (and destroyed once per
+  copy); the specification does not say whether the combination is allowed.
+- Pinned by `lang/tests/driver/test_destructible_never_implicitly_copied.py` and
+  the e2e cases `destructible_scalar_fields_bare_read_rejected` and
+  `destructible_scalar_fields_destroyed_once`.
+
+**Migration.**  Code that is now rejected was destroying a value twice.  Per site:
+- the source is not used afterwards: write `move h` (`f(move h)`, `return move h`,
+  `Holder(r = move h)`);
+- both sides need the value: borrow it (`&T` parameter), or share one owner
+  through `core.ConstArc<T>` / `core.Arc<T>`;
+- the type only needs to be a plain value: remove its `Destructible` impl;
+- `require T is shareable.ConstShare` and a call to `const_share()` no longer
+  accept such a type: pass `core.ConstArc<T>`.
+
+Rebuild packages with 0.40.0: a package built earlier carries the derived
+`ConstShare` impl of its `Destructible` types.  No runtime boundary changed, so
+`DRIFT_RT_ABI_VERSION` stays 23.
 
 ## 2026-12-23 (0.39.0: the toolchain moves to CPython 3.15; Python floor 3.15 enforced by `just venv`, `just deps-check` and the deploy)
 

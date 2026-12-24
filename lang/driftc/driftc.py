@@ -3082,7 +3082,7 @@ def _run_post_link_const_share_synthesis(
 	Idempotence has TWO independent axes:
 	  - **semantic synthesis** (TypeTable + module_exports impls) is run-once per
 	    TypeTable — the synthesizer itself skips types already covered (via
-	    `_existing_const_share_targets`), so re-running never duplicates impls;
+	    `_trait_impl_targets`), so re-running never duplicates impls;
 	  - **registry population** is per-registry — every pipeline-owned callable
 	    registry must be hydrated with the synthesized methods, even when a
 	    PREPARED TypeTable is reused with a FRESH registry.

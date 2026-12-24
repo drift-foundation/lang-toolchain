@@ -1,0 +1,14 @@
+// Negative: a struct with a destructor is not copied by a bare read, even when every field is a scalar
+// (spec 4.2).  This program used to compile, build one `Res` and run `destroy` twice.
+module main;
+import std.core as core;
+import std.console as console;
+
+pub struct Res { pub n: Int }
+implement core.Destructible for Res { pub fn destroy(self: Res) nothrow -> Void { console.println("destroy"); } }
+
+pub fn main() nothrow -> Int {
+	val h = Res(n = 42);
+	val a = h;
+	return a.n;
+}
