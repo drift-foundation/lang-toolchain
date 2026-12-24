@@ -4523,7 +4523,7 @@ Parameter choice follows this split:
 
 - Default: lambda return type is inferred from the body.
 - Optional: `|params| -> Ty => ...` pins the return type; the checker enforces the body is assignable to `Ty`.
-- Block-bodied lambdas return a value from a trailing expression (`{ expr }`) when allowed, otherwise `return` statements govern the result. If `-> Ty` is present, the body must produce a value.
+- Block-bodied lambdas return a value from a trailing expression (`{ expr }`) when allowed, otherwise `return` statements govern the result. If `-> Ty` is present, every exit of the body that completes normally must produce a value assignable to `Ty`; an exit that throws produces none (§14.6.1), as for a function.
 
 ### 22.2. Capture modes (current revision)
 
