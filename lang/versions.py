@@ -21,7 +21,7 @@
 
 from __future__ import annotations
 
-DRIFTC_VERSION: str = "0.39.0"
+DRIFTC_VERSION: str = "0.40.0"
 DRIFT_RT_ABI_VERSION: int = 23
 
 PYTHON_FLOOR: tuple[int, int] = (3, 15)

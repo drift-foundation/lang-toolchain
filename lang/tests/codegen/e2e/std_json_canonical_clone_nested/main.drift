@@ -1,0 +1,72 @@
+module main;
+
+// `encode_canonical` and `clone_deep` walk the document with an explicit stack.
+// Each case here depends on resuming the right container at the right member.
+import std.core as core;
+import std.json as json;
+
+fn render(node: &json.JsonNode) nothrow -> String {
+	match json.encode_canonical(node) {
+		core.Result::Ok(s) => { return s; },
+		core.Result::Err(e) => { return e.tag + "@" + e.path + "=" + e.key; }
+	}
+}
+
+// Canonical text (or the error) of `src`; "CLONE-DIFF" if the deep clone
+// renders differently.
+fn canonical(src: String) nothrow -> String {
+	val cfg = json.permissive();
+	match json.parse_with_config(src, cfg) {
+		core.Result::Ok(node) => {
+			val text = render(node);
+			if render(node.clone_deep()) != text { return "CLONE-DIFF"; }
+			return text;
+		},
+		core.Result::Err(_) => { return "PARSE-ERR"; }
+	}
+}
+
+pub fn main() nothrow -> Int {
+	// Members after a nested container, at several levels.
+	if canonical("[[1,[2],3],[],4]") != "[[1,[2],3],[],4]" { return 1; }
+	if canonical("{\"c\":{\"y\":[1,{}],\"x\":2},\"a\":[],\"b\":{\"q\":{}}}") != "{\"a\":[],\"b\":{\"q\":{}},\"c\":{\"x\":2,\"y\":[1,{}]}}" { return 2; }
+	// The same key at different levels; the empty key; a key that is a prefix.
+	if canonical("{\"ab\":{\"a\":1,\"\":2},\"a\":{\"ab\":3,\"a\":4}}") != "{\"a\":{\"a\":4,\"ab\":3},\"ab\":{\"\":2,\"a\":1}}" { return 3; }
+	// Roots without a container, and empty roots.
+	if canonical("null") != "null" { return 4; }
+	if canonical("\"s\"") != "\"s\"" { return 5; }
+	if canonical("[]") != "[]" { return 6; }
+	if canonical("{}") != "{}" { return 7; }
+
+	// The error pointer names the failing member after completed nested
+	// siblings, with escaped keys and array indexes; the raw number is the key.
+	if canonical("1.5") != "canonical-number-fraction@=1.5" { return 10; }
+	if canonical("[[1],{\"b\":[2]},[3,{\"a/~\":[{},-0]}]]") != "canonical-number-negative-zero@/2/1/a~1~0/1=-0" { return 11; }
+	// First error in canonical order, not in source order.
+	if canonical("{\"b\":{\"x\":1.5},\"a\":{\"z\":1e3,\"y\":[0]}}") != "canonical-number-exponent@/a/z=1e3" { return 12; }
+	// A number no parser policy produces.
+	var bad = json.new_array();
+	bad.push(json.JsonNode::Bool(true));
+	bad.push(json.JsonNode::Number("1x"));
+	if render(bad.to_node()) != "canonical-number-invalid@/1=1x" { return 13; }
+
+	// The clone owns its data: it outlives the source, and changing it leaves
+	// the source alone.
+	val cfg = json.permissive();
+	match json.parse_with_config("{\"k\":[\"v\",{\"n\":1}],\"m\":true}", cfg) {
+		core.Result::Ok(node) => {
+			match node.clone_deep().into_object() {
+				Optional::Some(var obj) => {
+					obj.set("k", json.JsonNode::Null());
+					if render(obj.to_node()) != "{\"k\":null,\"m\":true}" { return 20; }
+				},
+				Optional::None() => { return 21; }
+			}
+			if render(node) != "{\"k\":[\"v\",{\"n\":1}],\"m\":true}" { return 22; }
+			val copied = json.share(move node).clone_deep();
+			if render(copied) != "{\"k\":[\"v\",{\"n\":1}],\"m\":true}" { return 23; }
+		},
+		core.Result::Err(_) => { return 24; }
+	}
+	return 0;
+}

@@ -1,5 +1,43 @@
 # Drift development history
 
+## 2026-12-24 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; ABI 23)
+
+**LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`
+and `JsonNode.clone_deep` / `JsonHandle.clone_deep` recursed once per nesting
+level.  A document at the default `max_depth` of 128, which `parse` accepts,
+overflowed a default 256 KiB fiber in a `DRIFT_DEBUG=1` build (SIGSEGV; the
+deepest survivor was 65 to 90 levels depending on the document's shape).  A
+normal build overflowed from about 325 levels, reachable with
+`max_depth = None`.  Same class as the recursive-parser overflow fixed in
+0.33.90, whose regression covered parsing only.
+
+**Fix.**  Both keep one heap frame per open container, like the parser, so
+nesting costs no native stack.  Results are unchanged: canonical bytes, the
+first error and its `tag` / `path` / `key`, and the clone's contents and
+iteration order.  `encode_canonical` now appends to one growing buffer and builds
+the error's JSON Pointer only when it reports an error.  The default fiber stack
+stays 256 KiB in both lanes.  Pinned by
+`lang/tests/driver/test_std_json_deep_input_fiber_no_signal.py` (both operations
+on a default fiber at depths 128 and 2000, debug and normal builds) and the e2e
+fixture `std_json_canonical_clone_nested`.
+
+**Still recursive per level in `std.json`.**  None overflows a default fiber at
+depth 128 in either lane; the figures are the deepest single chain that survived
+on a default fiber, normal / debug, worst of three shapes:
+- dropping a deep `JsonNode`: 1807 / 288;
+- dropping a `parse_located` document (node and span tree): 1251 / 263;
+- `encode`, `encode_compact`: 813 / 221;
+- `encode_with_config` with `OrderedLexUtf8`: 707 / 178;
+- `get_path` recurses per path segment, not per document level; it survived a
+  path as long as the deepest droppable document.
+
+`JsonLimits.max_depth` documents this for callers who turn the cap off.
+
+**Migration.**  None needed: no signature, output or error change.  Code that ran
+these two operations on a fiber with an enlarged stack only for deep documents
+can go back to the default, as long as the value is no deeper than its drop
+allows (figures above).  `DRIFT_RT_ABI_VERSION` stays 23.
+
 ## 2026-12-23 (0.39.0: the toolchain moves to CPython 3.15; Python floor 3.15 enforced by `just venv`, `just deps-check` and the deploy)
 
 **Python.**  The toolchain is built, tested and deployed on CPython 3.15

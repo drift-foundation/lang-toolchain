@@ -215,9 +215,10 @@ pub struct JsonNumberPolicy {
 /// None` disables that parser-side depth protection: a document nested deeper
 /// than a native recursion limit can still be PARSED, but the resulting
 /// `JsonNode` is a correspondingly deep value tree, and RECURSIVE consumers of
-/// it — including its own scope-exit destruction — recurse per level and may
-/// exhaust a small (e.g. 256 KiB fiber) stack. Use `None` only for trusted
-/// input, or bound depth yourself.
+/// it — its own scope-exit destruction, `encode` / `encode_compact` and their
+/// `_with_config` forms — recurse per level and may exhaust a small (e.g. 256 KiB
+/// fiber) stack.  `encode_canonical` and `clone_deep` do not recurse. Use `None`
+/// only for trusted input, or bound depth yourself.
 pub struct JsonLimits {
 	pub max_document_bytes: Optional<Int>,
 	pub max_depth: Optional<Int>,
@@ -2809,8 +2810,158 @@ fn _encode_node(node: &JsonNode, cfg: &JsonConfig) nothrow -> String {
 /// Canonically encodes `node`.  `Err` (with a stable `canonical-*` tag, a JSON
 /// Pointer `path`, and `offset = -1`) on a non-integer `Number` or an
 /// unsupported node — never a fallback representation.
+///
+/// Iterative: an open container costs a heap frame, so document depth does not
+/// consume native / fiber stack.
 pub fn encode_canonical(node: &JsonNode) nothrow -> core.Result<String, JsonErrorData> {
-	return _enc_canon(node, "");
+	var out = txt.string_builder(16);
+	// The open containers, outermost first, and the progress in each.
+	var open: Array<&JsonNode> = [];
+	var frames: Array<_CanonFrame> = [];
+	var cur: &JsonNode = node;
+	while true {
+		// Emit `cur`: a scalar whole; a container's opening bracket, with the
+		// rest left to its frame.
+		val bracket = match cur {
+			Array(_) => { "[" },
+			Object(_) => { "{" },
+			default => { "" }
+		};
+		if bracket.byte_length() > 0 {
+			txt.sb_append_string(out, bracket);
+			open.push(cur);
+			frames.push(_CanonFrame(emitted = 0, key = ""));
+		} else {
+			match _canon_scalar(cur, open, frames) {
+				core.Result::Err(e) => { return core.Result::Err(move e); },
+				core.Result::Ok(s) => { txt.sb_append_string(out, s); }
+			}
+		}
+		// Advance to the next value, closing every container that is done.
+		var advanced = false;
+		while not advanced {
+			if frames.len == 0 {
+				return core.Result::Ok(txt.sb_build(out));
+			}
+			val top = frames.len - 1;
+			match _canon_next(open[top], frames[top], out) {
+				Some(child) => {
+					cur = child;
+					advanced = true;
+				},
+				None => {
+					open.pop();
+					frames.pop();
+				}
+			}
+		}
+	}
+	return core.Result::Ok(txt.sb_build(out));
+}
+
+// Progress in one open container of the canonical encoder.  `emitted` counts
+// the members started so far; `key` is the object key of the latest one (object
+// members go out in strictly increasing key order, so it also marks where to
+// resume).
+struct _CanonFrame {
+	emitted: Int,
+	key: String
+}
+
+// Starts the next member of `node` (separator, and key for an object) and
+// returns its value, or writes the closing bracket and returns None when none is
+// left.
+fn _canon_next(node: &JsonNode, f: &mut _CanonFrame, out: &mut txt.StringBuilder) nothrow -> Optional<&JsonNode> {
+	match node {
+		Array(values) => {
+			val i = f.emitted;
+			if i >= values.len {
+				txt.sb_append_string(out, "]");
+				return Optional<&JsonNode>::None();
+			}
+			if i > 0 {
+				txt.sb_append_string(out, ",");
+			}
+			f.emitted = i + 1;
+			return Optional::Some(&values[i]);
+		},
+		Object(fields) => {
+			match _canon_next_member(fields, f.emitted > 0, f.key) {
+				Some(item) => {
+					if f.emitted > 0 {
+						txt.sb_append_string(out, ",");
+					}
+					txt.sb_append_string(out, _encode_string(*item.key));
+					txt.sb_append_string(out, ":");
+					f.emitted = f.emitted + 1;
+					f.key = *item.key;
+					return Optional::Some(item.value);
+				},
+				None => {
+					txt.sb_append_string(out, "}");
+					return Optional<&JsonNode>::None();
+				}
+			}
+		},
+		default => { return Optional<&JsonNode>::None(); }
+	}
+}
+
+// The member with the smallest key in UTF-8 byte order, among those greater
+// than `prev` when `has_prev`.
+fn _canon_next_member(fields: &containers.HashMap<String, std.json.JsonNode>, has_prev: Bool, prev: &String) nothrow -> Optional<containers.HashMapItemRef<String, JsonNode>> {
+	var best: Optional<containers.HashMapItemRef<String, JsonNode>> = Optional::None();
+	var it = fields.iter();
+	while true {
+		match it.next() {
+			Some(item) => {
+				if has_prev and _string_lex_cmp(item.key, prev) <= 0 {
+					continue;
+				}
+				val better = match &best {
+					Some(b) => { _string_lex_cmp(item.key, b.key) < 0 },
+					None => { true }
+				};
+				if better {
+					best = Optional::Some(move item);
+				}
+			},
+			None => { break; }
+		}
+	}
+	return move best;
+}
+
+// JSON Pointer to the member each open container is currently on, i.e. to the
+// value being encoded.  Built only when an error needs it.
+fn _canon_pointer(open: &Array<&JsonNode>, frames: &Array<_CanonFrame>) nothrow -> String {
+	var out = "";
+	var i = 0;
+	while i < frames.len {
+		match open[i] {
+			Object(_) => { out = _jp_append(out, frames[i].key); },
+			default => { out = _jp_append_index(out, frames[i].emitted - 1); }
+		}
+		i = i + 1;
+	}
+	return out;
+}
+
+fn _canon_scalar(node: &JsonNode, open: &Array<&JsonNode>, frames: &Array<_CanonFrame>) nothrow -> core.Result<String, JsonErrorData> {
+	match node {
+		Null => { return core.Result::Ok("null"); },
+		Bool(v) => { return core.Result::Ok(_bool_to_json(*v)); },
+		String(v) => { return core.Result::Ok(_encode_string(*v)); },
+		Number(raw) => {
+			match _canon_number_error(raw) {
+				Some(tag) => { return core.Result::Err(_canon_err(tag, _canon_pointer(open, frames), raw)); },
+				None => { return core.Result::Ok(*raw); }
+			}
+		},
+		default => {
+			return core.Result::Err(_canon_err("canonical-invalid-node", _canon_pointer(open, frames), ""));
+		}
+	}
 }
 
 fn _canon_err(tag: String, pointer: &String, raw: &String) nothrow -> JsonErrorData {
@@ -2830,98 +2981,14 @@ fn _is_canonical_integer(raw: &String) nothrow -> Bool {
 	return true;
 }
 
-fn _canon_number(raw: &String, pointer: &String) nothrow -> Optional<JsonErrorData> {
-	if _num_has_leading_zero(raw) { return Optional::Some(_canon_err("canonical-number-leading-zero", pointer, raw)); }
-	if _num_is_negative_zero(raw) { return Optional::Some(_canon_err("canonical-number-negative-zero", pointer, raw)); }
-	if _num_has_fraction(raw) { return Optional::Some(_canon_err("canonical-number-fraction", pointer, raw)); }
-	if _num_has_exponent(raw) { return Optional::Some(_canon_err("canonical-number-exponent", pointer, raw)); }
-	if not _is_canonical_integer(raw) { return Optional::Some(_canon_err("canonical-number-invalid", pointer, raw)); }
-	return Optional<JsonErrorData>::None();
-}
-
-fn _enc_canon(node: &JsonNode, pointer: String) nothrow -> core.Result<String, JsonErrorData> {
-	match node {
-		Null => { return core.Result::Ok("null"); },
-		Bool(v) => { return core.Result::Ok(_bool_to_json(*v)); },
-		String(v) => { return core.Result::Ok(_encode_string(*v)); },
-		Number(raw) => {
-			match _canon_number(raw, pointer) {
-				Optional::Some(e) => { return core.Result::Err(move e); },
-				Optional::None() => { return core.Result::Ok(*raw); }
-			}
-		},
-		Array(values) => { return _enc_canon_array(values, pointer); },
-		Object(fields) => { return _enc_canon_object(fields, pointer); },
-		default => {
-			return core.Result::Err(JsonErrorData(tag = "canonical-invalid-node", offset = -1, line = -1, col = -1, path = pointer.clone(), key = ""));
-		}
-	}
-}
-
-fn _enc_canon_array(values: &Array<JsonNode>, pointer: String) nothrow -> core.Result<String, JsonErrorData> {
-	var out = "[";
-	var i = 0;
-	while i < values.len {
-		if i > 0 {
-			out = out + ",";
-		}
-		val child_ptr = pointer + "/" + _int_to_string(i);
-		match _enc_canon(values[i], child_ptr) {
-			core.Result::Err(e) => { return core.Result::Err(move e); },
-			core.Result::Ok(s) => { out = out + s; }
-		}
-		i = i + 1;
-	}
-	return core.Result::Ok(out + "]");
-}
-
-fn _enc_canon_object(fields: &containers.HashMap<String, std.json.JsonNode>, pointer: String) nothrow -> core.Result<String, JsonErrorData> {
-	var out = "{";
-	val total = fields.len();
-	var emitted = 0;
-	var has_prev = false;
-	var prev = "";
-	while emitted < total {
-		var found = false;
-		var best = "";
-		var it = fields.iter();
-		while true {
-			match it.next() {
-				Some(item) => {
-					val k = item.key;
-					if has_prev and _string_lex_cmp(k, prev) <= 0 {
-						continue;
-					}
-					if not found or _string_lex_cmp(k, best) < 0 {
-						best = *k;
-						found = true;
-					}
-				},
-				None => { break; }
-			}
-		}
-		if not found {
-			break;
-		}
-		if emitted > 0 {
-			out = out + ",";
-		}
-		val child_ptr = pointer + "/" + _jp_escape(best);
-		match fields.get(best) {
-			Some(v) => {
-				out = out + _encode_string(best) + ":";
-				match _enc_canon(v, child_ptr) {
-					core.Result::Err(e) => { return core.Result::Err(move e); },
-					core.Result::Ok(s) => { out = out + s; }
-				}
-			},
-			None => { }
-		}
-		prev = best;
-		has_prev = true;
-		emitted = emitted + 1;
-	}
-	return core.Result::Ok(out + "}");
+// The error tag for a number outside the canonical integer grammar.
+fn _canon_number_error(raw: &String) nothrow -> Optional<String> {
+	if _num_has_leading_zero(raw) { return Optional::Some("canonical-number-leading-zero"); }
+	if _num_is_negative_zero(raw) { return Optional::Some("canonical-number-negative-zero"); }
+	if _num_has_fraction(raw) { return Optional::Some("canonical-number-fraction"); }
+	if _num_has_exponent(raw) { return Optional::Some("canonical-number-exponent"); }
+	if not _is_canonical_integer(raw) { return Optional::Some("canonical-number-invalid"); }
+	return Optional<String>::None();
 }
 
 // ── JsonHandle: shared, read-only, Arc-backed JSON tree ──────────────
@@ -2993,35 +3060,115 @@ implement JsonHandle {
 	}
 }
 
+// One open container of the deep clone: the copy built so far, and where its
+// source members start in the pending list.  `keys` are an object's keys, in
+// the same order as its pending values.
+variant _CloneFrame {
+	Arr(out: Array<JsonNode>, base: Int),
+	Obj(out: containers.HashMap<String, std.json.JsonNode>, keys: Array<String>, base: Int),
+	@tombstone Tombstone
+}
+
+// Iterative: an open container costs a heap frame, so document depth does not
+// consume native / fiber stack.
 fn _clone_deep_impl(node: &JsonNode) nothrow -> JsonNode {
-	match node {
-		JsonNode::Null => { return JsonNode::Null(); },
-		JsonNode::Bool(v) => { return JsonNode::Bool(*v); },
-		JsonNode::Number(raw) => { return JsonNode::Number(*raw); },
-		JsonNode::String(v) => { return JsonNode::String(*v); },
-		JsonNode::Array(values) => {
-			var out: Array<JsonNode> = [];
-			var i = 0;
-			while i < values.len {
-				var c = _clone_deep_impl(values[i]);
-				out.push(move c);
-				i = i + 1;
+	var stack: Array<_CloneFrame> = [];
+	// Source members of the open containers, outermost container first; the
+	// innermost container's run to the end of the list.
+	var pending: Array<&JsonNode> = [];
+	var cur: &JsonNode = node;
+	while true {
+		// Copy `cur`: a scalar whole; a container opens a frame instead and
+		// completes when its last member has.
+		var done: Optional<JsonNode> = Optional::None();
+		match cur {
+			JsonNode::Bool(v) => { done = Optional::Some(JsonNode::Bool(*v)); },
+			JsonNode::Number(raw) => { done = Optional::Some(JsonNode::Number(*raw)); },
+			JsonNode::String(v) => { done = Optional::Some(JsonNode::String(*v)); },
+			JsonNode::Array(values) => {
+				stack.push(_CloneFrame::Arr(out = Array<type JsonNode>::with_capacity(values.len), base = pending.len));
+				var i = 0;
+				while i < values.len {
+					pending.push(&values[i]);
+					i = i + 1;
+				}
+			},
+			JsonNode::Object(fields) => {
+				val base = pending.len;
+				var keys: Array<String> = [];
+				var it = fields.iter();
+				while true {
+					match it.next() {
+						Some(item) => {
+							keys.push(*item.key);
+							pending.push(item.value);
+						},
+						None => { break; }
+					}
+				}
+				stack.push(_CloneFrame::Obj(out = containers.hash_map<type String, std.json.JsonNode>(), keys = move keys, base = base));
+			},
+			default => { done = Optional::Some(JsonNode::Null()); }
+		}
+		// Hand each completed value to its container, closing every container
+		// that is done, until one has a next member.
+		var advanced = false;
+		while not advanced {
+			match mem.replace(done, Optional<JsonNode>::None()) {
+				Some(value) => {
+					if stack.len == 0 {
+						return move value;
+					}
+					_clone_add(stack[stack.len - 1], move value);
+				},
+				None => { }
 			}
-			return JsonNode::Array(move out);
-		},
-		JsonNode::Object(fields) => {
-			var out = containers.hash_map<type String, std.json.JsonNode>();
-			var it = fields.iter();
-			while true {
-				match it.next() {
-					Some(item) => {
-						var k = *item.key;
-						var v = _clone_deep_impl(item.value);
-						out.insert(move k, move v);
-					},
-					None => { break; }
+			val next = _clone_next_index(stack[stack.len - 1]);
+			if next < pending.len {
+				cur = pending[next];
+				advanced = true;
+			} else {
+				match stack.pop() {
+					Some(f) => { done = Optional::Some(_clone_finish(move f, pending)); },
+					None => { return JsonNode::Null(); }
 				}
 			}
+		}
+	}
+	return JsonNode::Null();
+}
+
+// Stores a completed member value in the copy.
+fn _clone_add(f: &mut _CloneFrame, var value: JsonNode) nothrow -> Void {
+	match f {
+		_CloneFrame::Arr(out, base) => { out.push(move value); },
+		_CloneFrame::Obj(out, keys, base) => {
+			val i = out.len();
+			out.insert(mem.replace(keys[i], ""), move value);
+		},
+		default => { }
+	}
+}
+
+// Index in the pending list of the container's next member; the end of the list
+// when the container is done.
+fn _clone_next_index(f: &_CloneFrame) nothrow -> Int {
+	match f {
+		_CloneFrame::Arr(out, base) => { return *base + out.len; },
+		_CloneFrame::Obj(out, keys, base) => { return *base + out.len(); },
+		default => { return 0; }
+	}
+}
+
+// Drops the container's members from the pending list and yields its copy.
+fn _clone_finish(var f: _CloneFrame, pending: &mut Array<&JsonNode>) nothrow -> JsonNode {
+	match move f {
+		_CloneFrame::Arr(out, base) => {
+			while pending.len > base { pending.pop(); }
+			return JsonNode::Array(move out);
+		},
+		_CloneFrame::Obj(out, keys, base) => {
+			while pending.len > base { pending.pop(); }
 			return JsonNode::Object(move out);
 		},
 		default => { return JsonNode::Null(); }
