@@ -1,0 +1,9 @@
+module main;
+
+pub error Bad { code: Int }
+
+// The recorded form: the call is a statement and its value is discarded.
+pub fn main() nothrow -> Int {
+	try { (|| -> Int => { throw Bad(code = 1); })(); return 1; } catch e { return 42; }
+	return 3;
+}

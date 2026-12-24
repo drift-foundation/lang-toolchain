@@ -1,0 +1,18 @@
+module main;
+
+// 1b. No binding-level dataflow: `cb2` never leaves the frame, so the capture of `h` is sound,
+// but the position-only scan counts `move cb` as an escape.
+import std.core as core;
+
+pub struct Handle { pub tag: Int }
+
+fn use_it(h: &Handle) nothrow -> Int {
+	val cb = core.callback0(| | captures(copy h) nothrow => { return h.tag; });
+	val cb2 = move cb;
+	return cb2.call();
+}
+
+pub fn main() nothrow -> Int {
+	val h = Handle(tag = 42);
+	return use_it(h);
+}

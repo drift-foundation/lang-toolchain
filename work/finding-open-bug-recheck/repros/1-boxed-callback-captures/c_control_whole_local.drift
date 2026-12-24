@@ -1,0 +1,14 @@
+module main;
+
+// 1c control: the whole-binding form of the same copy is rejected (spec 4.1).
+import std.core as core;
+import std.console as console;
+
+pub struct Res { pub n: Int, pub xs: Array<Int> }
+implement core.Destructible for Res { fn destroy(self: Res) nothrow -> Void { console.println("destroy"); } }
+
+pub fn main() nothrow -> Int {
+	val h = Res(n = 42, xs = [1]);
+	val a = h;
+	return a.n;
+}

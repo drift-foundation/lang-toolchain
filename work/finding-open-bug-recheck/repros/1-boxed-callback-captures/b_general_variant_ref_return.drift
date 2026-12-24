@@ -1,0 +1,11 @@
+module main;
+
+// 1b context: the same reference-in-a-variant escape without any lambda. A plain function may return
+// a variant that carries a reference to its own local.
+pub struct Handle { pub tag: Int }
+
+pub variant MaybeRef<T> { Yes(value: T), No }
+
+fn make() nothrow -> MaybeRef<&Handle> { val h = Handle(tag = 42); return MaybeRef::Yes(&h); }
+
+pub fn main() nothrow -> Int { match make() { Yes(p) => { return p.tag; }, No => { return 1; } } }

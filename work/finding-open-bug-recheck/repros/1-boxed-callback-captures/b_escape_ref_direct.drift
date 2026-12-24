@@ -1,0 +1,16 @@
+module main;
+
+// Control for the probe above: a plain `&T` capture that is returned is rejected.
+import std.core as core;
+
+pub struct Handle { pub tag: Int }
+
+fn make(h: &Handle) nothrow -> core.Callback0<Int> {
+	return core.callback0(| | captures(copy h) nothrow => { return h.tag; });
+}
+
+pub fn main() nothrow -> Int {
+	val h = Handle(tag = 42);
+	val cb = make(h);
+	return cb.call();
+}

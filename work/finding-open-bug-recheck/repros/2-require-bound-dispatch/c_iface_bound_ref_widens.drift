@@ -1,0 +1,15 @@
+module main;
+
+interface Speaker { fn speak(self: &Self) nothrow -> Int; }
+
+struct Dog { pub n: Int }
+
+implement Speaker for Dog {
+	pub fn speak(self: &Dog) nothrow -> Int { return self.n; }
+}
+
+// 2c. Bound used only to widen: `&T` passed where `&Speaker` is expected.
+fn use_ref(s: &Speaker) nothrow -> Int { return s.speak(); }
+fn say<T>(x: &T) nothrow -> Int require T is Speaker { return use_ref(x); }
+
+pub fn main() nothrow -> Int { val d = Dog(n = 42); return say(d); }

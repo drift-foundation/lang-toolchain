@@ -1,0 +1,68 @@
+module main;
+
+// An application-shaped handler: TCP accept/read, JSON parse, regex match, structured log, JSON encode,
+// TCP write, all on one default-policy fiber.
+import std.concurrent as conc;
+import std.core as core;
+import std.format as fmt;
+import std.io as io;
+import std.json as json;
+import std.log as log;
+import std.net as net;
+import std.regex as regex;
+
+fn handle(l: net.TcpListener, t: conc.Duration, lg: &log.Logger) nothrow -> Int {
+	match net.accept(l, t) {
+		Ok(s) => {
+			var buf = io.buffer(4096);
+			var n = 0;
+			match s.read(buf, t) { Ok(k) => { n = k; }, Err(_) => { return 2; } }
+			val text = core.string_from_utf8_bytes(io.buffer_ptr(buf), n);
+			match json.parse(text) {
+				core.Result::Ok(node) => {
+					match regex.compile("^.*\"user\":\"([a-z]+|[0-9]+)(-[a-z0-9]+)*\".*$") {
+						core.Result::Ok(re) => { if !regex.is_match(re, text) { return 5; } },
+						core.Result::Err(_) => { return 4; }
+					}
+					lg.info("request", {"bytes": n, "status": 200});
+					var out = io.buffer(4096);
+					io.buffer_write_string(out, json.encode_compact(node) + fmt.format_int(n));
+					match s.write(out, t) { Ok(_) => { }, Err(_) => { return 6; } }
+				},
+				core.Result::Err(_) => { return 3; }
+			}
+			val _ = s.close(t);
+			return 1;
+		},
+		Err(_) => { return 7; }
+	}
+}
+
+pub fn main() nothrow -> Int {
+	val t = conc.Duration(millis = 5000);
+	match net.listen(net.socket_addr("127.0.0.1", 0), t) {
+		Ok(l) => {
+			val port = l.local_port();
+			var srv = conc.spawn(| | captures(move l, copy t) nothrow => {
+				var b = log.config_builder();
+				val lg = log.create_logger("svc", b.build());
+				val rc = handle(move l, t, lg);
+				val _ = lg.flush(conc.Duration(millis = 200));
+				return rc;
+			});
+			match net.connect(net.socket_addr("127.0.0.1", port), t) {
+				Ok(c) => {
+					var w = io.buffer(4096);
+					io.buffer_write_string(w, "{\"id\":17,\"user\":\"alice-1-b2\",\"items\":[1,2,{\"a\":[true,null,1.5]}]}");
+					match c.write(w, t) { Ok(_) => { }, Err(_) => { return 10; } }
+					var r = io.buffer(4096);
+					match c.read(r, t) { Ok(_) => { }, Err(_) => { return 11; } }
+					val _ = c.close(t);
+				},
+				Err(_) => { return 12; }
+			}
+			match srv.join() { core.Result::Ok(v) => { if v == 1 { return 0; } return 20 + v; }, core.Result::Err(_) => { return 13; } }
+		},
+		Err(_) => { return 14; }
+	}
+}

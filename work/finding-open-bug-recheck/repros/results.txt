@@ -1,0 +1,214 @@
+# Run each command below from the repository root, with TMPDIR set. Diagnostic paths are shortened to be relative to work/finding-open-bug-recheck/repros/.
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/1-boxed-callback-captures/a1_control_named_fn.drift
+1-boxed-callback-captures/a1_control_named_fn.drift:15:2: error: cannot borrow from moved or uninitialized 'd' [E-AUTO-8d6b7cfb]
+compile rc=1
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/1-boxed-callback-captures/a1_use_after_move_in_body.drift
+compile rc=0
+destroy
+[drift:contract] String tombstone observed (byte access)
+timeout: the monitored command dumped core
+Aborted
+run rc=134
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/1-boxed-callback-captures/a2_control_named_fn.drift
+1-boxed-callback-captures/a2_control_named_fn.drift:7:2: error: cannot write to 'xs' while it is borrowed [E-AUTO-b65981bd]
+1-boxed-callback-captures/a2_control_named_fn.drift:6:10: note: borrow created here [I-AUTO-b4bb3b1a]
+1-boxed-callback-captures/a2_control_named_fn.drift:8:10: note: borrow considered live here because of use at (on some path) [I-AUTO-1411ce94]
+compile rc=1
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/1-boxed-callback-captures/a2_write_while_borrowed_in_body.drift
+compile rc=0
+run rc=1
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/1-boxed-callback-captures/a3_use_after_move_immediate_lambda.drift
+compile rc=0
+run rc=50
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/1-boxed-callback-captures/b_control_direct.drift
+compile rc=0
+run rc=42
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/1-boxed-callback-captures/b_escape_ref_direct.drift
+1-boxed-callback-captures/b_escape_ref_direct.drift:9:37: error: boxed callback captures a reference value and escapes its defining scope; the closure would carry the raw pointer past the frame that supplied it. Capture the owned value instead, pass the reference as a call argument, or keep the callback local (only call it, do not store/return/pass it) [E_ESCAPE_REF_CAPTURE]
+compile rc=1
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/1-boxed-callback-captures/b_escape_via_variant_ref.drift
+compile rc=0
+run rc=42
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/1-boxed-callback-captures/b_general_optional_ref_return.drift
+compile rc=0
+run rc=128
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/1-boxed-callback-captures/b_general_variant_ref_return.drift
+compile rc=0
+run rc=128
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/1-boxed-callback-captures/b_local_alias_rejected.drift
+1-boxed-callback-captures/b_local_alias_rejected.drift:10:39: error: boxed callback captures a reference value and escapes its defining scope; the closure would carry the raw pointer past the frame that supplied it. Capture the owned value instead, pass the reference as a call argument, or keep the callback local (only call it, do not store/return/pass it) [E_ESCAPE_REF_CAPTURE]
+compile rc=1
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/1-boxed-callback-captures/c_control_whole_local.drift
+1-boxed-callback-captures/c_control_whole_local.drift:12:10: error: cannot copy 'h': type 'Res' is not Copy (use move h) [E-AUTO-6a06ef42]
+compile rc=1
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/1-boxed-callback-captures/c_double_destroy_in_boxed.drift
+compile rc=0
+destroy
+destroy
+run rc=42
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/1-boxed-callback-captures/c_double_destroy_local.drift
+compile rc=0
+destroy
+destroy
+run rc=42
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/1-boxed-callback-captures/c_noncopy_copy_capture.drift
+1-boxed-callback-captures/c_noncopy_copy_capture.drift:10:39: error: cannot copy 'h': type is not Copy [E-AUTO-1fe59060]
+compile rc=1
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/1-boxed-callback-captures/c_noncopy_field_implicit_capture.drift
+<unknown location>:?:?: error: lambda move captures of projections are not supported yet [E-AUTO-627f0f67]
+compile rc=1
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/1-boxed-callback-captures/c_noncopy_field_in_boxed.drift
+compile rc=0
+run rc=23
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/1-boxed-callback-captures/c_noncopy_field_local.drift
+1-boxed-callback-captures/c_noncopy_field_local.drift:11:2: error: use after move of 'h' [E_USE_AFTER_MOVE]
+compile rc=1
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/1-boxed-callback-captures/x_array_push_while_borrowed.drift
+compile rc=0
+run rc=0
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/1-boxed-callback-captures/x_control_push_via_fn.drift
+<unknown location>:?:?: error: cannot take mutable borrow while borrow active on 'xs' [E-AUTO-500c1188]
+1-boxed-callback-captures/x_control_push_via_fn.drift:8:10: note: borrow created here [I-AUTO-b4bb3b1a]
+1-boxed-callback-captures/x_control_push_via_fn.drift:10:10: note: borrow considered live here because of use at (on some path) [I-AUTO-1411ce94]
+compile rc=1
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/1-boxed-callback-captures/x_destructible_scalar_struct_copied.drift
+compile rc=0
+destroy
+destroy
+run rc=42
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/2-require-bound-dispatch/a_iface_bound_ref_method.drift
+2-require-bound-dispatch/a_iface_bound_ref_method.drift:12:70: error: no matching method 'speak' for receiver Ref<T> [E-AUTO-51e4094c]
+compile rc=1
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/2-require-bound-dispatch/b_iface_bound_value_method.drift
+2-require-bound-dispatch/b_iface_bound_value_method.drift:12:69: error: no matching method 'speak' for receiver T [E-AUTO-49befcea]
+compile rc=1
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/2-require-bound-dispatch/c_iface_bound_ref_widens.drift
+2-require-bound-dispatch/c_iface_bound_ref_widens.drift:13:70: error: no matching overload for function 'use_ref' with args [Ref<T>]; note: 'T' does not implement interface 'Speaker', so 'Ref<T>' cannot widen to 'Ref<Speaker>' (reference widening needs a concrete `implement` of that exact interface instance; `implement<T>` forms cannot prove a specific instance yet) [E-AUTO-75ac2a33]
+compile rc=1
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/2-require-bound-dispatch/d_trait_bound_ref_control.drift
+compile rc=0
+run rc=42
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/2-require-bound-dispatch/e_let_position_widening.drift
+2-require-bound-dispatch/e_let_position_widening.drift:14:2: error: initializer type 'Ref' does not match declared type 'Ref' [E-AUTO-8f971a82]
+compile rc=1
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/2-require-bound-dispatch/f_generic_impl_target.drift
+2-require-bound-dispatch/f_generic_impl_target.drift:16:16: error: no matching overload for function 'use_ref' with args [Ref<Box2<String>>]; note: 'Box2<String>' does not implement interface 'Speaker', so 'Ref<Box2<String>>' cannot widen to 'Ref<Speaker>' (reference widening needs a concrete `implement` of that exact interface instance; `implement<T>` forms cannot prove a specific instance yet) [E-AUTO-6f199ea3]
+compile rc=1
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/2-require-bound-dispatch/g_generic_impl_owned.drift
+Traceback (most recent call last):
+  File "<frozen runpy>", line 201, in _run_module_as_main
+  File "<frozen runpy>", line 87, in _run_code
+  File "/output/lang/driftc/driftc.py", line 14683, in <module>
+    sys.exit(main())
+             ~~~~^^
+  File "/output/lang/driftc/driftc.py", line 9407, in main
+    return _run_compile_cli(argv)
+  File "/output/lang/driftc/driftc.py", line 3051, in wrapper
+    return fn(*args, **kwargs)
+  File "/output/lang/driftc/driftc.py", line 14392, in _run_compile_cli
+    ir, _checked = compile_to_llvm_ir_for_tests(
+                   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~^
+    	func_hirs=func_hirs_by_id,
+     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    ...<16 lines>...
+    	},
+     ^^
+    )
+    ^
+  File "/output/lang/driftc/driftc.py", line 3051, in wrapper
+    return fn(*args, **kwargs)
+  File "/output/lang/driftc/driftc.py", line 9118, in compile_to_llvm_ir_for_tests
+    module = lower_module_to_llvm(
+    	mir_funcs,
+    ...<16 lines>...
+    	provenance_build_info=provenance_build_info,
+    )
+  File "/output/lang/codegen/llvm/llvm_codegen.py", line 569, in lower_module_to_llvm
+    mod.emit_func(builder.lower())
+                  ~~~~~~~~~~~~~^^
+  File "/output/lang/codegen/llvm/llvm_codegen.py", line 2083, in lower
+    self._emit_block(block_name)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^
+  File "/output/lang/codegen/llvm/llvm_codegen.py", line 2809, in _emit_block
+    self._lower_instr(instr, instr_index=idx)
+    ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/output/lang/codegen/llvm/llvm_codegen.py", line 3564, in _lower_instr
+    self._lower_construct_iface_value(instr)
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^
+  File "/output/lang/codegen/llvm/llvm_codegen.py", line 7789, in _lower_construct_iface_value
+    vtable_name, slot_count = self._ensure_interface_vtable(instr.iface_ty, instr.value_ty)
+                              ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/output/lang/codegen/llvm/llvm_codegen.py", line 7601, in _ensure_interface_vtable
+    raise NotImplementedError("interface impl not found for interface value")
+NotImplementedError: interface impl not found for interface value
+compile rc=1
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/2-require-bound-dispatch/h_iface_bound_ufcs.drift
+2-require-bound-dispatch/h_iface_bound_ufcs.drift:12:77: error: UFCS interface dispatch is not supported yet; call through an interface value [E-AUTO-a4ce2810]
+compile rc=1
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/3-throw-only-lambda/a_throw_only.drift
+compile rc=0
+run rc=42
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/3-throw-only-lambda/a_throw_only_statement.drift
+compile rc=0
+run rc=42
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/3-throw-only-lambda/b_nested_block.drift
+compile rc=0
+run rc=42
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/3-throw-only-lambda/c_if_prelude.drift
+compile rc=0
+run rc=42
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/3-throw-only-lambda/control_named_fn.drift
+compile rc=0
+run rc=42
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/3-throw-only-lambda/d_if_both_throw.drift
+compile rc=0
+run rc=42
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/3-throw-only-lambda/e_arm_binder_capture.drift
+compile rc=0
+run rc=42
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/4-maria-v1-blockers/issue1_ref_projection_method.drift
+compile rc=0
+run rc=42
+### sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/4-maria-v1-blockers/issue3_sleep_after_connect.drift
+compile rc=0
+requested=300 elapsed=300
+requested=300 elapsed=300
+requested=300 elapsed=300
+requested=300 elapsed=300
+requested=300 elapsed=300
+run rc=42
+### DRIFT_DEBUG=1 sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/1-boxed-callback-captures/b_escape_via_variant_ref.drift
+compile rc=0
+run rc=7
+### DRIFT_DEBUG=1 sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/3-throw-only-lambda/a_throw_only.drift
+compile rc=0
+run rc=42
+### DRIFT_DEBUG=1 sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/3-throw-only-lambda/a_throw_only_statement.drift
+compile rc=0
+run rc=42
+### DRIFT_DEBUG=1 sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/3-throw-only-lambda/b_nested_block.drift
+compile rc=0
+run rc=42
+### DRIFT_DEBUG=1 sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/3-throw-only-lambda/c_if_prelude.drift
+compile rc=0
+run rc=42
+### DRIFT_DEBUG=1 sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/3-throw-only-lambda/control_named_fn.drift
+compile rc=0
+run rc=42
+### DRIFT_DEBUG=1 sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/3-throw-only-lambda/d_if_both_throw.drift
+compile rc=0
+run rc=42
+### DRIFT_DEBUG=1 sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/3-throw-only-lambda/e_arm_binder_capture.drift
+compile rc=0
+run rc=42
+### DRIFT_DEBUG=1 sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/4-maria-v1-blockers/issue1_ref_projection_method.drift
+compile rc=0
+run rc=42
+### DRIFT_DEBUG=1 sh work/finding-open-bug-recheck/repros/run.sh work/finding-open-bug-recheck/repros/4-maria-v1-blockers/issue3_sleep_after_connect.drift
+compile rc=0
+requested=300 elapsed=300
+requested=300 elapsed=300
+requested=300 elapsed=300
+requested=300 elapsed=300
+requested=300 elapsed=300
+run rc=42

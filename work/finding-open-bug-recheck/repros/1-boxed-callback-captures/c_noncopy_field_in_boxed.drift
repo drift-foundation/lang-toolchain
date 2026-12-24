@@ -1,0 +1,16 @@
+module main;
+
+// 1c. Same read inside a boxed callback that owns the struct.
+import std.core as core;
+
+pub struct Holder { pub items: Array<String> }
+
+pub fn main() nothrow -> Int {
+	val h = Holder(items = ["a" + "b", "c" + "d"]);
+	val cb = core.callback0(| | captures(move h) nothrow => {
+		var ys = h.items;
+		ys.push("e" + "f");
+		return h.items.len * 10 + ys.len;
+	});
+	return cb.call();
+}

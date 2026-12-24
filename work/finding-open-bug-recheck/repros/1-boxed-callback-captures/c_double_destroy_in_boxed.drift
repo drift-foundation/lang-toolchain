@@ -1,0 +1,17 @@
+module main;
+
+// 1c. `val a = h.res` inside a boxed callback copies a non-Copy field that has a destructor.
+// Expected (spec 1.3, 4.1, 4.13.1): rejected (use mem.replace or a borrow).
+// One `Res` is constructed; count the "destroy" lines.
+import std.core as core;
+import std.console as console;
+
+pub struct Res { pub n: Int, pub xs: Array<Int> }
+implement core.Destructible for Res { fn destroy(self: Res) nothrow -> Void { console.println("destroy"); } }
+pub struct Holder { pub res: Res }
+
+pub fn main() nothrow -> Int {
+	val h = Holder(res = Res(n = 42, xs = [1]));
+	val cb = core.callback0(| | captures(move h) nothrow => { val a = h.res; return a.n; });
+	return cb.call();
+}

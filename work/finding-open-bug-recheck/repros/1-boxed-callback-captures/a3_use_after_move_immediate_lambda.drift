@@ -1,0 +1,8 @@
+module main;
+
+// 1a. The same gap in an immediately invoked (unboxed) lambda.
+struct H2 { pub tag: Int }
+
+pub fn main() nothrow -> Int {
+	return (| | nothrow => { val a = H2(tag = 5); val b = move a; return b.tag * 10 + a.tag; })();
+}

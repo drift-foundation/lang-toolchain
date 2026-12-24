@@ -1,0 +1,11 @@
+module main;
+
+// Control for a2: the same body in a named function.
+fn body() nothrow -> Int {
+	var xs: Array<Int> = [41, 2, 3];
+	val r = &xs[0];
+	xs = [7];
+	return *r + 1;
+}
+
+pub fn main() nothrow -> Int { return body(); }

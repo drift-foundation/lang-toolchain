@@ -1,0 +1,14 @@
+module main;
+
+interface Speaker { fn speak(self: &Self) nothrow -> Int; }
+
+struct Dog { pub n: Int }
+
+implement Speaker for Dog {
+	pub fn speak(self: &Dog) nothrow -> Int { return self.n; }
+}
+
+// 2h. UFCS spelling of 2a.
+fn say<T>(x: &T) nothrow -> Int require T is Speaker { return Speaker::speak(x); }
+
+pub fn main() nothrow -> Int { val d = Dog(n = 42); return say(d); }

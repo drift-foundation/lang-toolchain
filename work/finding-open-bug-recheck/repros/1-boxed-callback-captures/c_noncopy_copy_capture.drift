@@ -1,0 +1,12 @@
+module main;
+
+// 1c. Explicit `captures(copy h)` of a non-Copy struct. Expected (spec 22.2.2): error.
+import std.core as core;
+
+pub struct Holder { pub items: Array<String> }
+
+pub fn main() nothrow -> Int {
+	val h = Holder(items = ["a" + "b", "c" + "d"]);
+	val cb = core.callback0(| | captures(copy h) nothrow => { return h.items.len; });
+	return cb.call();
+}

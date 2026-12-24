@@ -1,0 +1,13 @@
+module main;
+
+// A lambda inside a match arm captures the arm's binder (implicitly).
+import std.core as core;
+
+fn run(r: core.Result<Int, Int>) nothrow -> Int {
+	match r {
+		Ok(v) => { return (| | => { return v + 1; })(); },
+		Err(e) => { return (| | => { return e + 2; })(); }
+	}
+}
+
+pub fn main() nothrow -> Int { val a: core.Result<Int, Int> = core.Result::Ok(20); val b: core.Result<Int, Int> = core.Result::Err(19); return run(move a) + run(move b); }

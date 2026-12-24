@@ -1,0 +1,15 @@
+module main;
+
+// 1c. The same field read in a plain function: the defect is not specific to captures.
+import std.core as core;
+import std.console as console;
+
+pub struct Res { pub n: Int, pub xs: Array<Int> }
+implement core.Destructible for Res { fn destroy(self: Res) nothrow -> Void { console.println("destroy"); } }
+pub struct Holder { pub res: Res }
+
+pub fn main() nothrow -> Int {
+	val h = Holder(res = Res(n = 42, xs = [1]));
+	val a = h.res;
+	return a.n;
+}

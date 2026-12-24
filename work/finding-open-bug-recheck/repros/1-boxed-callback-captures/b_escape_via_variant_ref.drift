@@ -1,0 +1,30 @@
+module main;
+
+// 1b (false negative). The hazard test only recognises `&T` and `Optional<&T>`. Here the captured
+// value is another variant carrying `&Handle`; the callback is returned while the referent lives in
+// the callee's frame. Expected: rejected, like b_escape_ref_direct. Build with DRIFT_DEBUG=1 to see
+// the stale read (at -O2 the dead slot happens to keep its value).
+import std.core as core;
+
+pub struct Handle { pub tag: Int }
+
+pub variant MaybeRef<T> { Yes(value: T), No }
+
+fn make() nothrow -> core.Callback0<Int> {
+	val h = Handle(tag = 42);
+	val m: MaybeRef<&Handle> = MaybeRef::Yes(&h);
+	return core.callback0(| | captures(copy m) nothrow => { match m { Yes(p) => { return p.tag; }, No => { return 1; } } });
+}
+
+fn clobber(n: Int) nothrow -> Int {
+	var a = [n, n, n, n];
+	if n > 0 { return clobber(n - 1) + a[0]; }
+	return 0;
+}
+
+pub fn main() nothrow -> Int {
+	val cb = make();
+	val _ = clobber(20);
+	if cb.call() == 42 { return 42; }
+	return 7;
+}

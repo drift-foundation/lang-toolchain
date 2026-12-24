@@ -1,0 +1,66 @@
+module main;
+
+// Issue 3: `conc.sleep` in main must take the requested time while a TCP connection opened by the
+// same VT is still open and idle (connect + query + full reply read, then sleep).
+// The history entry for 0.31.89 describes the sequence; a std.net loopback stands in for MariaDB.
+import std.concurrent as conc;
+import std.console as console;
+import std.core as core;
+import std.format as fmt;
+import std.io as io;
+import std.net as net;
+import std.time as time;
+
+fn serve(l: net.TcpListener, t: conc.Duration) nothrow -> Int {
+	match net.accept(l, t) {
+		Ok(s) => {
+			var buf = io.buffer(64);
+			var i = 0;
+			while i < 5 {
+				match s.read(buf, t) { Ok(_) => { }, Err(_) => { return 2; } }
+				match s.write(buf, t) { Ok(_) => { }, Err(_) => { return 3; } }
+				i = i + 1;
+			}
+			// Keep the peer open (no EOF event) while main sleeps the last time.
+			val _ = conc.sleep(conc.Duration(millis = 600));
+			val _ = s.close(t);
+			return 0;
+		},
+		Err(_) => { return 1; }
+	}
+}
+
+pub fn main() nothrow -> Int {
+	val t = conc.Duration(millis = 5000);
+	match net.listen(net.socket_addr("127.0.0.1", 0), t) {
+		Ok(l) => {
+			val port = l.local_port();
+			var srv = conc.spawn(| | captures(move l, copy t) nothrow => { return serve(move l, t); });
+			var bad = 0;
+			match net.connect(net.socket_addr("127.0.0.1", port), t) {
+				Ok(c) => {
+					var wbuf = io.buffer(64);
+					io.buffer_write(wbuf, 0, cast<Byte>(65));
+					var rbuf = io.buffer(64);
+					var i = 0;
+					while i < 5 {
+						match c.write(wbuf, t) { Ok(_) => { }, Err(_) => { return 10; } }
+						match c.read(rbuf, t) { Ok(_) => { }, Err(_) => { return 11; } }
+						val t0 = time.now_monotonic();
+						val _ = conc.sleep(conc.Duration(millis = 300));
+						val e = time.elapsed_ms(t0);
+						console.println("requested=300 elapsed=" + fmt.format_int(e));
+						if e < 290 { bad = bad + 1; }
+						i = i + 1;
+					}
+					val _ = c.close(t);
+				},
+				Err(_) => { return 12; }
+			}
+			val _ = srv.join();
+			if bad != 0 { return bad; }
+			return 42;
+		},
+		Err(_) => { return 13; }
+	}
+}

@@ -1,0 +1,14 @@
+module main;
+
+pub error Bad { code: Int }
+
+// Formerly invalid IR: "defined with type 'ptr' but expected 'i8'".
+fn run(flag: Bool) nothrow -> Int {
+	try {
+		val x = (| | captures(copy flag) -> Int => { if flag { val s = "a" + "b"; val _ = s.byte_length(); } throw Bad(code = 1); })();
+		return x;
+	} catch e { return 21; }
+	return 3;
+}
+
+pub fn main() nothrow -> Int { return run(true) + run(false); }

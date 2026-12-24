@@ -1,0 +1,18 @@
+module main;
+
+// Control for a1: the same body in a named function.
+import std.core as core;
+import std.console as console;
+
+struct D { pub n: Int, pub s: String }
+implement core.Destructible for D { fn destroy(self: D) nothrow -> Void { console.println("destroy"); } }
+
+fn eat(d: D) nothrow -> Int { return d.s.byte_length(); }
+
+fn body() nothrow -> Int {
+	val d = D(n = 1, s = "aa" + "bb");
+	val x = eat(move d);
+	return x * 10 + d.s.byte_length();
+}
+
+pub fn main() nothrow -> Int { return body(); }

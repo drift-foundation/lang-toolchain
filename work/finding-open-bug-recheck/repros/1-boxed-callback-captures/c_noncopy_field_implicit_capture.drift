@@ -1,0 +1,16 @@
+module main;
+
+// 1c. Implicit projected capture of a non-Copy field into a boxed callback.
+import std.core as core;
+
+pub struct Holder { pub items: Array<String> }
+
+pub fn main() nothrow -> Int {
+	val h = Holder(items = ["a" + "b", "c" + "d"]);
+	val cb = core.callback0(| | nothrow => {
+		var ys = h.items;
+		ys.push("e" + "f");
+		return ys.len;
+	});
+	return cb.call() * 10 + h.items.len;
+}

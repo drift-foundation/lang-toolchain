@@ -1,0 +1,51 @@
+module main;
+
+// One JSON operation at nesting depth $DEPTH, on a default-policy spawned fiber.
+// OP = parse | encode | canonical | clone. The parser runs with its default limits (max_depth = 128)
+// unless UNBOUNDED is set, which uses the documented `max_depth = None` opt-out.
+import std.concurrent as conc;
+import std.core as core;
+import std.env as env;
+import std.json as json;
+import std.parse as parse;
+
+fn nested(depth: Int) nothrow -> String {
+	var a = "";
+	var b = "";
+	var i = 0;
+	while i < depth {
+		if i % 2 == 0 { a = a + "["; b = "]" + b; } else { a = a + "{\"k\":"; b = "}" + b; }
+		i = i + 1;
+	}
+	return a + "1" + b;
+}
+
+fn work(depth: Int, op: String) nothrow -> Int {
+	val text = nested(depth);
+	var cap = Optional<Int>::Some(128);
+	if env.has("UNBOUNDED") { cap = Optional<Int>::None(); }
+	var limits = json.JsonLimits(max_document_bytes = Optional<Int>::None(), max_depth = cap, max_string_bytes = Optional<Int>::None(), max_number_bytes = Optional<Int>::None(), max_array_items = Optional<Int>::None(), max_object_fields = Optional<Int>::None());
+	var b = json.parse_config_builder();
+	b.limits(move limits);
+	match b.build() {
+		core.Result::Ok(cfg) => {
+			match json.parse_with_config(text, cfg) {
+				core.Result::Ok(n) => {
+					if op == "encode" { return json.encode_compact(n).byte_length(); }
+					if op == "canonical" { match json.encode_canonical(n) { core.Result::Ok(s) => { return s.byte_length(); }, core.Result::Err(_) => { return -3; } } }
+					if op == "clone" { val h = json.share(move n); val c = h.clone_deep(); return 1; }
+					return 1;
+				},
+				core.Result::Err(_) => { return -1; }
+			}
+		},
+		core.Result::Err(_) => { return -2; }
+	}
+}
+
+pub fn main() nothrow -> Int {
+	val op = env.get("OP").unwrap_or("parse");
+	val depth = match parse.parse_int(env.get("DEPTH").unwrap_or("128")) { core.Result::Ok(v) => { v }, core.Result::Err(_) => { 1 } };
+	var t = conc.spawn(| | captures(copy depth, copy op) nothrow => { return work(depth, op); });
+	match t.join() { core.Result::Ok(v) => { if v > 0 { return 0; } return 1; }, core.Result::Err(_) => { return 2; } }
+}

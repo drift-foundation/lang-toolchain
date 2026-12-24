@@ -1,0 +1,64 @@
+normal service_handler rc=0 spawned=1 spawned_peak=6952 root_peak=4360
+normal json_ops op=parse depth=1 rc=0 spawned=1 spawned_peak=5352 root_peak=3720
+normal json_ops op=parse depth=32 rc=0 spawned=1 spawned_peak=5680 root_peak=3720
+normal json_ops op=parse depth=64 rc=0 spawned=1 spawned_peak=10032 root_peak=3720
+normal json_ops op=parse depth=128 rc=0 spawned=1 spawned_peak=18736 root_peak=3720
+normal json_ops op=encode depth=1 rc=0 spawned=1 spawned_peak=5352 root_peak=3720
+normal json_ops op=encode depth=32 rc=0 spawned=1 spawned_peak=8120 root_peak=3720
+normal json_ops op=encode depth=64 rc=0 spawned=1 spawned_peak=14776 root_peak=3720
+normal json_ops op=encode depth=128 rc=0 spawned=1 spawned_peak=28088 root_peak=3720
+normal json_ops op=canonical depth=1 rc=0 spawned=1 spawned_peak=5352 root_peak=3720
+normal json_ops op=canonical depth=32 rc=0 spawned=1 spawned_peak=27312 root_peak=3720
+normal json_ops op=canonical depth=64 rc=0 spawned=1 spawned_peak=52912 root_peak=3720
+normal json_ops op=canonical depth=128 rc=0 spawned=1 spawned_peak=104112 root_peak=3720
+normal json_ops op=clone depth=1 rc=0 spawned=1 spawned_peak=5352 root_peak=3720
+normal json_ops op=clone depth=32 rc=0 spawned=1 spawned_peak=27728 root_peak=3720
+normal json_ops op=clone depth=64 rc=0 spawned=1 spawned_peak=53328 root_peak=3720
+normal json_ops op=clone depth=128 rc=0 spawned=1 spawned_peak=104528 root_peak=3720
+normal fixture std_regex_stress_adversarial rc=0 spawned=0 spawned_peak=0 root_peak=4936
+normal fixture std_regex_stress_compile_growth rc=0 spawned=0 spawned_peak=0 root_peak=13312
+normal fixture std_crypto_hkdf_sha256_vectors rc=0 spawned=0 spawned_peak=0 root_peak=4360
+normal fixture std_crypto_chacha20_poly1305_vectors rc=0 spawned=0 spawned_peak=0 root_peak=4744
+normal fixture codec_gzip_round_trip rc=0 spawned=0 spawned_peak=0 root_peak=4168
+normal fixture treemap_remove_cases rc=0 spawned=0 spawned_peak=0 root_peak=4872
+normal fixture std_log_context_nested_scopes rc=0 spawned=0 spawned_peak=0 root_peak=6088
+normal fixture std_net_tcp_stress_connections rc=0 spawned=501 spawned_peak=4360 root_peak=4232
+normal fixture std_json_canonical rc=0 spawned=0 spawned_peak=0 root_peak=8328
+normal fixture std_json_encode_determinism_deep_mixed_snapshot rc=0 spawned=0 spawned_peak=0 root_peak=7176
+normal fixture std_time_iso_parse_format rc=0 spawned=0 spawned_peak=0 root_peak=3848
+normal json_ops op=parse unbounded: deepest ok=1917, depth 1918 exits rc=139
+normal json_ops op=encode unbounded: deepest ok=1253, depth 1254 exits rc=139
+normal json_ops op=canonical unbounded: deepest ok=325, depth 326 exits rc=139
+normal json_ops op=clone unbounded: deepest ok=325, depth 326 exits rc=139
+debug service_handler rc=0 spawned=1 spawned_peak=119408 root_peak=6280
+debug json_ops op=parse depth=1 rc=0 spawned=1 spawned_peak=118523 root_peak=4936
+debug json_ops op=parse depth=32 rc=0 spawned=1 spawned_peak=118523 root_peak=4936
+debug json_ops op=parse depth=64 rc=0 spawned=1 spawned_peak=118523 root_peak=4936
+debug json_ops op=parse depth=128 rc=0 spawned=1 spawned_peak=118523 root_peak=4936
+debug json_ops op=encode depth=1 rc=0 spawned=1 spawned_peak=118523 root_peak=4936
+debug json_ops op=encode depth=32 rc=0 spawned=1 spawned_peak=118523 root_peak=4936
+debug json_ops op=encode depth=64 rc=0 spawned=1 spawned_peak=118523 root_peak=4936
+debug json_ops op=encode depth=128 rc=0 spawned=1 spawned_peak=118523 root_peak=4936
+debug json_ops op=canonical depth=1 rc=0 spawned=1 spawned_peak=118523 root_peak=4936
+debug json_ops op=canonical depth=32 rc=0 spawned=1 spawned_peak=123403 root_peak=4936
+debug json_ops op=canonical depth=64 rc=0 spawned=1 spawned_peak=235019 root_peak=4936
+debug json_ops op=canonical depth=128 rc=139 (no report: process died)
+debug json_ops op=clone depth=1 rc=0 spawned=1 spawned_peak=118523 root_peak=4936
+debug json_ops op=clone depth=32 rc=0 spawned=1 spawned_peak=118523 root_peak=4936
+debug json_ops op=clone depth=64 rc=0 spawned=1 spawned_peak=184752 root_peak=4936
+debug json_ops op=clone depth=128 rc=139 (no report: process died)
+debug fixture std_regex_stress_adversarial rc=0 spawned=0 spawned_peak=0 root_peak=70248
+debug fixture std_regex_stress_compile_growth rc=0 spawned=0 spawned_peak=0 root_peak=139060
+debug fixture std_crypto_hkdf_sha256_vectors rc=0 spawned=0 spawned_peak=0 root_peak=12056
+debug fixture std_crypto_chacha20_poly1305_vectors rc=0 spawned=0 spawned_peak=0 root_peak=13208
+debug fixture codec_gzip_round_trip rc=0 spawned=0 spawned_peak=0 root_peak=5320
+debug fixture treemap_remove_cases rc=0 spawned=0 spawned_peak=0 root_peak=9160
+debug fixture std_log_context_nested_scopes rc=0 spawned=0 spawned_peak=0 root_peak=9608
+debug fixture std_net_tcp_stress_connections rc=0 spawned=501 spawned_peak=5576 root_peak=5704
+debug fixture std_json_canonical rc=0 spawned=0 spawned_peak=0 root_peak=117408
+debug fixture std_json_encode_determinism_deep_mixed_snapshot rc=0 spawned=0 spawned_peak=0 root_peak=34248
+debug fixture std_time_iso_parse_format rc=0 spawned=0 spawned_peak=0 root_peak=5192
+debug json_ops op=parse unbounded: deepest ok=340, depth 341 exits rc=139
+debug json_ops op=encode unbounded: deepest ok=340, depth 341 exits rc=139
+debug json_ops op=canonical unbounded: deepest ok=71, depth 72 exits rc=139
+debug json_ops op=clone unbounded: deepest ok=92, depth 93 exits rc=139

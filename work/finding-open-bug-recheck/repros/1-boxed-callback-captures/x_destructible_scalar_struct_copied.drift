@@ -1,0 +1,16 @@
+module main;
+
+// New finding met while writing the 1c control: a struct whose fields are scalars (or String) is copied by a
+// bare read even though it has a destructor and no Copy impl. Expected (spec 4.2, the `File { fd: Int }`
+// example): "cannot copy 'h': type 'Res' is not Copy (use move h)". One `Res` is constructed.
+import std.core as core;
+import std.console as console;
+
+pub struct Res { pub n: Int }
+implement core.Destructible for Res { fn destroy(self: Res) nothrow -> Void { console.println("destroy"); } }
+
+pub fn main() nothrow -> Int {
+	val h = Res(n = 42);
+	val a = h;
+	return a.n;
+}

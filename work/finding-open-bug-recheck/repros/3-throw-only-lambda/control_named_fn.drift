@@ -1,0 +1,10 @@
+module main;
+
+pub error Bad { code: Int }
+
+fn f() -> Int { throw Bad(code = 1); }
+
+pub fn main() nothrow -> Int {
+	try { val x = f(); return x; } catch e { return 42; }
+	return 3;
+}

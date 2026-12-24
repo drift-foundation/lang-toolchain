@@ -1,0 +1,16 @@
+module main;
+
+// 2g. Owned upcast of the same generic implementation target.
+interface Speaker { fn speak(self: &Self) nothrow -> Int; }
+
+struct Box2<T> { pub n: Int, pub v: T }
+
+implement<T> Speaker for Box2<T> {
+	pub fn speak(self: &Box2<T>) nothrow -> Int { return self.n; }
+}
+
+pub fn main() nothrow -> Int {
+	val d = Box2<type String>(n = 42, v = "x");
+	val s: Speaker = move d;
+	return s.speak();
+}

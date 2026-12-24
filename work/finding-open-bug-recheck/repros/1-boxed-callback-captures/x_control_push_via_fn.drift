@@ -1,0 +1,11 @@
+module main;
+
+// Control: the same mutation through a `&mut Array<Int>` parameter is rejected.
+fn grow(xs: &mut Array<Int>) nothrow -> Void { xs.push(9); }
+
+pub fn main() nothrow -> Int {
+	var xs: Array<Int> = [42, 2, 3];
+	val r = &xs[0];
+	grow(xs);
+	return *r;
+}

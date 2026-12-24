@@ -1,0 +1,16 @@
+module main;
+
+interface Speaker { fn speak(self: &Self) nothrow -> Int; }
+
+struct Dog { pub n: Int }
+
+implement Speaker for Dog {
+	pub fn speak(self: &Dog) nothrow -> Int { return self.n; }
+}
+
+// 2e. `&Concrete` -> `&Interface` at a let binding (argument position works since 0.33.77).
+pub fn main() nothrow -> Int {
+	val d = Dog(n = 42);
+	val s: &Speaker = &d;
+	return s.speak();
+}

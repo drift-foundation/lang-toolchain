@@ -1,0 +1,17 @@
+module main;
+
+// Issue 1: `arc.get().field.method()` on a non-Copy field, and its effect must reach the shared value.
+import std.concurrent as conc;
+import std.sync as sync;
+
+struct Inner { pub stop: sync.AtomicBool, pub slot: conc.Mutex<Int> }
+
+pub fn main() nothrow -> Int {
+	val a = conc.arc(Inner(stop = sync.atomic_bool(false), slot = conc.mutex(7)));
+	if a.get().stop.load(sync.MemoryOrder::Acquire()) { return 1; }
+	a.get().stop.store(true, sync.MemoryOrder::Release());
+	if not a.get().stop.load(sync.MemoryOrder::Acquire()) { return 2; }
+	val r = &a.get().slot;
+	val g = r.lock();
+	return 42;
+}

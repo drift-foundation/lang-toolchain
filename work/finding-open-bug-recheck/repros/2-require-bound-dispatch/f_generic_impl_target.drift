@@ -1,0 +1,17 @@
+module main;
+
+// 2f. Widening when the implementation is generic: `implement<T> Speaker for Box2<T>`.
+interface Speaker { fn speak(self: &Self) nothrow -> Int; }
+
+struct Box2<T> { pub n: Int, pub v: T }
+
+implement<T> Speaker for Box2<T> {
+	pub fn speak(self: &Box2<T>) nothrow -> Int { return self.n; }
+}
+
+fn use_ref(s: &Speaker) nothrow -> Int { return s.speak(); }
+
+pub fn main() nothrow -> Int {
+	val d = Box2<type String>(n = 42, v = "x");
+	return use_ref(&d);
+}

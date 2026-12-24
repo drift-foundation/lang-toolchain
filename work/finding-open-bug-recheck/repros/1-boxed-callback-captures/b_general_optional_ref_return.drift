@@ -1,0 +1,8 @@
+module main;
+
+// 1b context: as b_general_variant_ref_return, with the built-in Optional.
+pub struct Handle { pub tag: Int }
+
+fn make() nothrow -> Optional<&Handle> { val h = Handle(tag = 42); return Optional::Some(&h); }
+
+pub fn main() nothrow -> Int { match make() { Some(p) => { return p.tag; }, None => { return 1; } } }

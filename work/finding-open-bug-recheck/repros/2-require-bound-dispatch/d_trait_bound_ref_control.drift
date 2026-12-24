@@ -1,0 +1,16 @@
+module main;
+
+// 2d. Control: the same shape with a TRAIT bound in dot-call scope (spec 5.6.1).
+trait Speak { fn speak(self: &Self) nothrow -> Int }
+
+use trait Speak;
+
+struct Dog { pub n: Int }
+
+implement Speak for Dog {
+	pub fn speak(self: &Dog) nothrow -> Int { return self.n; }
+}
+
+fn say<T>(x: &T) nothrow -> Int require T is Speak { return x.speak(); }
+
+pub fn main() nothrow -> Int { val d = Dog(n = 42); return say(d); }

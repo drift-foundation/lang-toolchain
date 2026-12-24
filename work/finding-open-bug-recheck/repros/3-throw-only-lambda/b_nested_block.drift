@@ -1,0 +1,9 @@
+module main;
+
+pub error Bad { code: Int }
+
+// Formerly rc=134 at run time.
+pub fn main() nothrow -> Int {
+	try { val x = (| | -> Int => { { throw Bad(code = 1); } })(); return x; } catch e { return 42; }
+	return 3;
+}

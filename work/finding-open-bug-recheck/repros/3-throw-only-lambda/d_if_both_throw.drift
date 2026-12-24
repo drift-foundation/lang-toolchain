@@ -1,0 +1,13 @@
+module main;
+
+pub error Bad { code: Int }
+
+fn run(flag: Bool) nothrow -> Int {
+	try {
+		val x = (| | captures(copy flag) -> Int => { if flag { throw Bad(code = 1); } else { throw Bad(code = 2); } })();
+		return x;
+	} catch e { return 21; }
+	return 3;
+}
+
+pub fn main() nothrow -> Int { return run(true) + run(false); }
