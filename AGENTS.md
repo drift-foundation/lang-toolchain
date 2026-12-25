@@ -176,9 +176,10 @@ Review findings are tracked as dedicated subfolders under `work/`, one per findi
 
 ## Baton Job text (strict)
 
-- Keep a Baton Job's title, objective and acceptance criteria short: a few lines of objective, one-line criteria, the scopes and the version ruling.
-- The detailed brief goes in the repository, not in Baton: `work/finding-<slug>/` (`FINDING.md`, plus `JOB.md` for the task: observed facts, repro idea, design questions, detailed acceptance, out-of-scope list). The Job objective points at that file.
-- A Job sees only its source commit, so the brief must be committed (by Slawomir) and the instance base updated before the Job is created.
+- The Job objective is the whole brief, up to 32 KiB: observed facts, repro idea, design questions, detailed acceptance, out-of-scope list, the scopes and the version ruling. Filing such a Job needs no commit.
+- Keep the title short and each acceptance criterion to one line; detail goes in the objective, never in more or longer criteria.
+- A brief goes into the repository instead, under `work/finding-<slug>/` (`FINDING.md`, plus `JOB.md` for the task), with the objective pointing at it, when it is longer than 32 KiB, when it carries owner-approved spec wording, or when it must be versioned next to the code (a finding that collects repros and review journals). A Job sees only its source commit, so such a brief is committed (by Slawomir) and the instance base updated before the Job is scheduled.
+- A research or design Job writes its result (`DIAGNOSIS.md`, `PLAN.md`, `DESIGN.md`) into its `work/finding-<slug>/` folder; once integrated, the next Job reads it from main.
 - Baton workers run only the declared gate and the specific test files or ids they need. They do not run the full suite, whole-directory sweeps, or the memcheck/valgrind and ASAN/UBSAN lanes; they write such tests when the brief asks and list the exact commands in the handoff, and Slawomir runs them.
 - Baton workers build test artifacts and e2e fixtures under `$TMPDIR`, never inside the checkout: Baton counts every file in the checkout, git-ignored ones included, against its size ceiling. `tools/baton/verify.sh` sets `DRIFT_TMP_ROOT="$TMPDIR/drift-tmp"` for the gate; any other test run sets it the same way.
 - The `work/` rules above still apply: nothing in the tree references the folder, and it is deleted once the work is closed.
