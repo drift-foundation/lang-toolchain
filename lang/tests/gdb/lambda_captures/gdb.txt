@@ -4,7 +4,7 @@ source tools/gdb/drift.py
 break main.drift:16
 break __lambda_main_0_0
 run
-info line *main
+info line main.drift:16
 p_array_int arr 3
 p arr
 p_array_str words 2

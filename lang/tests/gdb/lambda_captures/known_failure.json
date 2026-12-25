@@ -1,0 +1,8 @@
+{
+  "reason": "driftc emits no debug variables for parameters or lambda captures; lambda file shows <unknown>",
+  "output_matches": [
+    "__lambda_main_0_0 \\(\\) at \\./<unknown>:\\d+",
+    "Line 16 of \".*main\\.drift\"",
+    "No symbol ['\"]arr['\"] in current context"
+  ]
+}

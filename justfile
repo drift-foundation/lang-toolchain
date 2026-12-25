@@ -404,7 +404,7 @@ lang-codegen-test-pex:
 		-j "${PEX_E2E_JOBS}"
 
 lang-gdb-test:
-	DRIFT_GDB_TEST=1 PYTHONPATH=. ./.venv/bin/python3 -m pytest -v lang/tests/gdb/test_gdb_runner.py
+	DRIFT_GDB_TEST=1 PYTHONPATH=. ./.venv/bin/python3 -m pytest -v -rsx lang/tests/gdb/test_gdb_runner.py
 
 # Lang2 e2e runner (lang.driftc: json + run modes against tests/e2e)
 lang-e2e CASES="":

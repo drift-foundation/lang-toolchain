@@ -17,7 +17,7 @@ fn point_sum(p: Point) nothrow -> Int {
 	return p.x + p.y;
 }
 
-fn main() nothrow -> Int {
+pub fn main() nothrow -> Int {
 	val arr = [1, 2, 3];
 	val words = ["hi", "pt"];
 	val floats = [1.5, 2.25, 3.75];
@@ -32,3 +32,8 @@ fn main() nothrow -> Int {
 	})();
 	return 0;
 }
+
+// Kept at the end of the file: gdb.txt and expected.json refer to line 16 above.
+import std.core as core;
+
+implement core.Copy for Point {}
