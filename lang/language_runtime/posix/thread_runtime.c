@@ -914,6 +914,18 @@ static void drift_reactor_fire_timer(Reactor *r, ReactorTimer *t);
 static int64_t drift_now_ms(void);
 #endif
 
+/* The calling carrier has just switched off `vt`'s stack.  Returns 1 if the VT is
+ * done: the caller still owns it and must finish it.  Returns 0 if it was only
+ * suspended: clearing carrier_tid hands it over, another carrier may already be
+ * running it (or have finished and freed it), so the caller must not touch it
+ * again.  Hence `state` is read before the hand-over; read afterwards it could be
+ * the FINISHED of a later run, and the stack in use on that carrier would be freed. */
+static int drift_vt_left_by_carrier(DriftVt *vt) {
+	int st = atomic_load(&vt->state);
+	drift_vt_tls_set(NULL);
+	return st == DRIFT_VT_FINISHED || st == DRIFT_VT_CANCELLED;
+}
+
 static void drift_worker_vt_finish(DriftVt *vt) {
 	if (vt->stack) {
 		VALGRIND_STACK_DEREGISTER(vt->valgrind_stack_id);
@@ -1134,10 +1146,8 @@ static int drift_worker_poll(DriftExec *exec, DriftContext *sched_ctx) {
 					swapcontext(drift_sched_ctx_uc, &direct_vt->ctx_uc);
 				else
 					drift_swapcontext(sched_ctx, &direct_vt->ctx);
-				drift_vt_tls_set(NULL);
 				did_work = 1;
-				int st = atomic_load(&direct_vt->state);
-				if (st == DRIFT_VT_FINISHED || st == DRIFT_VT_CANCELLED) {
+				if (drift_vt_left_by_carrier(direct_vt)) {
 					drift_worker_vt_finish(direct_vt);
 				}
 			}
@@ -1355,9 +1365,7 @@ static void *drift_exec_worker(void *arg) {
 			swapcontext(&sched_ctx_uc, &vt->ctx_uc);
 		else
 			drift_swapcontext(&sched_ctx, &vt->ctx);
-		drift_vt_tls_set(NULL);
-		int state = atomic_load(&vt->state);
-		if (state == DRIFT_VT_FINISHED || state == DRIFT_VT_CANCELLED) {
+		if (drift_vt_left_by_carrier(vt)) {
 			drift_worker_vt_finish(vt);
 		}
 #else
@@ -2635,6 +2643,31 @@ static inline void drift_vt_resume_clear(DriftVt *vt) {
 	lv_set_t(&vt->state_since_ms, drift_now_ms());
 }
 
+/* Handshake re-check of a parking fiber, right after it published PARKED: if a
+ * resumer latched a token while we were still RUNNING, take it and do not park.
+ * Paired with unpark's "set token then re-check state == PARKED".  Returns 1 if
+ * the caller keeps running, 0 if it must suspend.
+ *
+ * The token alone does not entitle us to run on.  From the moment PARKED was
+ * visible a resumer (the one that latched the token, or another one) may have
+ * claimed it (PARKED->READY) and put us in the run queue, or be about to switch to
+ * us in place.  So PARKED has to be taken back with a CAS.  If that fails, the
+ * claimed resume is the wake: suspend, and be resumed by it.  Running on instead
+ * would leave a run-queue entry for a VT that then finishes and has its stack
+ * unmapped; the carrier would resume it from that entry (SIGSEGV in
+ * drift_swapcontext). */
+static int drift_vt_take_wake_after_parked(DriftVt *vt) {
+	if (!atomic_exchange(&vt->park_token, 0)) {
+		return 0;
+	}
+	int expected = DRIFT_VT_PARKED;
+	if (!atomic_compare_exchange_strong(&vt->state, &expected, DRIFT_VT_RUNNING)) {
+		return 0;
+	}
+	drift_vt_resume_clear(vt);
+	return 1;
+}
+
 /* Test-only: busy-spin (DRIFT_TEST_PARK_PAUSE_US microseconds) immediately after
  * a fiber publishes DRIFT_VT_PARKED but BEFORE the swapcontext that saves its
  * context — deterministically widening the premature-suspension window so a
@@ -2684,12 +2717,7 @@ void drift_thread_park(uint64_t reason) {
 		lv_set_t(&vt->state_since_ms, drift_now_ms());
 		atomic_store(&vt->state, DRIFT_VT_PARKED);
 		drift_test_park_pause();  /* test-only window widener (Finding 1) */
-		/* Handshake re-check: if a resumer latched a token while we were still
-		 * RUNNING (before we published PARKED), claim it now and do not park.
-		 * Paired with unpark's "set token then re-check state == PARKED". */
-		if (atomic_exchange(&vt->park_token, 0)) {
-			drift_vt_resume_clear(vt);
-			atomic_store(&vt->state, DRIFT_VT_RUNNING);
+		if (drift_vt_take_wake_after_parked(vt)) {
 			return;
 		}
 		if (drift_valgrind_mode)
@@ -2775,11 +2803,7 @@ void drift_thread_park_until(int64_t deadline_ms) {
 		atomic_store(&vt->state, DRIFT_VT_PARKED);
 		drift_reactor_register_timer((uint64_t)deadline_ms, (uint64_t)vt);
 		drift_test_park_pause();  /* test-only window widener (Finding 1) */
-		/* Handshake re-check (see drift_thread_park): claim a token latched
-		 * during the RUNNING->PARKED transition or the timer registration. */
-		if (atomic_exchange(&vt->park_token, 0)) {
-			drift_vt_resume_clear(vt);
-			atomic_store(&vt->state, DRIFT_VT_RUNNING);
+		if (drift_vt_take_wake_after_parked(vt)) {
 			return;
 		}
 		if (drift_valgrind_mode)

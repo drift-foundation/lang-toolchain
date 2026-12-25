@@ -1,6 +1,6 @@
 # Drift development history
 
-## 2026-12-24 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; ABI 23)
+## 2026-12-24 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a finished virtual thread is never resumed; ABI 23)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`
 and `JsonNode.clone_deep` / `JsonHandle.clone_deep` recursed once per nesting
@@ -139,6 +139,36 @@ loop over `h.items` that changes `h.items` in its body now stops with the
 iterator-invalidation assertion, because it no longer runs over a private copy.
 Rebuild packages with 0.40.0: one built earlier can carry such reads, including
 the old `throw_self`.  No runtime boundary changed, so `DRIFT_RT_ABI_VERSION` stays 23.
+
+### A finished virtual thread is never resumed
+
+**LANGUAGE_BUG (runtime): rare SIGSEGV in `drift_swapcontext`, typically at process exit.**
+Reported from one run in about 16,000 of a program on 0.38.0 that does file IO and
+imports no concurrency module.  An executor worker switched onto the stack of the
+root virtual thread after that thread had finished and its stack was unmapped.
+Any virtual thread could be hit, not only the root one.
+
+- Root cause (`drift_thread_park`, `drift_thread_park_until` in
+  `lang/language_runtime/posix/thread_runtime.c`): a VT that found a wake already
+  latched while it was parking went on running, without checking whether a resumer
+  had claimed it in the same instant and put it in the run queue.  One wake was
+  delivered twice and the run-queue entry stayed behind.  If the VT then finished,
+  the worker resumed it from that entry.  If it parked again, that later park
+  returned early.  The blocking pool (`std.fs`, `std.io` files, host name lookup)
+  wakes a VT that is just parking, so ordinary file IO could trigger it.
+  A parking VT now has to take its parked state back; if a resumer was faster, it
+  suspends and is resumed through that one entry.
+- A second window, on executors with more than one worker thread: a worker that had
+  only suspended a VT read the VT's state after handing it over.  Another worker
+  could have run it to the end by then, and the first one freed the stack while it
+  was in use and finished the VT twice.  The state is now read before the hand-over.
+- Joins were not involved: a VT is marked completed only after its worker has left
+  its stack and freed it.
+- Pinned by `lang/tests/driver/test_vt_carrier_handoff.py` (both windows forced
+  deterministically, the root-VT and child-VT crashes, and stress runs).
+
+**Migration.**  No source change.  The runtime is linked into each program: relink
+with 0.40.0.  No runtime boundary changed, so `DRIFT_RT_ABI_VERSION` stays 23.
 
 ## 2026-12-23 (0.39.0: the toolchain moves to CPython 3.15; Python floor 3.15 enforced by `just venv`, `just deps-check` and the deploy)
 
