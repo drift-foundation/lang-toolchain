@@ -1,0 +1,10 @@
+module main;
+import std.core as core;
+import std.console as console;
+
+pub fn main() nothrow -> Int {
+	val a = core.arc(5);
+	val b = a;                 // a mutable shared owner: a bare read is refused
+	console.println(f"{a.get()} {b.get()}");
+	return 0;
+}

@@ -1,0 +1,18 @@
+module main;
+import std.core as core;
+import std.console as console;
+
+pub struct Conn { pub id: Int }
+implement core.Copy for Conn {}
+implement core.Destructible for Conn {
+	pub fn destroy(self: Conn) nothrow -> Void { console.println(f"destroy: closing conn {self.id}"); }
+}
+
+fn log_conn(c: Conn) nothrow -> Void { console.println(f"log: using conn {c.id}"); }
+
+pub fn main() nothrow -> Int {
+	val conn = Conn(id = 7);
+	log_conn(conn);                 // passes a copy; the copy is destroyed when log_conn returns
+	console.println("main: still using conn 7");
+	return 0;                       // and conn itself is destroyed again here
+}

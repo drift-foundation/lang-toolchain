@@ -1,0 +1,15 @@
+module main;
+import std.core as core;
+import std.console as console;
+
+pub struct Config { pub retries: Int, pub name: String }
+pub struct Worker { pub cfg: core.ConstArc<Config>, pub n: Int }
+
+pub fn main() nothrow -> Int {
+	val cfg = core.const_arc(Config(retries = 3, name = "prod"));
+	val w1 = Worker(cfg = cfg, n = 1);    // implicit share: fine today
+	val w2 = Worker(cfg = cfg, n = 2);
+	val cfgs = [cfg, cfg];                // same intent in a literal
+	console.println(f"{w1.n} {w2.n} {cfgs.len}");
+	return 0;
+}

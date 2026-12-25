@@ -1,0 +1,21 @@
+module main;
+import std.console as console;
+
+// A pool hands out connection ids; the user closes them by hand (no destructor).
+pub struct Conn { pub id: Int }
+
+fn open_conn(open: &mut Array<Bool>) nothrow -> Conn { open.push(true); return Conn(id = open.len - 1); }
+fn close_conn(c: Conn, open: &mut Array<Bool>) nothrow -> Void { open[c.id] = false; console.println(f"closed conn {c.id}"); }
+fn query(c: Conn, open: &Array<Bool>) nothrow -> Void {
+	if open[c.id] { console.println(f"query on conn {c.id}: ok"); } else { console.println(f"query on conn {c.id}: CONNECTION ALREADY CLOSED"); }
+}
+
+pub fn main() nothrow -> Int {
+	var open: Array<Bool> = [];
+	val conn = open_conn(open);
+	val for_logger = conn;          // looks like a hand-off; actually a silent copy
+	close_conn(conn, open);    // the request handler closes its connection
+	query(for_logger, open);       // the logger still holds a "live" handle
+	close_conn(for_logger, open); // and closes it again
+	return 0;
+}
