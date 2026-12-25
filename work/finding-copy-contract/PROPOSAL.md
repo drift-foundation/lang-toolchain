@@ -69,8 +69,16 @@ independent: nothing done to one duplicate, including its drop, is visible throu
 share storage only if that storage is `Frozen` (deeply immutable, no interior mutability) and owned by every
 duplicate (refcounted). `Arc` stays behind `share a`." Immutability alone is not enough (`Box`, `Array`, `Conn`
 counterexamples). Borrows are governed by the borrow checker, not this rule. 3 = **agreed, reject** (no legitimate case: Drift's `Copy` has no copy hook, so a destructor
-is never balanced; refcounted shapes are `ConstShare`/`ConstArc` or `Share`/`Arc`). 4 = **leaning
-move-only by default**, pending the migration count. 1, 2, 5 = not yet discussed.
+is never balanced; refcounted shapes are `ConstShare`/`ConstArc` or `Share`/`Arc`). 4 = **agreed**: `Copy` only
+by declaration (`implement core.Copy for T {}`, checked: every field Copy, no destructor; conditional generic
+impls allowed); fieldless variants are `Copy` automatically (they cannot name a resource). Evidence: `std.net`
+`TcpStream`/`TcpListener`/`UdpSocket { fd }`, drift-query `WriteTxn`/`ReadTxn`, `lang.atomic.AtomicInt` & co are
+implicitly Copy today. Static count of undeclared auto-Copy types: stdlib ~39, downstream ~70 (half tests/archive),
+lang/tests ~210. 5 = **agreed**: test = "can any
+operation on the type release, close, free or consume what it names?" No -> non-owning view, `Copy` is fine
+(stdio/configured streams, Executor, BlockingExecutor, CArgv, Handle<T>, RefToken<T>, mem.Ptr<T>). Yes -> owning
+token, move-only: `ReleasedCBytes` (freed by `cbytes_free(b: ReleasedCBytes)`; copy + free twice = double free).
+Decision 1 gains the sentence "a `Copy` type owns nothing that any of its duplicates could release".
 
 1. Adopt "O(1) and observationally independent" as the `Copy` guarantee (§1.3 / §4.3 wording)?
 2. Make `ConstShare` a spec-defined second route to implicit duplication, so the "requires Copy" places accept
@@ -118,3 +126,36 @@ require `T` to be `Copy` or `ConstShare` (§4.3); a bare named element is duplic
 **§12 indexing bullet:** "Direct indexing (`arr[i]`) is **Copy-only**; for non-`Copy` elements, use `get` or
 borrow the indexed place." → "Direct indexing (`arr[i]`) requires `Copy` or `ConstShare` elements (§4.3); for
 other elements, use `get` or borrow the indexed place."
+
+## 6. Draft spec wording for decisions 3, 4, 5 (Proposed; needs the owner's explicit approval)
+
+Written against the spec **after** Job 00T applies the §4.3 text of section 5. Target: label 0.42.
+
+**§4.2, append after its first paragraph:**
+
+> `Copy` is never inferred from a type's fields. A struct or variant is `Copy` only if it declares
+> `implement std.core.Copy for T {}` (§4.3), even when every field is a scalar: `struct File { fd: Int }` names a
+> resource, and only its author can say whether duplicating it is safe. The one exception is a variant none of
+> whose alternatives carries a field (`variant Color { Red, Green, Blue }`): it names nothing and is `Copy`
+> automatically.
+
+**§4.3, add a third bullet to the duplication list (after "Observationally independent"):**
+
+> - **Owns nothing a duplicate could release:** no operation on a `Copy` value may release, close, free or
+>   consume what it names. A non-owning view (a borrow, a raw pointer, a name for a process-wide object such as
+>   standard output) may be `Copy`; an owning token, which its holder must release exactly once, may not.
+
+**§4.3, add after the `Job` example:**
+
+> Declaring `Copy` is checked: `implement std.core.Copy for T` is rejected if a field of `T` is not `Copy`, or if
+> `T` implements `Destructible` (§5.11). A generic type may declare `Copy` conditionally:
+> `implement<T> std.core.Copy for Pair<T> require T is std.core.Copy {}`.
+
+**§5.11, add after the trait definition:**
+
+> A `Destructible` type is never `Copy`: declaring both is a compile-time error, because the destructor would run
+> once per duplicate (§4.3). To give a value with a destructor several owners, wrap it in `Arc<T>`, or in
+> `ConstArc<T>` when it is `Frozen`.
+
+Decision 5 needs no spec text (`ReleasedCBytes` is a stdlib type): its doc comment changes from "a Copy VIEW" to
+"an owning token, freed exactly once with `cbytes_free`", and its `Copy` impl is removed.
