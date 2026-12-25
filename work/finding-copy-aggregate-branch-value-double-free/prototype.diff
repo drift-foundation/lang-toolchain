@@ -1,0 +1,260 @@
+--- a/lang/driftc/stage2/hir_to_mir.py
++++ b/lang/driftc/stage2/hir_to_mir.py
+@@ -795,6 +795,14 @@
+ 		"""
+ 		return self._drop_policy(ty).is_cheap_copy
+ 
++	def _copies_on_bare_read(self, ty: TypeId) -> bool:
++		"""A Copy struct / variant with drop work: a bare read duplicates it (spec §4.1), with `CopyValue`."""
++		return not self._should_copy_value(ty) and self._type_table.copy_status(ty) is True
++
++	def _consume_moves(self, ty: TypeId) -> bool:
++		"""A bare name consumed by value is moved out: a type that is not Copy."""
++		return not self._should_copy_value(ty) and not self._copies_on_bare_read(ty)
++
+ 	def _cfg_result_subexprs(self, expr: H.HExpr):
+ 		"""The per-branch result expressions of a control-flow value
+ 		expression (ternary branches / match-arm results), unwrapping a
+@@ -1548,6 +1556,8 @@
+ 			# drop double-released the field's String. Bitcopy fields no-op
+ 			# inside the helper.
+ 			return self._mark_ref_alias_if_non_bitcopy(field_val, field_ty)
++		if self._copies_on_bare_read(field_ty):
++			return self._mark_ref_alias_if_non_bitcopy(field_val, field_ty)
+ 		return field_val
+ 
+ 	def _load_capture_slot_value(self, slot: int) -> M.ValueId:
+@@ -1662,13 +1672,16 @@
+ 		# arms own (and drop) the scrutinee value: give them their own copy.
+ 		if scrut_ty is not None:
+ 			scrut_val = self._copy_if_ref_alias(scrut_val, scrut_ty)
++		scrut_copied = scrut_ty is not None and not scrut_is_ref and self._copies_on_bare_read(scrut_ty)
+ 		if scrut_ty is None or self._type_table.get(scrut_ty).kind is not TypeKind.VARIANT:
+ 			raise AssertionError("match scrutinee must have a concrete variant type (checker bug)")
+ 		inst = self._type_table.get_variant_instance(scrut_ty)
+ 		if inst is None:
+ 			raise AssertionError("match scrutinee variant instance missing (type table bug)")
+ 		scrut_source_local: str | None = None
+-		if isinstance(expr.scrutinee, H.HVar):
++		if scrut_copied:
++			scrut_source_local = self._materialize_owned_temp(name_prefix="__match_scrut_src", ty=scrut_ty, value=scrut_val)
++		elif isinstance(expr.scrutinee, H.HVar):
+ 			scrut_source_local = self._canonical_local(getattr(expr.scrutinee, "binding_id", None), expr.scrutinee.name)
+ 
+ 		# Optional hidden local for the match result when used as a value.
+@@ -1812,6 +1825,7 @@
+ 						if (
+ 							self._lambda_is_callback
+ 							and self._lambda_capture_slots is not None
++							and not scrut_copied
+ 							and isinstance(expr.scrutinee, H.HVar)
+ 						):
+ 							_scrut_cap_key = self._capture_key_for_expr(expr.scrutinee)
+@@ -2763,6 +2777,7 @@
+ 					self.b.emit(M.IfaceUpcast(dest=dest, iface=value, slot_offset=offsets[tgt_base]))
+ 					self._local_types[dest] = target_iface
+ 					return dest
++				value = self._copy_if_ref_alias(value, value_ty)
+ 				dest = self.b.new_temp()
+ 				self.b.emit(
+ 					M.ConstructIfaceValue(
+@@ -3291,6 +3306,8 @@
+ 		local_ty = self._local_types.get(local_name)
+ 		if local_ty is not None:
+ 			self._local_types[dest] = local_ty
++			if self._copies_on_bare_read(local_ty):
++				self._ref_field_temps.add(dest)
+ 		return dest
+ 
+ 	def _visit_expr_HBorrow(self, expr: H.HBorrow) -> M.ValueId:
+@@ -4521,6 +4538,7 @@
+ 				# downstream CopyValue saw an aliased struct value
+ 				# whose nested fields still belonged to the source
+ 				# local — releasing that alias later would UAF.
++				view = val
+ 				val = self._copy_if_ref_alias(val, val_ty)
+ 
+ 				# Step 2: K28-aftermath / drift-net-tls v0.3.14
+@@ -4552,7 +4570,7 @@
+ 				# (or retires this branch via a ledger-driven
+ 				# rewrite); until then the raw queries are intentional.
+ 				copy_status = self._type_table.copy_status(val_ty)
+-				if copy_status is True and not self._type_table.is_bitcopy(val_ty):
++				if val == view and copy_status is True and not self._type_table.is_bitcopy(val_ty):
+ 					copy_dest = self.b.new_temp()
+ 					self.b.emit(M.CopyValue(dest=copy_dest, value=val, ty=val_ty))
+ 					self._local_types[copy_dest] = val_ty
+@@ -4796,7 +4814,7 @@
+ 			if inner_ty is None:
+ 				raise AssertionError("maybe_write(...) missing &mut T return type (checker bug)")
+ 			slot = self.lower_expr(expr.args[0])
+-			val = self._lower_owning_consume(expr.args[1], expected=inner_ty)
++			val = self._lower_intrinsic_operand(expr.args[1], inner_ty)
+ 			raw_ptr = self.b.new_temp()
+ 			ptr_ty = self._type_table.new_ptr(inner_ty)
+ 			self.b.emit(M.PtrFromRef(dest=raw_ptr, src=slot, ptr_ty=ptr_ty))
+@@ -5556,6 +5574,12 @@
+ 					# boundary in this file and because it is not yet
+ 					# verified redundant for STRUCT/VARIANT-typed captures.
+ 					env_val = self._copy_if_ref_alias(env_val, val_ty)
++					if self._copies_on_bare_read(val_ty):
++						# The stack env has no drop: the caller's scope owns the copy, the env holds a view.
++						cap_local = self._materialize_owned_temp(name_prefix="__imm_cap", ty=val_ty, value=env_val)
++						env_val = self.b.new_temp()
++						self.b.emit(M.LoadLocal(dest=env_val, local=cap_local))
++						self._local_types[env_val] = val_ty
+ 					env_vals.append(env_val)
+ 					env_field_types.append(val_ty)
+ 			for idx, val in enumerate(env_vals):
+@@ -5571,7 +5595,7 @@
+ 
+ 			env_ptr = self.b.new_temp()
+ 			self.b.emit(M.AddrOfLocal(dest=env_ptr, local=env_local, is_mut=False))
+-		arg_vals = [self.lower_expr(a) for a in args]
++		arg_vals = [self._lower_owning_consume(a, None) for a in args]
+ 
+ 		if self._current_fn_id is not None:
+ 			base_name = self._current_fn_id.name
+@@ -6042,6 +6066,8 @@
+ 				# cb_drop would drop the env field).
+ 				continue
+ 			val = self._load_capture_from_env(slot)
++			if local_ty is not None and kind not in (C.HCaptureKind.MOVE, C.HCaptureKind.SHARE):
++				val = self._copy_if_ref_alias(val, local_ty)
+ 			self.b.emit(M.StoreLocal(local=local_name, value=val))
+ 			if local_ty is not None:
+ 				# MOVE/SHARE captures skip `_register_drop_local`, but the
+@@ -8195,7 +8221,7 @@
+ 		if event_fqn not in self._exception_schemas:
+ 			return None
+ 		# Lower (and thereby move/consume) the struct value.
+-		struct_val = self.lower_expr(value_expr)
++		struct_val = self._lower_owning_consume(value_expr, val_ty)
+ 		err_val = self.b.new_temp()
+ 		self._local_types[err_val] = self._type_table.ensure_error()
+ 		code_val = self.b.new_temp()
+@@ -8384,7 +8410,7 @@
+ 		# Lower each resolved field value to a MIR temp.  ConstructStruct
+ 		# expects positional args in declaration order — `resolved` is
+ 		# already in that order.
+-		field_vals: list[M.ValueId] = [self.lower_expr(val) for _name, val in resolved]
++		field_vals: list[M.ValueId] = [self._lower_owning_consume(val, None) for _name, val in resolved]
+ 		return self._emit_diagnostic_owning_throw(
+ 			err_val=err_val,
+ 			code_val=code_val,
+@@ -8557,14 +8583,14 @@
+ 		# Then branch: compute then_expr, store to temp, jump to join.
+ 		self.b.set_block(then_block)
+ 		then_val = self.lower_expr(expr.then_expr)
+-		self.b.emit(M.StoreLocal(local=temp_local, value=then_val))
++		self.b.emit(M.StoreLocal(local=temp_local, value=self._copy_if_ref_alias(then_val, tern_ty)))
+ 		if self.b.block.terminator is None:
+ 			self.b.set_terminator(M.Goto(target=join_block.name))
+ 
+ 		# Else branch: compute else_expr, store to temp, jump to join.
+ 		self.b.set_block(else_block)
+ 		else_val = self.lower_expr(expr.else_expr)
+-		self.b.emit(M.StoreLocal(local=temp_local, value=else_val))
++		self.b.emit(M.StoreLocal(local=temp_local, value=self._copy_if_ref_alias(else_val, tern_ty)))
+ 		if self.b.block.terminator is None:
+ 			self.b.set_terminator(M.Goto(target=join_block.name))
+ 
+@@ -8719,7 +8745,7 @@
+ 		self.b.set_block(attempt_block)
+ 		attempt_val = self.lower_expr(expr.attempt)
+ 		# attempt in v1 is guaranteed to produce a value (non-void) by the checker.
+-		self.b.emit(M.StoreLocal(local=temp_local, value=attempt_val))
++		self.b.emit(M.StoreLocal(local=temp_local, value=self._copy_if_ref_alias(attempt_val, try_ty)))
+ 		if self.b.block.terminator is None:
+ 			self.b.set_terminator(M.Goto(target=join_block.name))
+ 
+@@ -8812,7 +8838,7 @@
+ 			self.lower_block(arm.block)
+ 			if arm.result is None:
+ 				raise RuntimeError("try/catch expression arm must produce a value")
+-			arm_val = self.lower_expr(arm.result, expected_type=try_ty)
++			arm_val = self._copy_if_ref_alias(self.lower_expr(arm.result, expected_type=try_ty), try_ty)
+ 			self._current_catch_error = prev_catch_err
+ 			if self.b.block.terminator is None and should_drop_caught_error:
+ 				err_done = self.b.new_temp()
+@@ -9006,7 +9032,7 @@
+ 						raise AssertionError("write(...) missing RawBuffer element type (checker bug)")
+ 					buf_val = self.lower_expr(stmt.expr.args[0])
+ 					idx_val = self.lower_expr(stmt.expr.args[1])
+-					val_val = self._lower_owning_consume(stmt.expr.args[2], expected=elem_ty)
++					val_val = self._lower_intrinsic_operand(stmt.expr.args[2], elem_ty)
+ 					self.b.emit(M.RawBufferWrite(buffer=buf_val, raw_ty=raw_param, elem_ty=elem_ty, index=idx_val, value=val_val))
+ 					return
+ 				if intrinsic is IntrinsicKind.PTR_WRITE:
+@@ -9016,7 +9042,7 @@
+ 					if elem_ty is self._unknown_type:
+ 						raise AssertionError("ptr_write(...) missing Ptr<T> element type (checker bug)")
+ 					ptr_val = self.lower_expr(stmt.expr.args[0])
+-					val_val = self._lower_owning_consume(stmt.expr.args[1], expected=elem_ty)
++					val_val = self._lower_intrinsic_operand(stmt.expr.args[1], elem_ty)
+ 					self.b.emit(M.PtrWrite(ptr=ptr_val, value=val_val, elem_ty=elem_ty))
+ 					return
+ 				if intrinsic is IntrinsicKind.DROP_VALUE:
+@@ -9037,7 +9063,7 @@
+ 					# for the HVar / projection-free HPlaceExpr cases, so
+ 					# the explicit `_mark_moved` block below is no longer
+ 					# needed.
+-					val = self._lower_owning_consume(stmt.expr.args[0], expected=param_ty)
++					val = self._lower_intrinsic_operand(stmt.expr.args[0], param_ty)
+ 					self.b.emit(M.DropValue(value=val, ty=param_ty))
+ 					return
+ 				self.lower_expr(stmt.expr)
+@@ -9133,6 +9159,13 @@
+ 			return
+ 		if self._should_copy_value(expr_ty):
+ 			return
++		# A read of storage owned elsewhere yields a view: nothing to drop.
++		place = stmt.expr
++		while isinstance(place, H.HUnsafeExpr):
++			place = place.result
++		if val in self._ref_field_temps or isinstance(place, (H.HVar, H.HPlaceExpr)):
++			self._ref_field_temps.discard(val)
++			return
+ 		self.b.emit(M.DropValue(value=val, ty=expr_ty))
+ 
+ 	def _visit_stmt_HBlock(self, stmt: H.HBlock) -> None:
+@@ -9630,7 +9663,7 @@
+ 			# test_lowering_drop_value_emits_moveout_for_non_copy_local`
+ 			# and the consume-intrinsic / maybe-uninit siblings.
+ 			must_move = arg_ty is not None and (
+-				not self._should_copy_value(arg_ty)
++				self._consume_moves(arg_ty)
+ 				or self._drop_policy(arg_ty).is_destructible
+ 			)
+ 			if must_move:
+@@ -9640,7 +9673,20 @@
+ 				self.b.emit(M.MoveOut(dest=moved_val, local=subj_name, ty=arg_ty))
+ 				self._local_types[moved_val] = arg_ty
+ 				return moved_val
+-		return self.lower_expr(value_expr, expected_type=expected)
++		val = self.lower_expr(value_expr, expected_type=expected)
++		val_ty = expected if expected is not None else self._infer_expr_type(value_expr)
++		return self._copy_if_ref_alias(val, val_ty) if val_ty is not None else val
++
++	def _lower_intrinsic_operand(self, value_expr: H.HExpr, expected: TypeId) -> M.ValueId:
++		"""`_lower_owning_consume` for an intrinsic the String stakes do not know."""
++		val = self._lower_owning_consume(value_expr, expected)
++		base = value_expr.base if isinstance(value_expr, H.HPlaceExpr) and not value_expr.projections else value_expr
++		if expected == self._string_type and isinstance(base, H.HVar):
++			copied = self.b.new_temp()
++			self.b.emit(M.CopyValue(dest=copied, value=val, ty=expected))
++			self._local_types[copied] = expected
++			return copied
++		return val
+ 
+ 	def _lower_return_value(self, value_expr: H.HExpr) -> M.ValueId:
+ 		"""Backward-compatible shim around `_lower_owning_consume` for
+@@ -10636,7 +10682,7 @@
+ 					if not self._should_copy_value(param_ty):
+ 						arg_ty = param_ty
+ 				if arg_ty is not None:
+-					if not self._should_copy_value(arg_ty):
++					if self._consume_moves(arg_ty):
+ 						# Internal backstop (see docstring): the
+ 						# type checker has already rejected any
+ 						# user-source bare non-Copy owner here.
