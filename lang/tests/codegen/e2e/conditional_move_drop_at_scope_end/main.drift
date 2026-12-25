@@ -1,0 +1,177 @@
+// A value that is moved on some paths only is destroyed, on the other paths, where its scope ends: after the statements
+// that follow the `if`, in reverse declaration order (spec 4.12).  It used to be destroyed before those statements.
+// Every shape here has output between the `if` and the end of the scope, so the whole output is the check.
+module main;
+import std.core as core;
+import std.console as console;
+import std.concurrent as conc;
+
+pub struct D { pub name: String }
+implement core.Destructible for D {
+	pub fn destroy(var self: D) nothrow -> Void { console.println(f"  drop {self.name}"); return; }
+}
+pub struct App { pub d: D }
+
+fn mk(s: String) nothrow -> D { return D(name = s); }
+fn eat(d: D) nothrow -> Void { console.println(f"  eat {d.name}"); return; }
+fn eat_arc(a: conc.Arc<App>) nothrow -> Void { console.println("  eat arc"); return; }
+fn mk_cb() nothrow -> core.Callback0<Int> { val d = mk("in_cb"); return core.callback0(| | captures(move d) => { return d.name.byte_length(); }); }
+fn eat_cb(cb: core.Callback0<Int>) nothrow -> Void { console.println(f"  eat cb {cb.call()}"); return; }
+fn say(s: String) nothrow -> Int { console.println(f"  {s}"); return 0; }
+
+fn local_val(k: Bool) nothrow -> Int {
+	val z = mk("z");
+	if k { eat(move z); }
+	console.println("  end");
+	return 1;
+}
+
+fn local_var(k: Bool) nothrow -> Int {
+	var z = mk("z");
+	z.name = "z2";
+	if k { eat(move z); }
+	console.println("  end");
+	return 1;
+}
+
+fn parameter(z: D, k: Bool) nothrow -> Int {
+	if k { eat(move z); }
+	console.println("  end");
+	return 1;
+}
+
+// The `Arc` holds the last stake, so the payload is destroyed with it.
+fn last_arc(k: Bool) nothrow -> Int {
+	val z = conc.arc(App(d = mk("in_arc")));
+	if k { eat_arc(move z); }
+	console.println("  end");
+	return 1;
+}
+
+fn callback(k: Bool) nothrow -> Int {
+	val z = mk_cb();
+	if k { eat_cb(move z); }
+	console.println("  end");
+	return 1;
+}
+
+// Moved in one arm of a `match` in place of an `if`.
+fn moved_in_match_arm(o: Optional<Int>) nothrow -> Int {
+	val z = mk("z");
+	match o {
+		Some(n) => { eat(move z); },
+		None => { }
+	}
+	console.println("  end");
+	return 1;
+}
+
+// Each branch moves one of the two locals; the other one goes at the end of the scope.
+fn one_per_branch(k: Bool) nothrow -> Int {
+	val y = mk("y"); val z = mk("z");
+	if k { eat(move y); } else { eat(move z); }
+	console.println("  end");
+	return 1;
+}
+
+// Both are moved or both are kept: kept ones go in reverse declaration order.
+fn both_or_none(k: Bool) nothrow -> Int {
+	val y = mk("y"); val z = mk("z");
+	if k { eat(move y); eat(move z); }
+	console.println("  end");
+	return 1;
+}
+
+fn loop_body() nothrow -> Int {
+	var i = 0;
+	while i < 3 {
+		i = i + 1;
+		val z = mk("z");
+		if i == 2 { eat(move z); }
+		console.println(f"  end {i}");
+	}
+	return 1;
+}
+
+fn loop_continue() nothrow -> Int {
+	var i = 0;
+	while i < 2 {
+		i = i + 1;
+		val z = mk("z");
+		if i == 2 { eat(move z); }
+		console.println(f"  end {i}");
+		continue;
+	}
+	return 1;
+}
+
+// A nested block with a droppable local of its own runs, and ends, before `z` goes.
+fn nested_block_after(k: Bool) nothrow -> Int {
+	val z = mk("z");
+	if k { eat(move z); }
+	{ val y = mk("in_y"); console.println("  block"); }
+	console.println("  end");
+	return 1;
+}
+
+// `z` belongs to the nested block: it goes at the end of that block, before the statement after it.
+fn local_of_nested_block(k: Bool) nothrow -> Int {
+	{ val z = mk("in_z"); if k { eat(move z); } console.println("  block"); }
+	console.println("  end");
+	return 1;
+}
+
+// Two scopes end at the same place: inner before outer.
+fn two_scopes_end_together(k: Bool) nothrow -> Void {
+	val y = mk("outer_y");
+	{
+		val z = mk("inner_z");
+		if k { eat(move y); eat(move z); }
+		console.println("  end");
+	}
+}
+
+// The same with a live inner local: it goes before the outer one, with and without a statement before the end.
+fn inner_live_outer_moved(k: Bool) nothrow -> Void {
+	val y = mk("outer_y");
+	{
+		val z = mk("inner_z");
+		if k { eat(move y); }
+		console.println("  end");
+	}
+}
+
+fn inner_live_outer_moved_if_is_last(k: Bool) nothrow -> Void {
+	val y = mk("outer_y");
+	{
+		val z = mk("inner_z");
+		if k { eat(move y); }
+	}
+}
+
+// The returned expression is evaluated before the locals go.
+fn returned_expression(k: Bool) nothrow -> Int {
+	val z = mk("z");
+	if k { eat(move z); }
+	return say("return value");
+}
+
+pub fn main() nothrow -> Int {
+	console.println("local_val"); local_val(true); local_val(false);
+	console.println("local_var"); local_var(true); local_var(false);
+	console.println("parameter"); parameter(mk("p"), true); parameter(mk("p"), false);
+	console.println("last_arc"); last_arc(true); last_arc(false);
+	console.println("callback"); callback(true); callback(false);
+	console.println("moved_in_match_arm"); moved_in_match_arm(Optional<Int>::Some(1)); moved_in_match_arm(Optional<Int>::None());
+	console.println("one_per_branch"); one_per_branch(true); one_per_branch(false);
+	console.println("both_or_none"); both_or_none(true); both_or_none(false);
+	console.println("loop_body"); loop_body();
+	console.println("loop_continue"); loop_continue();
+	console.println("nested_block_after"); nested_block_after(true); nested_block_after(false);
+	console.println("local_of_nested_block"); local_of_nested_block(true); local_of_nested_block(false);
+	console.println("two_scopes_end_together"); two_scopes_end_together(true); two_scopes_end_together(false);
+	console.println("inner_live_outer_moved"); inner_live_outer_moved(true); inner_live_outer_moved(false);
+	console.println("inner_live_outer_moved_if_is_last"); inner_live_outer_moved_if_is_last(true); inner_live_outer_moved_if_is_last(false);
+	console.println("returned_expression"); returned_expression(true); returned_expression(false);
+	return 0;
+}

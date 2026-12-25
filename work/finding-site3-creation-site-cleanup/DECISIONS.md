@@ -4,7 +4,7 @@ Slawomir's answers to DESIGN.md 6.2. Where a decision differs from DESIGN.md, th
 
 ## Q4: schedule
 
-Slices 1–3, plus the child `findings/finding-edge-drop-before-scope-end`, go into **0.40** as bug fixes. Order: slice 1 before slice 2; the edge-drop child before slice 3. Slices 4 and 5, and `finding-conditional-discard-no-flag`, go into **0.41**.
+Slices 1–3, plus `work/finding-edge-drop-before-scope-end` (a child finding of this one until it was promoted), go into **0.40** as bug fixes. Order: slice 1 before slice 2; the edge-drop child before slice 3. Slices 4 and 5, and `finding-conditional-discard-no-flag`, go into **0.41**.
 
 ## Q1: destruction order among captures (CHANGED from the design)
 

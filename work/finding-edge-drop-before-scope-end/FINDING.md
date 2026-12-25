@@ -1,8 +1,8 @@
 # Finding: a value that is moved on some paths only is destroyed before its scope ends on the others
 
-Parent: `work/finding-site3-creation-site-cleanup`. From the fifth review of the parent, 2026-12-25. LANGUAGE_BUG, stage 2
-(`cleanup_authoring`). It concerns ordinary locals today, so it should be promoted to a top-level finding. **It must be closed
-before parent slice 3 and before `finding-conditional-discard-no-flag`**: both send more values the same way.
+Found under `work/finding-site3-creation-site-cleanup` ("the parent" below), in its fifth review, 2026-12-25; promoted to a top-level
+finding the same day, because it concerns ordinary locals and is scheduled on its own. LANGUAGE_BUG, stage 2
+(`cleanup_authoring`). **It must be closed before parent slice 3 and before `finding-conditional-discard-no-flag`**: both send more values the same way.
 
 ## Observed (source commit `7e5ac403`, driftc 0.39.0)
 

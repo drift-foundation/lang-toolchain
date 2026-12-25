@@ -1,6 +1,6 @@
 # Drift development history
 
-## 2026-12-24 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a finished virtual thread is never resumed; ABI 23)
+## 2026-12-24 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; ABI 23)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`
 and `JsonNode.clone_deep` / `JsonHandle.clone_deep` recursed once per nesting
@@ -169,6 +169,43 @@ Any virtual thread could be hit, not only the root one.
 
 **Migration.**  No source change.  The runtime is linked into each program: relink
 with 0.40.0.  No runtime boundary changed, so `DRIFT_RT_ABI_VERSION` stays 23.
+
+### A value moved on some paths only is destroyed when its scope ends
+
+**LANGUAGE_BUG: `destroy` ran before the statements that follow the `if`.**  In
+`{ val z = mk(); if k { eat(move z); } work(); }` the path that keeps `z`
+destroyed it before `work()`.  The specification (§4.12) destroys locals in
+reverse declaration order when the block closes.  A lock guard or a lease that a
+program gives away on one path was released, on the others, before the code it
+protects.
+
+- It happened when every value that the end of the scope had to clean up was moved
+  on some paths only: a `val`, `var` or parameter; a struct with a destructor, an
+  `Arc` with the last stake, a callback; in a loop body too.  A second local that
+  was live, or moved on every path, made the order right by accident.  So did
+  `core.drop_value(move z)` in place of the call.
+- Two scopes that end at the same place were affected without any statement in
+  between: an outer local moved on some paths only was destroyed before a live
+  local of the inner block.
+- Root cause (`lang/driftc/stage2/cleanup_authoring.py`): the drop was placed on
+  the branches that lead into the block with the scope's end, without checking
+  that nothing comes before that end in the block.  Now this form is used only if
+  the end of the scope is the first thing in the block.  Otherwise the drop stays
+  at the end of the scope, behind a run-time flag, as it already did when a second
+  local was live.
+- Pinned by `lang/tests/driver/test_conditional_move_drop_at_scope_end.py`,
+  `lang/tests/stage2/test_cleanup_authoring_hook_position.py` and the e2e cases
+  `conditional_move_drop_at_scope_end` and
+  `conditional_move_drop_at_scope_end_controls`.
+
+**Migration.**  No source change is needed for code that follows the
+specification.  In these shapes a value is destroyed **later than before**: a lock,
+file, connection or `Arc` stake is held until the end of the scope and not only
+until the end of the `if`.  Look for code that relied on the early release, for
+example by taking the same lock again after the `if`.  It has to ask for it: move
+the value in every branch (`core.drop_value(move z)` in an `else`), or give it a
+nested block that ends earlier.  The number of destructor calls is unchanged.  No
+runtime boundary changed, so `DRIFT_RT_ABI_VERSION` stays 23.
 
 ## 2026-12-23 (0.39.0: the toolchain moves to CPython 3.15; Python floor 3.15 enforced by `just venv`, `just deps-check` and the deploy)
 

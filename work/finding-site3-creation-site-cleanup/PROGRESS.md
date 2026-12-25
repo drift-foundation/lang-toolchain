@@ -8,7 +8,7 @@ Source commit `7e5ac403` (driftc 0.39.0, ABI 23). Base is that commit; "prototyp
 ## Deliverables
 
 - `DESIGN.md`: the design. `REPROS.md`: 85 programs, with results on the base and on the prototype.
-- `findings/`: ten child findings (below).
+- `findings/`: nine child findings, and one that is a top-level finding now (below).
 
 ## Log
 
@@ -121,7 +121,7 @@ It keeps the old binder scan as a fallback and does not fix the other child find
 | finding | status | relation |
 |---|---|---|
 | `findings/finding-conditional-discard-no-flag` | open, fix tried in the prototype; from review 4, finding 1 | **after the edge finding and slices 2 and 3, before slice 5** |
-| `findings/finding-edge-drop-before-scope-end` | open, fix tried in the prototype and alone on the base; from review 5 | **before slice 3**; can be first of all; promote to a top-level finding |
+| `work/finding-edge-drop-before-scope-end` | promoted to a top-level finding, its status is there; from review 5 | **before slice 3** |
 | `findings/finding-typed-catch-view-scope` | open, no code | after slice 2, which adds the arm scope it needs |
 | `findings/finding-arm-result-temporaries` | open, waits for an owner decision; case (c) added | independent; slices 2 and 4 keep today's behavior |
 | `findings/finding-iife-return-only-in-try` | open, no code | unrelated to cleanup; promote to a top-level finding |

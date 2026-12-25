@@ -22,6 +22,6 @@ blocks and needs a list of harmless instructions that must stay right for ever.
 Cost: a flag test at the end of the scope in place of a drop on an edge. Over the 836 fixtures only five different hooks have
 flagged candidates alone, and in two of them something comes before the hook: `std.fs::read_to_string`, which every fixture
 compiles, and one in `cfrv_match_generic_result`. All candidates of these two are Strings, whose release no program can see. The
-corpus diff is small and the same in nearly every fixture (parent `DESIGN.md` 4.6).
+corpus diff is small and the same in nearly every fixture (`work/finding-site3-creation-site-cleanup/DESIGN.md` 4.6).
 
 Version: minor (a value is destroyed later than before; release note). No ABI change.

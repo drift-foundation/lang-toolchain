@@ -133,13 +133,13 @@ All are LANGUAGE_BUGs, and all but R48, R72, R74, R75 and R82–R85 concern clas
 | The overwrite cleanup goes by spelling too (`destructible_authority.py:223`, `string_ownership_analysis.py:994`) | R51–R56 | the value that a `__` capture held before an assignment is never dropped | 3 |
 | A discard does not count as a move, so a value that is discarded on some paths gets no flag | R68–R71 (captures); R72, R74 (ordinary locals) | `destroy` runs twice, abort; leaked String; an assignment after it does not compile | 3; ordinary locals: child finding |
 | The sweep drops the fifth shape at the `Return`, after every hook, and not where its scope ends | R84, R85 | `destroy` runs too late and in the wrong order | child finding `finding-conditional-discard-no-flag` |
-| `cleanup_authoring` moves the drop of a flagged value to the edges into the hook's block, although statements of the scope come before the hook in that block | R75, R82, R83 | `destroy` runs too early | child finding `finding-edge-drop-before-scope-end` |
+| `cleanup_authoring` moves the drop of a flagged value to the edges into the hook's block, although statements of the scope come before the hook in that block | R75, R82, R83 | `destroy` runs too early | `work/finding-edge-drop-before-scope-end` |
 | Env values have no owner while arguments are evaluated | R19, R25, R27, R28 | `destroy` never runs; leaked `Arc` stake and String | 4 |
 
-Ten further defects were found on the way and filed as child findings. The first two **must be closed before the sweep goes**
+Ten further defects were found on the way and filed as child findings; the first is a top-level finding now. The first two **must be closed before the sweep goes**
 (section 5). The others are not needed for that:
 
-- `findings/finding-edge-drop-before-scope-end`: a value that is moved on some paths only is destroyed before the statements that
+- `work/finding-edge-drop-before-scope-end`: a value that is moved on some paths only is destroyed before the statements that
   follow the `if` (R75, R82, R83).
 - `findings/finding-conditional-discard-no-flag`: the fifth shape, for ordinary locals, parameters and match binders (R72–R74).
 - `findings/finding-typed-catch-view-scope`: borrowing `e.field` first in a nested block, then outside it, aborts.
@@ -561,7 +561,7 @@ not leak. Temporaries that are not in the set (`__borrow_tmp*`, `__try_err*`, re
 | captures against body locals and parameters | after both | after both (registered at the front of the function scope) | no change |
 | a capture moved or discarded on some paths, on the other paths | never (R78), or by the sweep at the Return, after every statement (R81) | at the exit of the body, after every statement and every body local (R78–R81). Needs `finding-edge-drop-before-scope-end` first | R81 no change; R78 **yes**, a fix |
 | an ordinary local or parameter discarded on some paths, on the other paths | by the sweep at the Return, after every hook: right for R76 and R77, too late or in the wrong order for R84 and R85 | at the end of its own scope, in reverse declaration order (spec 4.12). Child finding `finding-conditional-discard-no-flag`, after the edge finding | R76, R77 no change; R84, R85 **yes**, a fix |
-| an ordinary local moved on some paths, on the other paths | before the statements that follow the `if` when every candidate of the hook is moved on some paths only (R75, R82, R83), otherwise at the end of the scope | at the end of its scope, always (spec 4.12). Child finding `finding-edge-drop-before-scope-end` | **yes**, a fix |
+| an ordinary local moved on some paths, on the other paths | before the statements that follow the `if` when every candidate of the hook is moved on some paths only (R75, R82, R83), otherwise at the end of the scope | at the end of its scope, always (spec 4.12). `work/finding-edge-drop-before-scope-end` | **yes**, a fix |
 | several captures among themselves | by local **name** (R20) | env field order, the same as callbacks (R21) | **yes** |
 | several owned parameters of an empty lambda body | by local **name**, from the sweep (R50) | last declared first, the same as in the body `{ return; }` and in any other function | **yes** |
 | captures the sweep missed | never | with the others | **yes**, a fix |
@@ -782,7 +782,7 @@ from 2; 3 uses `owner_slots` as well. Whichever of them goes first adds these sm
 rule that every `MoveOut` of an owner slot counts (2.2). Otherwise 3 and 4 do not depend on 1 and 2 or on each other: the caller
 never drops the env after the call, with or without slice 4.
 
-**The child finding for the edge drop.** `finding-edge-drop-before-scope-end` is a Job of its own: one condition in
+**The finding for the edge drop.** `work/finding-edge-drop-before-scope-end` is a Job of its own: one condition in
 `cleanup_authoring`, a **minor** bump, because ordinary programs destroy a value later than before (R75, R82, R83). It depends on
 nothing here and can be the first of all. It must land **before slice 3 and before the finding for ordinary locals**, or R76, R77
 and R81, which run right today, would destroy a value too early (**Observed** with the fifth prototype).

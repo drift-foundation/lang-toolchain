@@ -1,0 +1,5 @@
+{
+  "description": "Companion of conditional_move_drop_at_scope_end: shapes that were destroyed at the right place before that fix (discarded on a path not taken, last stake in a shared capture, a second live local, a match binder, nothing after the `if`, an assignment after it). The order must not change.",
+  "exit_code": 0,
+  "stdout": "match_binder\n  eat b\n  drop b\n  end\n  after match\n  end\n  drop b\n  after match\ndiscard\n  end\n  drop z\ndiscard_nested_block_after\n  block\n  drop in_y\n  end\n  drop z\ndiscard_shared_capture\n  eat arc\n  drop in_arc\n  end\n  eat arc\n  end\n  drop in_arc\nsecond_live_local\n  eat z\n  drop z\n  end\n  drop y\n  drop x\n  end\n  drop y\n  drop z\n  drop x\nif_is_last\n  eat y\n  drop y\n  drop z\n  eat z\n  drop z\n  drop y\ntwo_scopes_if_is_last\n  eat outer_y\n  drop outer_y\n  eat inner_z\n  drop inner_z\n  drop inner_z\n  drop outer_y\nassigned_after\n  eat old\n  drop old\n  set\n  end\n  drop new\n  set\n  drop old\n  end\n  drop new\n"
+}

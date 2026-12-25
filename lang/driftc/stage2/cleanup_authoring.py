@@ -47,9 +47,10 @@ Emission shapes per candidate:
     bit ≡ currently owns destructible storage."
 
   * **Per-arm edge-elaborated** — `PathDependent` flag-managed +
-    every hook candidate is flag-managed AND every predecessor edge
-    of the hook block has a determinable LIVE/MOVED/UNINIT state
-    (no `MAYBE_UNINIT`).  For each LIVE predecessor edge, emit
+    the hook is the FIRST instruction of its block + every hook
+    candidate is flag-managed AND every predecessor edge of the hook
+    block has a determinable LIVE/MOVED/UNINIT state (no
+    `MAYBE_UNINIT`).  For each LIVE predecessor edge, emit
     `MoveOut + DropValue + flag-clear` at the edge — in-place at
     end of the predecessor if it has a single successor; via a
     fresh edge-split block if it has multiple successors.  The
@@ -59,7 +60,9 @@ Emission shapes per candidate:
     loop body).
 
   * **Flag-guarded fallback** — `PathDependent` flag-managed,
-    when per-arm aborts (any predecessor edge is
+    when an instruction precedes the hook in its block (see "RAII
+    timing"), when another candidate of the hook is not flag-managed
+    `PathDependent`, or when per-arm aborts (any predecessor edge is
     `MAYBE_UNINIT` — upstream merge unresolvable without
     recursion, which Phase 1 declines).  At the hook position:
     split the block, emit `LoadLocal(flag) → IfTerminator(flag,
@@ -101,9 +104,16 @@ point.  Reason tags: `needs_drop` / `not_drop_needing` /
 existing `path_dependent_non_variant_skip` tripwire.
 
 RAII timing: every emission point reflects the source-syntactic
-scope-exit ordering.  Per-arm drops fire at end of each LIVE
-predecessor (semantically equivalent to scope-exit for any
-user-observable behavior; the merge is a no-op CFG join).
+scope-exit ordering (spec 4.12: a local is destroyed when its block
+closes, after the block's last statement).  A per-arm drop fires at
+the end of a LIVE predecessor.  That is the scope exit only if
+nothing stands between the block's entry and the hook, so per-arm
+runs only for a hook that is the first instruction of its block.
+Otherwise what precedes the hook would run after the drop: the
+statements that follow the `if` whose arms join in this block, or
+the drops of an inner scope that ends at the same place.  Any
+preceding instruction counts, whether or not a program could observe
+the difference; the pass keeps no list of harmless ones.
 Marker is removed after authoring; downstream passes see only
 canonical `MoveOut + DropValue` sequences.
 """
@@ -225,7 +235,7 @@ def author_cleanup(
 	the intended fail-loud signal.
 
 	Bug 2 architecture flip (2026-05-15): this pass is the SOLE
-	emitter of cleanup drops.  Three emit shapes:
+	emitter of cleanup drops.  Emit shapes:
 
 	  - **Unguarded MUST_DROP** (or ANY zero-storage-drop-safe
 	    PathDependent candidate — `zero_storage_drop_safe`, uniform
@@ -235,6 +245,11 @@ def author_cleanup(
 	    sequence is followed by a flag clear `StoreLocal(flag,
 	    false)` — uniform invariant: "flag bit ≡ currently owns
 	    destructible storage."
+
+	  - **Edge-elaborated PathDependent + flag-managed**: only when
+	    the hook is the first instruction of its block (module
+	    docstring, "RAII timing"); the drops go to the predecessor
+	    edges and the hook position emits nothing.
 
 	  - **Guarded PathDependent + flag-managed**: split
 	    the block at the hook position; emit
@@ -395,7 +410,10 @@ def author_cleanup(
 			decisions.append((kind, local, ty, verdict, raw_state))
 
 		# Per-arm edge elaboration (Bug 2 architecture, 2026-05-15).
-		# Activates only when EVERY candidate at this hook is
+		# Activates only when the hook is the first instruction of its
+		# block: an edge drop runs before the whole block, so with
+		# anything in front of the hook it would destroy the value before
+		# the scope ends.  And only when EVERY candidate at this hook is
 		# zero-storage-unsafe PathDependent and flag-managed (the
 		# `_KIND_GUARDED` decisions above).  If any candidate is
 		# classified UNGUARDED or SKIP, per-arm elaboration is
@@ -417,7 +435,7 @@ def author_cleanup(
 			len(decisions) > 0
 			and all(d[0] == _KIND_GUARDED for d in decisions)
 		)
-		if all_pd_flag_managed:
+		if hook_idx == 0 and all_pd_flag_managed:
 			pd_candidates = [(local, ty) for (kind, local, ty, _, _) in decisions]
 			resolved, _unresolved, new_blocks, edge_emitted = _try_per_arm_elaboration(
 				func=func,
@@ -633,6 +651,10 @@ def _try_per_arm_elaboration(
 	alloc_block_name,
 ) -> tuple:
 	"""Two-phase per-arm cleanup elaboration.
+
+	Precondition (checked by `author_cleanup`): the hook is the first
+	instruction of `hook_blk`, so an edge drop runs exactly where the
+	hook would.
 
 	Phase A (probe, side-effect-free): for each predecessor edge of
 	`hook_blk`, compute `state_post` of every PD candidate.

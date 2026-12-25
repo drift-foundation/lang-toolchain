@@ -1,0 +1,98 @@
+// Companion of conditional_move_drop_at_scope_end: shapes whose conditionally moved or discarded value was already
+// destroyed at the right place before that fix.  The order must stay as it is.
+module main;
+import std.core as core;
+import std.console as console;
+import std.concurrent as conc;
+
+pub struct D { pub name: String }
+implement core.Destructible for D {
+	pub fn destroy(var self: D) nothrow -> Void { console.println(f"  drop {self.name}"); return; }
+}
+pub struct App { pub d: D }
+pub variant Slot { Full(d: D), Empty }
+
+fn mk(s: String) nothrow -> D { return D(name = s); }
+fn eat(d: D) nothrow -> Void { console.println(f"  eat {d.name}"); return; }
+fn eat_arc(a: conc.Arc<App>) nothrow -> Int { console.println("  eat arc"); return 1; }
+
+// An ordinary conditional move, but of a match binder.
+fn match_binder(var s: Slot, k: Bool) nothrow -> Int {
+	match move s {
+		Full(z) => {
+			if k { eat(move z); }
+			console.println("  end");
+		},
+		Empty => { }
+	}
+	console.println("  after match");
+	return 1;
+}
+
+// A discard on the path that is not taken.
+fn discard(k: Bool) nothrow -> Int {
+	val z = mk("z");
+	if k { core.drop_value(move z); }
+	console.println("  end");
+	return 1;
+}
+
+fn discard_nested_block_after(k: Bool) nothrow -> Int {
+	val z = mk("z");
+	if k { core.drop_value(move z); }
+	{ val y = mk("in_y"); console.println("  block"); }
+	console.println("  end");
+	return 1;
+}
+
+// The argument gives the outer stake away, so the shared capture holds the last one.
+fn discard_shared_capture(k: Bool) nothrow -> Int {
+	val z = conc.arc(App(d = mk("in_arc")));
+	return (|n: Int| captures(share z, copy k) => {
+		if k { core.drop_value(move z); }
+		console.println("  end");
+		return n;
+	})(eat_arc(move z));
+}
+
+fn second_live_local(k: Bool) nothrow -> Int {
+	val x = mk("x"); val z = mk("z"); val y = mk("y");
+	if k { eat(move z); }
+	console.println("  end");
+	return 1;
+}
+
+// Nothing between the `if` and the end of the scope.
+fn if_is_last(k: Bool) nothrow -> Void {
+	val y = mk("y"); val z = mk("z");
+	if k { eat(move y); } else { eat(move z); }
+}
+
+fn two_scopes_if_is_last(k: Bool) nothrow -> Void {
+	val y = mk("outer_y");
+	{
+		val z = mk("inner_z");
+		if k { eat(move y); eat(move z); }
+	}
+}
+
+fn assigned_after(k: Bool) nothrow -> Int {
+	var z = mk("old");
+	if k { eat(move z); }
+	console.println("  set");
+	z = mk("new");
+	console.println("  end");
+	return 1;
+}
+
+pub fn main() nothrow -> Int {
+	console.println("match_binder"); match_binder(Slot::Full(mk("b")), true); match_binder(Slot::Full(mk("b")), false);
+	console.println("discard"); discard(false);
+	console.println("discard_nested_block_after"); discard_nested_block_after(false);
+	console.println("discard_shared_capture"); discard_shared_capture(true); discard_shared_capture(false);
+	console.println("second_live_local"); second_live_local(true); second_live_local(false);
+	console.println("if_is_last"); if_is_last(true); if_is_last(false);
+	console.println("two_scopes_if_is_last"); two_scopes_if_is_last(true); two_scopes_if_is_last(false);
+	console.println("assigned_after"); assigned_after(true); assigned_after(false);
+	return 0;
+}
