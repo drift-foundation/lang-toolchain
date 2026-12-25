@@ -65,7 +65,7 @@ pub fn main() nothrow -> Int {
 		}
 	}
 	// b.x must now be None.
-	match b.x {
+	match &b.x {
 		Some(res) => {
 			cons.eprintln("FAIL: slot should be None");
 			return 4;

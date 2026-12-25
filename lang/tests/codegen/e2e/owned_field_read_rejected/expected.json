@@ -1,0 +1,10 @@
+{
+  "description": "Negative: a by-value read of a non-Copy field of an owned struct is rejected with the borrow / move / mem.replace hint; it used to be copied and destroyed twice.",
+  "diagnostics": [
+    {
+      "message_contains": "cannot copy field 'h.res': type 'Res' is not Copy (borrow it with &h.res, move the whole struct, or take the field with std.mem.replace(h.res, <new value>))",
+      "phase": "typecheck"
+    }
+  ],
+  "exit_code": 1
+}

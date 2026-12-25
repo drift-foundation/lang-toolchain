@@ -273,9 +273,10 @@ pub fn main() nothrow -> Int {
 	assert run.returncode == 0, f"expected 0, got {run.returncode}: {run.stderr[-600:]}"
 
 
-def test_noncopy_struct_field_without_interface_still_deep_copies(tmp_path: Path) -> None:
-	"""Over-rejection control: an owned-subject read of a non-Copy struct
-	field WITHOUT interface content keeps its existing deep-copy behavior."""
+def test_noncopy_struct_field_without_interface_rejected_with_its_own_code(tmp_path: Path) -> None:
+	"""A non-Copy field WITHOUT interface content is rejected too, but under
+	`E_OWNED_FIELD_COPY`, whose hint (borrow / `mem.replace`) fits it.  Until
+	0.40.0 this read was a silent deep copy."""
 	src = """\
 module main;
 
@@ -300,8 +301,8 @@ pub fn main() nothrow -> Int {
 	return 1;
 }
 """
-	run = _compile_and_run(tmp_path, src)
-	assert run.returncode == 0, f"expected 0, got {run.returncode}: {run.stderr[-600:]}"
+	codes = [d.get("code") for d in _error_diags(tmp_path, src)]
+	assert codes == ["E_OWNED_FIELD_COPY"], codes
 
 
 def test_ref_subject_and_array_elem_rejections_unchanged(tmp_path: Path) -> None:

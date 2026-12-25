@@ -3963,16 +3963,29 @@ def resolve_method_call(ctx: MethodResolverContext, expr: object, *, expected_ty
 				converted_recv_ty = None
 				if secondary_recv_conv in ("copy", "constshare"):
 					# Undo the compiler-synthesized implicit borrow by reading the underlying
-					# binding by value (NOT an HCopy / source-level copy, never a deref).  The
-					# desugar guarantees a projection-free local: any non-HVar iterable is first
-					# stored in `__for_iterable`.
+					# place by value (NOT an HCopy / source-level copy, never a deref).  The
+					# desugar guarantees a local, or a field / index chain rooted at one: any
+					# other iterable is first stored in `__for_iterable`.
+					# Inside a lambda body the subject is not canonicalized yet.
 					_subj = getattr(_recv_expr, "subject", None)
+					if _subj is not None and not isinstance(_subj, H.HPlaceExpr):
+						_subj = place_expr_from_lvalue_expr(_subj)
 					_base = getattr(_subj, "base", None)
-					if not (isinstance(_recv_expr, H.HBorrow) and getattr(_recv_expr, "for_iter_implicit_borrow", False) and isinstance(_subj, H.HPlaceExpr) and not getattr(_subj, "projections", None) and isinstance(_base, H.HVar)):
-						raise AssertionError("for-in implicit-borrow receiver is not a projection-free local binding read (violated for-in HIR invariant)")
-					_fresh = H.HVar(name=_base.name, binding_id=_base.binding_id, module_id=getattr(_base, "module_id", None), loc=getattr(_base, "loc", _loc))
+					if not (isinstance(_recv_expr, H.HBorrow) and getattr(_recv_expr, "for_iter_implicit_borrow", False) and isinstance(_subj, H.HPlaceExpr) and isinstance(_base, H.HVar)):
+						raise AssertionError("for-in implicit-borrow receiver is not a local place read (violated for-in HIR invariant)")
+					_base_loc = getattr(_base, "loc", _loc)
+					_fresh: H.HExpr = H.HVar(name=_base.name, binding_id=_base.binding_id, module_id=getattr(_base, "module_id", None), loc=_base_loc)
 					if ctx.alloc_node_id is not None:
 						ctx.alloc_node_id(_fresh)
+					for _proj in _subj.projections:
+						if isinstance(_proj, H.HPlaceField):
+							_fresh = H.HField(subject=_fresh, name=_proj.name)
+						elif isinstance(_proj, H.HPlaceIndex):
+							_fresh = H.HIndex(subject=_fresh, index=_proj.index)
+						else:
+							raise AssertionError("for-in implicit-borrow receiver has a deref projection (violated for-in HIR invariant)")
+						if ctx.alloc_node_id is not None:
+							ctx.alloc_node_id(_fresh)
 					if secondary_recv_conv == "copy":
 						# Bare Copy binding to a by-value parameter: defined implicit-copy semantics.
 						if ctx.type_expr is not None:

@@ -1,0 +1,6 @@
+{
+  "description": "Positive companion of owned_field_read_rejected: borrowing, reading a Copy field, mem.replace, moving the whole struct, matching and iterating a borrowed field, and or_throw on an error with a non-Copy field all destroy each value exactly once, also inside immediate and boxed lambdas.",
+  "exit_code": 0,
+  "stderr": "",
+  "stdout": "destroy nested\ndestroy borrow\nborrows = 8\ndestroy temp\ndestroy copy\ncopy_fields = 20\ntook old, left new\ndestroy old\ndestroy new\ntake_field = 21\ndestroy whole\nmove_whole = 2\ndestroy taken\ndestroy fresh\ndestroy immediate\ndestroy boxed\nin_lambdas = 727\ndestroy slot\nmatches = 33\nmatches_copy_field = 33\ndestroy item1\ndestroy item2\nloops = 56\ndestroy error\nor_throw = 4\n24\ndestroy lent\narguments = 66\n"
+}

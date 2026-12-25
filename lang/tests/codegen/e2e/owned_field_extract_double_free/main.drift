@@ -1,10 +1,13 @@
 module main;
 
+import std.mem as mem;
+
 struct Builder(protocols: Array<String>, count: Int);
 struct Config(protocols: Array<String>);
 
-fn build(builder: Builder) nothrow -> Config {
-    val ap = builder.protocols;
+fn build(var builder: Builder) nothrow -> Config {
+    val none: Array<String> = [];
+    val ap = mem.replace(builder.protocols, move none);
     return Config(move ap);
 }
 

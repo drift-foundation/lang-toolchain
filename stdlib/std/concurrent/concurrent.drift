@@ -1488,7 +1488,7 @@ implement ExecutorPolicyBuilder {
 	pub fn build_executor(self: &ExecutorPolicyBuilder) nothrow -> Executor {
 		var policy = self.build();
 		var sat = 0;
-		match policy.on_saturation {
+		match &policy.on_saturation {
 			ReturnBusy => { sat = 1; },
 			default => { sat = 0; },
 		}
@@ -1533,7 +1533,7 @@ pub fn default_executor() nothrow -> Executor {
 /// **See also:** `default_executor`, `executor_policy_builder`.
 pub fn build_executor(policy: ExecutorPolicy) nothrow -> Executor {
 	var sat = 0;
-	match policy.on_saturation {
+	match &policy.on_saturation {
 		ReturnBusy => { sat = 1; },
 		default => { sat = 0; },
 	}

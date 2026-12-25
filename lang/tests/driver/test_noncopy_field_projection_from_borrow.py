@@ -192,9 +192,9 @@ pub fn main() nothrow -> Int {
 """
 	)
 	errors = [d for d in checked.diagnostics if d.severity == "error"]
-	proj_errors = [d for d in errors if "move of a projected place is not supported in v1" in d.message]
+	proj_errors = [d for d in errors if "cannot copy field 'w.p.xs'" in d.message]
 	assert proj_errors, errors
-	assert all(d.phase == "borrowcheck" for d in proj_errors), proj_errors
+	assert all(d.phase == "typecheck" for d in proj_errors), proj_errors
 	assert all(d.span.line is not None and d.span.column is not None for d in proj_errors), proj_errors
 
 

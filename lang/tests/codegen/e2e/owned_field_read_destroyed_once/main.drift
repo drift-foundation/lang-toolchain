@@ -1,0 +1,144 @@
+// Positive companion of owned_field_read_rejected: the accepted ways to use a field of an owned struct (borrow it,
+// read a Copy field, take it with mem.replace, move the whole struct) destroy each value exactly once.
+module main;
+import std.core as core;
+import std.console as console;
+import std.mem as mem;
+
+pub struct Res { pub tag: String, pub xs: Array<Int> }
+implement core.Destructible for Res {
+	pub fn destroy(self: Res) nothrow -> Void { console.println(f"destroy {self.tag}"); }
+}
+
+implement core.Diagnostic for Res {
+	pub fn to_json_text(self: &Res) nothrow -> String { return core.diagnostic_json_int(self.xs.len); }
+}
+pub error Failed { res: Res, note: String }
+
+pub struct Holder { pub res: Res, pub label: String, pub n: Int }
+pub struct Outer { pub h: Holder }
+pub struct Slot { pub opt: Optional<Res> }
+pub struct Bag { pub items: Array<Res> }
+
+pub variant Name { Plain(text: String), Anon }
+implement core.Copy for Name {}
+pub struct Named { pub name: Name }
+
+fn mk(tag: String) nothrow -> Holder { return Holder(res = Res(tag = tag, xs = [1, 2]), label = tag + "!", n = 5); }
+fn look(r: &Res) nothrow -> Int { return r.xs.len; }
+
+fn borrows() nothrow -> Int {
+	val h = mk("borrow");
+	val r = &h.res;
+	val o = Outer(h = mk("nested"));
+	val q = &o.h.res;
+	return r.xs.len + look(h.res) + q.xs[1] + o.h.res.xs.len;
+}
+
+fn copy_fields() nothrow -> Int {
+	val h = mk("copy");
+	val a = h.n;
+	val s = h.label;
+	val t = h.label;
+	return a + s.byte_length() + t.byte_length() + mk("temp").n;
+}
+
+fn take_field() nothrow -> Int {
+	var h = mk("old");
+	val taken = mem.replace(h.res, Res(tag = "new", xs = [7]));
+	console.println(f"took {taken.tag}, left {h.res.tag}");
+	return taken.xs.len * 10 + h.res.xs.len;
+}
+
+fn move_whole() nothrow -> Int {
+	val h = mk("whole");
+	val g = move h;
+	return g.res.xs.len;
+}
+
+// A Copy field read by value inside boxed and immediate lambdas; the non-Copy one is borrowed or taken.
+fn in_lambdas() nothrow -> Int {
+	val h = mk("boxed");
+	val cb = core.callback0(| | captures(move h) nothrow => { val r = &h.res; return r.xs.len + h.n; });
+	val g = mk("taken");
+	val cb2 = core.callback0(| | captures(move g) nothrow => { var own = move g; val r = mem.replace(own.res, Res(tag = "fresh", xs = [9])); return r.xs.len; });
+	val k = mk("immediate");
+	val m = (| | nothrow => { val r = &k.res; return r.xs.len + k.n; })();
+	return cb.call() * 100 + cb2.call() * 10 + m;
+}
+
+// Matching a borrowed field leaves it in place, so it can be matched again.
+fn matches() nothrow -> Int {
+	val s = Slot(opt = Optional::Some(Res(tag = "slot", xs = [1, 2, 3])));
+	val a = match &s.opt { Some(r) => { r.xs.len }, None => { 0 } };
+	val b = match &s.opt { Some(r) => { r.xs.len }, None => { 0 } };
+	return a * 10 + b;
+}
+
+// A Copy field is copied into the match.  This used to clear the field, and the second match aborted.
+fn matches_copy_field() nothrow -> Int {
+	val n = Named(name = Name::Plain("ab" + "c"));
+	val a = match n.name { Plain(text) => { text.byte_length() }, Anon => { 0 } };
+	val b = match n.name { Plain(text) => { text.byte_length() }, Anon => { 0 } };
+	return a * 10 + b;
+}
+
+// `for x in &h.items` borrows the field.  It used to iterate over a copy.
+fn loops() nothrow -> Int {
+	var items: Array<Res> = [];
+	items.push(Res(tag = "item1", xs = [1]));
+	items.push(Res(tag = "item2", xs = [1, 2]));
+	var bag = Bag(items = move items);
+	var sum = 0;
+	for r in &bag.items { sum = sum + r.xs.len; }
+	val view = &bag;
+	for r in &view.items { sum = sum + r.xs.len; }
+	for r in &mut bag.items { r.xs.push(9); }
+	for r in &bag.items { sum = sum + r.xs.len * 10; }
+	return sum;
+}
+
+fn fail() nothrow -> core.Result<Int, Failed> {
+	return core.Result::Err(Failed(res = Res(tag = "error", xs = [1]), note = "no" + "te"));
+}
+
+// The compiler-written `throw_self` of an error with a non-Copy field moves the error.  It used to copy the fields.
+fn or_throw() nothrow -> Int {
+	try {
+		return fail().or_throw();
+	} catch Failed(e) {
+		val note: String = e.note;
+		return note.byte_length();
+	} catch {
+		return 90;
+	}
+}
+
+fn name_len(n: Name) nothrow -> Int { return match n { Plain(text) => { text.byte_length() }, Anon => { 0 } }; }
+
+// As call arguments: a non-Copy field goes to a borrowing parameter, a Copy field to a by-value one.
+fn arguments() nothrow -> Int {
+	val h = mk("lent");
+	val n = Named(name = Name::Plain("wx" + "yz"));
+	val direct = look(h.res) + name_len(n.name);
+	val in_lambda = (| | nothrow => { return look(h.res) + name_len(n.name); })();
+	val text = f"{look(h.res)}{name_len(n.name)}";
+	console.println(text);
+	return direct * 10 + in_lambda;
+}
+
+fn show(name: String, got: Int) nothrow -> Void { console.println(f"{name} = {got}"); }
+
+pub fn main() nothrow -> Int {
+	show("borrows", borrows());
+	show("copy_fields", copy_fields());
+	show("take_field", take_field());
+	show("move_whole", move_whole());
+	show("in_lambdas", in_lambdas());
+	show("matches", matches());
+	show("matches_copy_field", matches_copy_field());
+	show("loops", loops());
+	show("or_throw", or_throw());
+	show("arguments", arguments());
+	return 0;
+}

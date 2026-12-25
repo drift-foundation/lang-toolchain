@@ -1559,6 +1559,15 @@ class AstToHIR:
 		loop_body = H.HBlock(statements=[if_stmt])
 		return H.HLoop(body=loop_body)
 
+	@staticmethod
+	def _is_projected_place(expr: H.HExpr) -> bool:
+		"""True for a field / index chain rooted at a binding (`h.items`, `rows[i].cells`)."""
+		if not isinstance(expr, (H.HField, H.HIndex)):
+			return False
+		while isinstance(expr, (H.HField, H.HIndex)):
+			expr = expr.subject
+		return isinstance(expr, H.HVar)
+
 	def _visit_stmt_ForStmt(self, stmt: ast.ForStmt) -> H.HStmt:
 		"""
 		Desugar:
@@ -1594,6 +1603,10 @@ class AstToHIR:
 		if isinstance(base_expr, H.HVar):
 			iterable_name = base_expr.name
 			iterable_bid = base_expr.binding_id
+		elif not iterable_is_move and self._is_projected_place(base_expr):
+			# `for x in h.items` borrows the field in place, like `for x in v` on
+			# a local.  A temp would bind the field by value instead.
+			pass
 		else:
 			iterable_name = self._fresh_temp("__for_iterable")
 			iterable_bid = self._alloc_binding(iterable_name)
@@ -1606,7 +1619,7 @@ class AstToHIR:
 		iter_name = self._fresh_temp("__for_iter")
 		iter_bid = self._alloc_binding(iter_name)
 		iter_trait = ast.TypeNameRef(name="Iterable", module_id="std.iter")
-		iter_arg = H.HVar(iterable_name, binding_id=iterable_bid)
+		iter_arg = base_expr if iterable_name is None else H.HVar(iterable_name, binding_id=iterable_bid)
 		if iterable_is_move and hasattr(H, "HMove"):
 			iter_arg = H.HMove(
 				subject=iter_arg,
@@ -1624,6 +1637,7 @@ class AstToHIR:
 			# Src` matches.  `for_iter_owned_temp` (set only
 			# for a freshly-bound rvalue source) additionally authorizes a MOVE for a
 			# NON-Copy by-value `Iterable` — never consuming a user's bound local.
+			# A projected place (`h.items`) has no temp and is never moved from.
 			# A source-written `for x in &v` takes the `iterable_is_borrow` branch
 			# above and carries NEITHER flag, so it stays borrow-mode.
 			iter_arg = H.HBorrow(subject=iter_arg, is_mut=False, for_iter_owned_temp=(iterable_let is not None), for_iter_implicit_borrow=True)

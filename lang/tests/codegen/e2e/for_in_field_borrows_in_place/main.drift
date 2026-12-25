@@ -1,0 +1,101 @@
+// `for x in h.items` borrows the field, like `for x in v` on a local. It used to iterate over a deep copy of the field
+// (and destroy it), and was rejected when `h` was a reference.
+module main;
+import std.core as core;
+import std.console as console;
+import std.iter as iter;
+use trait iter.SinglePassIterator;
+
+pub struct Res { pub tag: String, pub n: Int }
+implement core.Destructible for Res {
+	pub fn destroy(self: Res) nothrow -> Void { console.println(f"destroy {self.tag}"); }
+}
+pub struct Bag { pub items: Array<Res>, pub total: Int }
+pub struct Outer { pub bag: Bag }
+
+// A by-value `Iterable`: the loop takes its own copy, so the field can be iterated again.
+pub struct Down { pub n: Int }
+implement core.Copy for Down {}
+implement iter.SinglePassIterator<Int> for Down {
+	pub fn next(self: &mut Down) nothrow -> Optional<Int> {
+		if self.n <= 0 { return Optional<Int>::None(); }
+		val c = self.n;
+		self.n = self.n - 1;
+		return Optional::Some(c);
+	}
+}
+implement iter.Iterable<Down, Int, Down> for Down { pub fn iter(var self: Down) nothrow -> Down { return move self; } }
+
+// The same, not Copy but ConstShare.
+pub struct Shared { data: core.ConstArc<Int>, n: Int }
+implement iter.SinglePassIterator<Int> for Shared {
+	pub fn next(self: &mut Shared) nothrow -> Optional<Int> {
+		if self.n <= 0 { return Optional<Int>::None(); }
+		val c = self.n;
+		self.n = self.n - 1;
+		return Optional::Some(c);
+	}
+}
+implement iter.Iterable<Shared, Int, Shared> for Shared { pub fn iter(var self: Shared) nothrow -> Shared { return move self; } }
+
+pub struct Counters { pub down: Down, pub shared: Shared }
+
+fn bag(tag: String) nothrow -> Bag {
+	var items: Array<Res> = [];
+	items.push(Res(tag = tag + "1", n = 1));
+	items.push(Res(tag = tag + "2", n = 2));
+	return Bag(items = move items, total = 0);
+}
+
+fn owned() nothrow -> Int {
+	var b = bag("owned");
+	for r in b.items { b.total = b.total + r.n; }
+	for r in b.items { b.total = b.total + r.n; }
+	return b.total * 10 + b.items.len;
+}
+
+fn through_reference(b: &Bag) nothrow -> Int {
+	var sum = 0;
+	for r in b.items { sum = sum + r.n; }
+	return sum;
+}
+
+fn nested() nothrow -> Int {
+	val o = Outer(bag = bag("nested"));
+	var sum = through_reference(o.bag);
+	for r in o.bag.items { sum = sum + r.n; }
+	var bags: Array<Bag> = [];
+	bags.push(bag("element"));
+	for r in bags[0].items { sum = sum + r.n; }
+	return sum;
+}
+
+fn in_lambdas() nothrow -> Int {
+	val b = bag("lambda");
+	val a = (| | nothrow => { var s = 0; for r in b.items { s = s + r.n; } return s; })();
+	val c = bag("boxed");
+	val cb = core.callback0(| | captures(move c) nothrow => { var s = 0; for r in c.items { s = s + r.n; } return s; });
+	return a * 10 + cb.call();
+}
+
+fn by_value_iterables() nothrow -> Int {
+	val c = Counters(down = Down(n = 3), shared = Shared(data = core.const_arc(0), n = 2));
+	var sum = 0;
+	for x in c.down { sum = sum + x; }
+	for x in c.down { sum = sum + x; }
+	for x in c.shared { sum = sum + x; }
+	for x in c.shared { sum = sum + x; }
+	val r = &c;
+	for x in r.down { sum = sum + x; }
+	return sum + (| | nothrow => { var s = 0; for x in c.down { s = s + x; } return s; })();
+}
+
+fn show(name: String, got: Int) nothrow -> Void { console.println(f"{name} = {got}"); }
+
+pub fn main() nothrow -> Int {
+	show("owned", owned());
+	show("nested", nested());
+	show("in_lambdas", in_lambdas());
+	show("by_value_iterables", by_value_iterables());
+	return 0;
+}

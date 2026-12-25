@@ -1,0 +1,6 @@
+{
+  "description": "for x in h.items borrows the field in place: every element is destroyed once, the field stays usable, also through a reference and in lambdas; a Copy or ConstShare by-value iterable in a field is duplicated per loop.",
+  "exit_code": 0,
+  "stderr": "",
+  "stdout": "destroy owned1\ndestroy owned2\nowned = 62\ndestroy element1\ndestroy element2\ndestroy nested1\ndestroy nested2\nnested = 9\ndestroy boxed1\ndestroy boxed2\ndestroy lambda1\ndestroy lambda2\nin_lambdas = 33\nby_value_iterables = 30\n"
+}

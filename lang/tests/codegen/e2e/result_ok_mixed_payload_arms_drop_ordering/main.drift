@@ -44,7 +44,7 @@ fn check(copy_arm: Bool) nothrow -> Int {
 			var conn = move v;
 			if not alive { return 11; }
 			if drops != 0 { return 12; }
-			match conn.resp {
+			match &conn.resp {
 				Resp::Copy(id) => {
 					if not copy_arm { return 13; }
 					if id != 7 { return 14; }

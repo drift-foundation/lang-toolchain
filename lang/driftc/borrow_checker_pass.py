@@ -2657,10 +2657,9 @@ class BorrowChecker:
 			# ref-typed scrutinees, Copy-classified scrutinees (the
 			# lowering's `_should_copy_value` branch keeps the source
 			# live), non-place scrutinees (owned temporaries), and
-			# PROJECTED places (`match self.field` — consuming a
-			# projection would be a partial move, which Drift rejects as
-			# a language rule; that shape keeps today's behavior and is
-			# flagged for a follow-up audit in E-POPULATION-TRIAGE.md).
+			# PROJECTED places: consuming a projection would be a partial
+			# move, so the type checker rejects `match h.field` when the
+			# field is not Copy (`E_OWNED_FIELD_COPY`).
 			_scrut_place = place_from_expr(expr.scrutinee, base_lookup=self.base_lookup)
 			if _scrut_place is not None and not _scrut_place.projections:
 				_scrut_ty = self._type_of_place(_scrut_place)

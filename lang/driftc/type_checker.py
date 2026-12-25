@@ -21,13 +21,13 @@ from collections import ChainMap
 
 from dataclasses import dataclass, field, replace, fields, is_dataclass
 from enum import Enum, auto
-from typing import Dict, List, Optional, Mapping, Sequence, Set, Tuple
+from typing import Dict, Iterable, List, Optional, Mapping, Sequence, Set, Tuple
 
 from lang.driftc import stage1 as H
 from lang.driftc import debug as drift_debug
 from lang.driftc.stage1.call_info import CallInfo, CallSig, CallTarget, CallTargetKind, IntrinsicKind
 from lang.driftc.stage1 import hir_flow
-from lang.driftc.stage1.node_ids import assign_node_ids, assign_missing_callsite_ids, iter_hir_walk
+from lang.driftc.stage1.node_ids import assign_node_ids, assign_missing_callsite_ids, default_should_descend, iter_hir_walk
 from lang.driftc.stage1.capture_discovery import discover_captures
 from lang.driftc.stage1.closures import HCaptureKind as _HCaptureKind
 
@@ -47,6 +47,7 @@ def _capture_kind_is_borrow(kind: object) -> bool:
 	return kind in (_HCaptureKind.REF, _HCaptureKind.REF_MUT)
 from lang.driftc.stage1.place_expr import place_expr_from_lvalue_expr
 from lang.driftc.checker import FnSignature, TypeParam, user_facing_binding_name
+from lang.driftc.call_contract import explicit_arg_param_types
 from lang.driftc.checker.typed_validator import validate_typed_hir
 from lang.driftc.core.diagnostics import Diagnostic
 from lang.driftc.core.function_id import FunctionId
@@ -3727,7 +3728,7 @@ class TypeChecker:
 						# Wrapping a second deref around a by-value node
 						# would then "deref a non-reference". Skip when the
 						# node's FRESH type already matches the formal.
-						if isinstance(arg_expr, (H.HUnary, H.HMethodCall, H.HVar)):
+						if isinstance(arg_expr, (H.HUnary, H.HMethodCall, H.HVar, H.HField, H.HIndex)):
 							if type_expr(arg_expr, used_as_value=False) == param_ty:
 								updated_types[idx] = param_ty
 								continue
@@ -4455,11 +4456,11 @@ class TypeChecker:
 			"""True if `ty_id` is an INTERFACE value or transitively contains one
 			by value (struct/variant fields, array elements).
 
-			Mirrors the recursion of codegen's `_emit_copy_value`: those are the
-			shapes an owned-subject field read would try to deep-copy, and
-			INTERFACE is the kind that recursion cannot copy (no clone hook for
-			dynamic payloads). References/pointers to interfaces are fine — the
-			pointer itself is trivially copyable.
+			Mirrors the recursion of codegen's `_emit_copy_value`: INTERFACE is
+			the kind that recursion cannot copy (no clone hook for dynamic
+			payloads), so a field holding one gets its own guidance.
+			References/pointers to interfaces are fine — the pointer itself is
+			trivially copyable.
 			"""
 			if ty_id is None:
 				return False
@@ -4486,6 +4487,68 @@ class TypeChecker:
 			if td.kind is TypeKind.ARRAY and td.param_types:
 				return _contains_interface_value(td.param_types[0], seen)
 			return False
+
+		def _owned_field_text(expr: H.HExpr) -> str | None:
+			"""Source text of a field chain rooted at a binding (`h.res`, `xs[..].res`); None when the root is a
+			temporary, which has no name to borrow or replace through."""
+			if isinstance(expr, H.HVar):
+				return user_facing_binding_name(expr.name)
+			if isinstance(expr, H.HField):
+				subject = _owned_field_text(expr.subject)
+				return None if subject is None else f"{subject}.{expr.name}"
+			if isinstance(expr, H.HIndex):
+				subject = _owned_field_text(expr.subject)
+				return None if subject is None else f"{subject}[..]"
+			if isinstance(expr, H.HUnary) and expr.op is H.UnaryOp.DEREF:
+				subject = _owned_field_text(expr.expr)
+				return None if subject is None else f"(*{subject})"
+			return None
+
+		def _owned_field_must_copy(ty: TypeId) -> bool:
+			"""True when a by-value use of a field of type `ty` needs a Copy check now.  A type with an unresolved type
+			parameter is checked in each instantiation instead."""
+			return ty != self._unknown and self.type_table.copy_status(ty) is not True and not self.type_table.has_typevar(ty)
+
+		def _field_read_through_ref(expr: H.HField) -> bool:
+			"""True when a step of the already-typed field chain `expr` goes through a reference."""
+			node = expr.subject
+			while True:
+				ty = expr_types.get(node.node_id)
+				if ty is not None and self.type_table.get(ty).kind is TypeKind.REF:
+					return True
+				if not isinstance(node, (H.HField, H.HIndex)):
+					return isinstance(node, H.HUnary) and node.op is H.UnaryOp.DEREF
+				node = node.subject
+
+		def _require_owned_field_copy(expr: H.HField, field_ty: TypeId, *, span: Span) -> None:
+			"""A by-value read of `expr` (a field of a value owned here, not reached through a reference) must
+			duplicate the field: the subject keeps it and still destroys it.  Only a Copy type may be duplicated
+			(spec §1.3, §4.1), and moving one field out is not supported (§4.13.1)."""
+			status = self.type_table.copy_status(field_ty)
+			if status is True or (status is None and not _contains_interface_value(field_ty)):
+				# Copy: accepted.  Undecided: the general rule defers it to the instantiation or reports it.
+				_require_copy_value(field_ty, span=span)
+				return
+			pretty = self._pretty_type_name(field_ty, current_module=current_module_name)
+			place = _owned_field_text(expr)
+			if _contains_interface_value(field_ty):
+				code = "E_IFACE_FIELD_COPY"
+				message = (
+					f"cannot copy field '{expr.name}' out of an owned struct: type "
+					f"'{pretty}' contains an interface value, which is not Copy and "
+					"cannot be cloned. Borrow the field, call through it directly "
+					f"(e.g. subject.{expr.name}.method(...)), move the whole struct, or take the field with std.mem.replace"
+				)
+			else:
+				code = "E_OWNED_FIELD_COPY"
+				if place is None:
+					hint = f"bind the whole value with var first, then borrow its field or take it with std.mem.replace(value.{expr.name}, <new value>)"
+				else:
+					hint = f"borrow it with &{place}, move the whole struct, or take the field with std.mem.replace({place}, <new value>)"
+				message = f"cannot copy field '{place or expr.name}': type '{pretty}' is not Copy ({hint})"
+			# One read can be judged twice: an expression may be typed again, and a call judges its operands.
+			if not any(d.code == code and d.span == span and d.message == message for d in diagnostics):
+				diagnostics.append(_tc_diag(message=message, severity="error", code=code, span=span))
 
 		def _require_int_index_type(idx_ty: TypeId | None, *, span: Span) -> bool:
 			if idx_ty is None:
@@ -8931,6 +8994,10 @@ class TypeChecker:
 			# branch only handles expression-form matches).
 			if hasattr(H, "HMatchExpr") and isinstance(expr, getattr(H, "HMatchExpr")):
 				scrut_ty = type_expr(expr.scrutinee, used_as_value=False)
+				# A bare `match r` on a named owner consumes it.  A field cannot be
+				# consumed (§4.13.1), so matching one by value would have to copy it.
+				if isinstance(expr.scrutinee, H.HField) and scrut_ty is not None and _owned_field_must_copy(scrut_ty) and not _field_read_through_ref(expr.scrutinee):
+					_require_owned_field_copy(expr.scrutinee, scrut_ty, span=_best_effort_span_for_expr(expr.scrutinee))
 				inst = None
 				# Bool scrutinees (`match cond { true => ..., false => ... }`) are
 				# NOT modeled as a variant: Bool is a Copy scalar, and fabricating a
@@ -11194,33 +11261,8 @@ class TypeChecker:
 							return record_expr(expr, self._unknown)
 						if subject_is_ref or _expr_reads_through_ref_projection(expr.subject):
 							_require_copy_value(field_ty, span=_best_effort_span_for_expr(expr), used_as_value=_copy_use)
-						elif _copy_use and _contains_interface_value(field_ty):
-							# Owned-subject field reads are lowered as a SEMANTIC
-							# deep copy (struct/array/String recursion in
-							# _emit_copy_value) — the subject keeps ownership, so
-							# the extracted value must be independently owned.
-							# INTERFACE values have no copy path: the payload is
-							# dynamic (a boxed-callback env, a flag-2 heap block)
-							# with a drop hook but no clone hook. A bare interface
-							# field used to slip through as a raw aliased extract
-							# (double-free/UAF at drop); an interface nested in a
-							# struct/variant/array field ICE'd inside
-							# _emit_copy_value. Reject both up front.
-							pretty = self._pretty_type_name(field_ty, current_module=current_module_name)
-							diagnostics.append(
-								_tc_diag(
-									message=(
-										f"cannot copy field '{expr.name}' out of an owned struct: type "
-										f"'{pretty}' contains an interface value, which is not Copy and "
-										"cannot be cloned. Borrow the field, call through it directly "
-										f"(e.g. subject.{expr.name}.method(...)), or move the whole struct"
-									),
-									severity="error",
-									code="E_IFACE_FIELD_COPY",
-									span=_best_effort_span_for_expr(expr),
-								)
-							)
-							return record_expr(expr, self._unknown)
+						elif _copy_use:
+							_require_owned_field_copy(expr, field_ty, span=_best_effort_span_for_expr(expr))
 						return record_expr(expr, field_ty)
 				if expr.name in ("len", "cap", "capacity", "gen"):
 					# Array/String length/capacity/gen sugar returns Int.
@@ -13396,7 +13438,8 @@ class TypeChecker:
 							)
 						)
 			elif isinstance(stmt, H.HExprStmt):
-				expr_ty = type_expr(stmt.expr, used_as_value=False)
+				# `h.res;` evaluates and drops the field, so it is a by-value read of it.
+				expr_ty = type_expr(stmt.expr, used_as_value=isinstance(stmt.expr, H.HField))
 				if _auto_try_context() and expr_ty is not None and _is_core_result_variant(expr_ty):
 					stmt.expr = _wrap_auto_try(stmt.expr)
 					type_expr(stmt.expr, used_as_value=False)
@@ -13667,7 +13710,9 @@ class TypeChecker:
 				if isinstance(stmt.value, H.HMethodCall) and stmt.value.method_name == "unwrap_err":
 					type_expr(stmt.value)
 				else:
-					val_ty = type_expr(stmt.value, allow_exception_init=True)
+					# `throw h.err` gets its own diagnostic below, so it is not also
+					# reported as a by-value field read.
+					val_ty = type_expr(stmt.value, allow_exception_init=True, used_as_value=not isinstance(stmt.value, H.HField))
 					# Accepted throw payloads:
 					#   - an inline constructor `throw E(...)` (HExceptionInit);
 					#   - an existing Error-envelope value (e.g. unwrap_err sugar);
@@ -14303,6 +14348,51 @@ class TypeChecker:
 			# One shared total outcome with the value-use finalizer —
 			# capture rejection / cannot-infer / typed thin function.
 			_classify_and_type_pending(_pend_bid, _pend_lam, None)
+
+		def _by_value_operands(call: H.HCall | H.HMethodCall | H.HInvoke) -> Iterable[H.HExpr]:
+			"""The receiver and arguments that `call` takes by value.  Auto-borrowed operands are `HBorrow` by now; the
+			parameter types cover the rest (the places of `mem.swap` / `mem.replace`)."""
+			info = call_info_by_callsite_id.get(getattr(call, "callsite_id", None))
+			if info is None:
+				# The call did not resolve; its own error is reported.
+				return
+			param_types = explicit_arg_param_types(call, info)
+			args = list(call.args) + [kw.value for kw in call.kwargs]
+			if info.target.ctor_arg_field_indices is not None:
+				# Constructor signatures list the types in field order.
+				param_types = [param_types[idx] if idx < len(param_types) else None for idx in info.target.ctor_arg_field_indices]
+			if isinstance(call, H.HMethodCall):
+				resolution = call_resolutions.get(call.node_id)
+				if isinstance(resolution, MethodResolution) and resolution.receiver_autoborrow is None:
+					args.insert(0, call.receiver)
+					param_types = [resolution.decl.signature.param_types[0], *param_types]
+			for idx, arg in enumerate(args):
+				param_ty = param_types[idx] if idx < len(param_types) else None
+				if param_ty is None or self.type_table.get(param_ty).kind is not TypeKind.REF:
+					yield arg
+
+		def _check_owned_field_call_operands(root: H.HBlock) -> None:
+			"""Reject `f(h.res)`, `h.res.consume()`, `xs.push(make().res)`: a by-value operand is a by-value read, but it
+			is typed before the call decides whether it borrows, so the `HField` rule cannot judge it there.  The walk
+			reaches every call, at any depth and inside lambda bodies."""
+			for call in iter_hir_walk(root, should_descend=default_should_descend):
+				if not isinstance(call, (H.HCall, H.HMethodCall, H.HInvoke)):
+					continue
+				for operand in _by_value_operands(call):
+					if not isinstance(operand, H.HField):
+						continue
+					field_ty = expr_types.get(operand.node_id)
+					if field_ty is None or not _owned_field_must_copy(field_ty) or _field_read_through_ref(operand):
+						continue
+					# A field node carries no location of its own; the root it reads from does.
+					base = operand.subject
+					while isinstance(base, (H.HField, H.HIndex)):
+						base = base.subject
+					base_span = Span.from_loc(getattr(base, "loc", None))
+					_require_owned_field_copy(operand, field_ty, span=base_span if base_span.line is not None else Span.from_loc(getattr(call, "loc", None)))
+
+		# Before the rewrite below: it takes stored lambda bodies out of this HIR.
+		_check_owned_field_call_operands(body)
 		if fnptr_consts_by_node_id:
 			_apply_fnptr_consts(body)
 		if drift_debug.enabled("local_types_trace") and getattr(fn_id, "module", None) == "main" and getattr(fn_id, "name", None) == "run":
@@ -14912,7 +15002,8 @@ class TypeChecker:
 			    `HArrayLiteral`, literal) → return.  Those forms
 			    already encode the source's transfer intent
 			    explicitly (or are owned temporaries with no named
-			    source binding to protect).
+			    source binding to protect).  A non-Copy field of an owned
+			    value is rejected by `_check_owned_field_call_operands`.
 			  * Arg's binding type is `Copy` → return.  Implicit
 			    duplication is the documented Copy behavior.
 			  * `_implicit_const_share_marks` already covers the

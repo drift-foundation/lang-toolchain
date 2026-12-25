@@ -58,7 +58,7 @@ pub fn main() nothrow -> Int {
 	}
 
 	// cell.value must be None now.
-	match cell.value {
+	match &cell.value {
 		Some(r) => {
 			cons.eprintln("FAIL: cell.value should be None");
 			return 3;

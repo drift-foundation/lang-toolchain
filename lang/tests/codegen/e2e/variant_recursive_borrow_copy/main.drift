@@ -31,7 +31,7 @@ pub fn main() nothrow -> Int {
     while i < 100 {
         val tmp = Config(one(), 0);
         val cfg = tmp.with_count(1);
-        match cfg.tree {
+        match &cfg.tree {
             Tree::Kids(children) => {
                 if children.len != 1 { return 97; }
             },

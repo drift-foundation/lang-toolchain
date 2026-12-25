@@ -1,0 +1,15 @@
+module main;
+
+// A Copy struct that holds a heap String, read as a ternary branch. Expected: exits 0.
+// Observed (0.40.0, base 716268a8 and later): aborts, "[drift:contract] String flags: reserved bit set".
+import std.core as core;
+
+pub struct Tag { pub text: String }
+implement core.Copy for Tag {}
+
+pub fn main() nothrow -> Int {
+	val t = Tag(text = "a" + "b");
+	val yes = t.text.byte_length() == 2;
+	val g = yes ? t : Tag(text = "c" + "d");
+	return g.text.byte_length() - t.text.byte_length();
+}

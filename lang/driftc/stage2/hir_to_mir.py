@@ -401,6 +401,9 @@ class HIRToMIR:
 		# be deep-copied before any ownership transfer (struct/variant
 		# construction, return, variable binding) to prevent double-free.
 		self._ref_field_temps: set[str] = set()
+		# The subset of `_ref_field_temps` read out of a value owned by this
+		# function (not reached through a reference).  See `_copy_if_ref_alias`.
+		self._owned_field_views: set[str] = set()
 		self._current_stmt_span: Span | None = None
 		# Stack of try contexts for nested try/catch (innermost on top).
 		self._try_stack: list["_TryCtx"] = []
@@ -1035,12 +1038,20 @@ class HIRToMIR:
 		"""If *value* is an aliased temp from a &T field read, emit a deep copy
 		so the caller receives a freshly-owned value.  Otherwise return *value*
 		unchanged.  This must be called at every ownership-transfer boundary
-		(struct/variant construction, return, variable binding, call args)."""
+		(struct/variant construction, return, variable binding, call args).
+
+		The view of a field of an OWNED value is only ever copied for a Copy
+		type: the type checker rejects every other read (`E_OWNED_FIELD_COPY`)."""
 		if value not in self._ref_field_temps:
 			return value
 		self._ref_field_temps.discard(value)
 		if self._drop_policy(ty).is_bitcopy:
 			return value
+		if value in self._owned_field_views and self._type_table.copy_status(ty) is False:
+			raise AssertionError(
+				f"by-value read of a non-Copy field (type {self._type_table.get(ty).name!r}) of an owned value reached MIR lowering "
+				"(checker bug): copying it would leave two owners of one value"
+			)
 		td = self._type_table.get(ty)
 		if td.kind is TypeKind.ARRAY and td.param_types:
 			dup = self.b.new_temp()
@@ -1647,23 +1658,10 @@ class HIRToMIR:
 				scrut_ref_mut = bool(scrut_def.ref_mut)
 				scrut_ref_val = scrut_val
 				scrut_ty = scrut_def.param_types[0]
-		# The match machinery already handles aliased owned-local field reads
-		# via tombstoning (zeroing the field in the source struct, lines below).
-		# We only need to deep-copy when that mechanism cannot apply — i.e.,
-		# when the scrutinee was read from a ref (&T), not an owned local.
+		# A scrutinee read out of a field shares the subject's storage, and the
+		# arms own (and drop) the scrutinee value: give them their own copy.
 		if scrut_ty is not None:
-			_scrut_tombstone_applies = False
-			if (
-				isinstance(expr.scrutinee, H.HField)
-				and isinstance(expr.scrutinee.subject, H.HVar)
-			):
-				_subj_ty = self._infer_expr_type(expr.scrutinee.subject)
-				if _subj_ty is not None:
-					_subj_def = self._type_table.get(_subj_ty)
-					if _subj_def.kind is TypeKind.STRUCT:
-						_scrut_tombstone_applies = True
-			if not _scrut_tombstone_applies:
-				scrut_val = self._copy_if_ref_alias(scrut_val, scrut_ty)
+			scrut_val = self._copy_if_ref_alias(scrut_val, scrut_ty)
 		if scrut_ty is None or self._type_table.get(scrut_ty).kind is not TypeKind.VARIANT:
 			raise AssertionError("match scrutinee must have a concrete variant type (checker bug)")
 		inst = self._type_table.get_variant_instance(scrut_ty)
@@ -1672,40 +1670,6 @@ class HIRToMIR:
 		scrut_source_local: str | None = None
 		if isinstance(expr.scrutinee, H.HVar):
 			scrut_source_local = self._canonical_local(getattr(expr.scrutinee, "binding_id", None), expr.scrutinee.name)
-
-		# When the scrutinee is a field access on a local (e.g. `match re.root`),
-		# the StructGetField extracted the variant as an SSA copy without moving
-		# ownership from the struct local.  Each match arm will copy the scrutinee
-		# value into its own temp for binder extraction and drop, but the original
-		# struct local still holds the same variant value.  To prevent double-free
-		# when the struct local is later dropped, tombstone the field in the
-		# struct's local storage now that the value has been extracted.
-		if (
-			isinstance(expr.scrutinee, H.HField)
-			and isinstance(expr.scrutinee.subject, H.HVar)
-			and scrut_ty is not None
-			and not scrut_is_ref
-			and not self._should_copy_value(scrut_ty)
-		):
-			owner_var = expr.scrutinee.subject
-			owner_local = self._canonical_local(getattr(owner_var, "binding_id", None), owner_var.name)
-			owner_ty = self._local_types.get(owner_local)
-			if owner_ty is not None:
-				owner_def = self._type_table.get(owner_ty)
-				if owner_def.kind is TypeKind.STRUCT:
-					field_info = self._type_table.struct_field(owner_ty, expr.scrutinee.name)
-					if field_info is not None:
-						field_idx, field_ty = field_info
-						owner_ptr = self.b.new_temp()
-						self.b.emit(M.AddrOfLocal(dest=owner_ptr, local=owner_local, is_mut=True))
-						self._local_types[owner_ptr] = self._type_table.ensure_ref_mut(owner_ty)
-						field_ptr = self.b.new_temp()
-						self.b.emit(M.AddrOfField(dest=field_ptr, base_ptr=owner_ptr, struct_ty=owner_ty, field_index=field_idx, field_ty=field_ty, is_mut=True))
-						self._local_types[field_ptr] = self._type_table.ensure_ref_mut(field_ty)
-						zero_val = self.b.new_temp()
-						self.b.emit(M.ZeroValue(dest=zero_val, ty=field_ty))
-						self._local_types[zero_val] = field_ty
-						self.b.emit(M.StoreRef(ptr=field_ptr, value=zero_val, inner_ty=field_ty))
 
 		# Optional hidden local for the match result when used as a value.
 		result_local: str | None = None
@@ -4036,11 +4000,24 @@ class HIRToMIR:
 		self.b.emit(M.BinaryOpInstr(dest=dest, op=expr.op, left=left, right=right, signed=op_signed))
 		return dest
 
+	def _is_field_chain_of_owned_binding(self, expr: H.HField) -> bool:
+		"""True for `h.res` / `o.h.res` when no step of the chain is a reference."""
+		cur: H.HExpr = expr
+		while isinstance(cur, H.HField):
+			cur = cur.subject
+			ty = self._infer_expr_type(cur)
+			if ty is None or self._type_table.get(ty).kind is TypeKind.REF:
+				return False
+		return isinstance(cur, H.HVar)
+
 	def _visit_expr_HField(self, expr: H.HField) -> M.ValueId:
 		if self._lambda_capture_slots is not None:
 			key = self._capture_key_for_expr(expr)
 			if key is not None and key in self._lambda_capture_slots:
-				return self._load_capture_from_env(self._lambda_capture_slots[key])
+				view = self._load_capture_from_env(self._lambda_capture_slots[key])
+				if view in self._ref_field_temps and self._is_field_chain_of_owned_binding(expr):
+					self._owned_field_views.add(view)
+				return view
 		# Field projection through array indexing on a non-Copy element:
 		# entries[i].name should borrow the element, not copy it.
 		# Emit AddrOfArrayElem + StructGetField instead of copying the whole element.
@@ -4096,6 +4073,8 @@ class HIRToMIR:
 							# the live element (heap String double-free — the
 							# nested-struct-array case).  Routed through the
 							# central alias-marking contract.
+							if not is_ref and arr_val not in self._ref_field_temps:
+								self._owned_field_views.add(dest)
 							return self._mark_ref_alias_if_non_bitcopy(dest, field_ty)
 		subject = self.lower_expr(expr.subject)
 		subj_ty = self._infer_expr_type(expr.subject)
@@ -4296,6 +4275,8 @@ class HIRToMIR:
 					subject_is_alias = True
 			if subject_is_alias:
 				self._mark_ref_alias_if_non_bitcopy(dest, field_ty)
+				if not loaded_from_ref and (subject not in self._ref_field_temps or subject in self._owned_field_views or isinstance(expr.subject, H.HVar)):
+					self._owned_field_views.add(dest)
 		return dest
 
 	def _visit_expr_HIndex(self, expr: H.HIndex) -> M.ValueId:

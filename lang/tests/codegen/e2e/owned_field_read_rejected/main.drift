@@ -1,0 +1,15 @@
+// `val a = h.res` used to copy the field: one Res was constructed and `destroy` ran twice (this program exited 42).
+module main;
+import std.core as core;
+
+pub struct Res { pub n: Int, pub xs: Array<Int> }
+implement core.Destructible for Res {
+	pub fn destroy(self: Res) nothrow -> Void { }
+}
+pub struct Holder { pub res: Res }
+
+pub fn main() nothrow -> Int {
+	val h = Holder(res = Res(n = 42, xs = [1]));
+	val a = h.res;
+	return a.n;
+}

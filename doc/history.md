@@ -1,6 +1,6 @@
 # Drift development history
 
-## 2026-12-24 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; ABI 23)
+## 2026-12-24 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; ABI 23)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`
 and `JsonNode.clone_deep` / `JsonHandle.clone_deep` recursed once per nesting
@@ -79,6 +79,66 @@ file-descriptor wrapper has exactly this shape.  It is now rejected as §1.3 and
 Rebuild packages with 0.40.0: a package built earlier carries the derived
 `ConstShare` impl of its `Destructible` types.  No runtime boundary changed, so
 `DRIFT_RT_ABI_VERSION` stays 23.
+
+### A non-Copy field is never copied out of an owned value
+
+**LANGUAGE_BUG: `val a = h.res` copied a non-Copy field.**  For an owned `h` the
+checker let the read through and lowering copied the field, while `h` still
+destroyed its own.  A field with a destructor was destroyed twice; an
+`Array<T>` field was duplicated silently.  A by-value read of a non-Copy field of
+an owned value is now rejected (`E_OWNED_FIELD_COPY`), as `val a = r.res` through a
+reference `r` already was: `cannot copy field 'h.res': type 'Res' is not Copy (borrow it with
+&h.res, move the whole struct, or take the field with
+std.mem.replace(h.res, <new value>))`.
+
+- Every by-value position is covered: `val` / `var`, assignment, `return`, array
+  literal, ternary branch, match-arm result, the statement `h.res;`, call, method
+  and constructor arguments, by-value receivers, the element given to
+  `Array.push` / `insert` / `set`, and the new value of `mem.replace`.  It holds
+  for nested fields, a field of an array element and a field of a temporary
+  (`make().res`), inside immediate, boxed and stored lambdas, inside any other
+  expression (a projection, `try`, an f-string), and in each instantiation of a
+  generic function.  The ternary, match-arm, statement and `mem.replace` forms
+  freed the heap twice before.
+- An argument or receiver that names a field was already rejected in plain
+  statements, with `move of a projected place is not supported in v1` from the
+  borrow checker.  It is now reported as `E_OWNED_FIELD_COPY` by the type checker.
+  Inside a lambda body or a nested expression it used to be copied.
+- `match h.opt` on a non-Copy field is rejected as well: use `match &h.opt`.  It
+  used to clear the field, so a later read of `h.opt` saw an empty value; one
+  level deeper (`o.h.opt`) it copied and destroyed twice.
+- `for x in h.items` and `for x in &h.items` borrow the field in place, as `for x in v`
+  does on a local.  They used to iterate over a copy, and were rejected when `h`
+  was itself a reference.  A Copy or ConstShare field that is iterable by value is
+  still duplicated for the loop.  Looping over such a Copy value inside a lambda
+  body aborted the compiler; it works now.
+- A `match` on a field whose type is `Copy` but carries a `String` copies it.  It
+  cleared the field, and a second match aborted the process.
+- The `throw_self` the compiler writes for a `pub error` is now `throw self;`.  It
+  rebuilt the error from copies of its fields, so `Result.or_throw()` on an error
+  with a non-Copy field aborted.
+- Lowering no longer copies in these places; it asserts that no such read reaches
+  it.  Copy fields (numbers, `String`, declared `Copy` types) read as before.
+- Pinned by `lang/tests/driver/test_owned_field_read_not_copied.py` and the e2e
+  cases `owned_field_read_rejected`, `owned_field_read_destroyed_once` and
+  `for_in_field_borrows_in_place`.
+
+**Migration.**  Per site:
+- only reading it: borrow, `val a = &h.res;`, `match &h.opt { ... }`; a loop
+  `for x in h.items` needs no change;
+- taking the field, `h` stays usable: `var h`, then
+  `val a = mem.replace(h.res, <new value>);` (bind an empty array first, `val none:
+  Array<T> = [];`, because a bare `[]` there has no element type);
+- `h` is not used afterwards: pass or move the whole struct (`move h`);
+- both sides need the value: share one owner through `core.Arc<T>`, or give the
+  type an explicit copying method;
+- a field of a temporary: bind the temporary first (`var t = make();`).
+
+A binding that becomes a reference may need `*a` where the value was used, and a
+loop over `h.items` that changes `h.items` in its body now stops with the
+iterator-invalidation assertion, because it no longer runs over a private copy.
+Rebuild packages with 0.40.0: one built earlier can carry such reads, including
+the old `throw_self`.  No runtime boundary changed, so `DRIFT_RT_ABI_VERSION` stays 23.
 
 ## 2026-12-23 (0.39.0: the toolchain moves to CPython 3.15; Python floor 3.15 enforced by `just venv`, `just deps-check` and the deploy)
 

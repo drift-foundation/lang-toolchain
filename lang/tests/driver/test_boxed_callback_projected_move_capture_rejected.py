@@ -377,11 +377,13 @@ def _compile(tmp_path: Path, source: str, name: str = "test_bin", *, sanitize: s
 def test_implicit_projected_move_capture_into_boxed_callback_rejected(tmp_path: Path) -> None:
 	"""A struct field passed by value into a callee inside a boxed-callback
 	lambda, with no explicit `captures(...)`, must fail to compile — not
-	silently miscompile into a use-after-free."""
+	silently miscompile into a use-after-free.  The type checker rejects the
+	by-value field read (0.40.0) before capture discovery rejects the
+	projected move capture, and points at the supported `std.mem.replace`."""
 	res = _compile(tmp_path, _IMPLICIT_PROJECTED_MOVE_SOURCE)
 	assert res.returncode != 0, "expected a compile error, but it compiled successfully"
-	assert "lambda move captures of projections are not supported yet" in res.stderr, (
-		f"expected the projected-move-capture rejection diagnostic, got:\n{res.stderr[-1000:]}"
+	assert "cannot copy field 'execute' out of an owned struct" in res.stderr and "std.mem.replace" in res.stderr, (
+		f"expected the by-value field read rejection, got:\n{res.stderr[-1000:]}"
 	)
 
 

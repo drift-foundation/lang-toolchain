@@ -55,7 +55,7 @@ pub fn main() nothrow -> Int {
 	}
 
 	// b.x must now be None (slot was tombstoned + replaced).
-	match b.x {
+	match &b.x {
 		Some(r) => {
 			cons.eprintln("FAIL: slot should be None after replace");
 			return 3;

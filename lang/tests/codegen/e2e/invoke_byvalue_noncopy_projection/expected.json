@@ -2,8 +2,8 @@
   "description": "e2e: indirect invoke by-value non-Copy projection",
   "diagnostics": [
     {
-      "message_contains": "move of a projected place is not supported in v1; move a local/param or use swap/replace",
-      "phase": "borrowcheck"
+      "message_contains": "cannot copy field 'w.p': type 'Payload' is not Copy (borrow it with &w.p, move the whole struct, or take the field with std.mem.replace(w.p, <new value>))",
+      "phase": "typecheck"
     }
   ],
   "exit_code": 1
