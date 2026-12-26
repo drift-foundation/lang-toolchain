@@ -544,6 +544,65 @@ a value twice.  Per site:
 No in-tree Drift source needed a change.  No runtime boundary or package format changed,
 so `DRIFT_RT_ABI_VERSION` stays 23.
 
+### An escaping callback cannot capture a value that holds a reference
+
+**LANGUAGE_BUG: a returned or spawned callback captured a variant, nested struct or array
+that held a `&T`, and read a dead frame.**
+`val m: MaybeRef<&Handle> = MaybeRef::Yes(&h); return core.callback0(| | captures(copy m) nothrow => { .. });`
+compiled, and the callback read `h` after `make` had returned.  The same program with a
+plain `&Handle` or an `Optional<&Handle>` capture was rejected.  The capture checks asked
+"is this a reference?" with a test that saw one level: `&T` and `Optional<&T>` only.
+
+- One test now: `TypeTable.contains_ref(ty)`.  It answers YES when a `&T` / `&mut T` is
+  reachable through struct fields, variant arm fields, type arguments (`Arc<Optional<&T>>`
+  keeps its payload behind a raw pointer, so no field shows it), array elements or a
+  forward-declared name.  A raw pointer and a function type answer NO.  A type variable and
+  an interface answer UNKNOWN, a third answer of its own (`ContainsRef`): the value behind
+  them cannot be inspected.  Answers are cached; a recursive type terminates.
+- Both capture checks use it: the boxed-callback escape check
+  (`lambda_validate.py::_check_boxed_capture_escapes`, `E_ESCAPE_REF_CAPTURE`) and the
+  borrow checker's bound on a lambda that captures by move or copy
+  (`_capture_holds_reference`, which caps the lambda at LOCAL, so `E_ESCAPE_THREAD` and the
+  other escape-level errors apply).  Only YES counts.  UNKNOWN is not rejected: rejecting it
+  would reject every callback that captures another callback.
+- Rejected now, when the callback is returned, stored, moved away or passed to
+  `conc.spawn`: a capture of a user variant with a `&T` arm (also an arm with several
+  fields), a struct that holds such a struct or an `Optional<&T>` field,
+  `Optional<struct{&T}>`, `Array<&T>`, and a generic type with a reference type argument.
+- Unchanged: a callback that stays where it was made (called in place, bound and only
+  called, or passed to a parameter proven not to retain it) may capture such a value.  A
+  struct with a direct `&T` field is still rejected in every callback, local ones included,
+  by the older type-checker rule ("lambda capturing borrowed aggregate cannot escape ...").
+- Message: for a captured value that is not itself a reference, the diagnostic says
+  "boxed callback captures a value that holds a reference and escapes its defining scope".
+  This includes `Optional<&T>`, which read "captures a reference value" before.  A plain
+  `&T` capture keeps its text.  The code is `E_ESCAPE_REF_CAPTURE` in both cases.
+- The unused `TypeTable._contains_kind` is gone; the two shallow tests in the capture
+  checks are replaced.  The return and store checks are not changed here.
+- Pinned by `lang/tests/core/test_type_table_contains_ref.py`,
+  `lang/tests/driver/test_ref_containing_capture_escape.py` (rejected shapes with message
+  and span, the shapes that were already rejected, compile-and-run of the accepted ones),
+  `lang/tests/borrow_checker/test_ref_containing_capture_escape_level.py` and the e2e case
+  `callback_variant_ref_capture_rejected`.
+
+**Not covered yet.**
+- A value with a reference inside that is *returned* or *stored* in a longer-lived place
+  (`fn make() -> Optional<&Handle> { val h = ..; return Optional::Some(&h); }`) still
+  compiles.  That needs an origin analysis, not a type test, and is separate work.
+- A reference hidden behind an interface value (`val s: Speaker = move view;` captured by a
+  returned callback) is not seen: `contains_ref` answers UNKNOWN for it.
+- A generic function that captures a `T` in a callback it returns is checked once, with `T`
+  unknown, and not again per instantiation: `keep<type &Handle>(r)` compiles.  This was so
+  before, for a plain `&T` as well.
+
+**Migration.**  Code that is now rejected handed out a callback holding a pointer into a
+frame that was about to end.  Per site: capture the owned value instead of a view of it
+(`captures(move h)`, or a clone), pass the reference to the callback as a call argument, or
+keep the callback where the referent lives and only call it there.
+
+No in-tree Drift source needed a change.  No runtime boundary or package format changed, so
+`DRIFT_RT_ABI_VERSION` stays 23.
+
 ## 2026-12-23 (0.39.0: the toolchain moves to CPython 3.15; Python floor 3.15 enforced by `just venv`, `just deps-check` and the deploy)
 
 **Python.**  The toolchain is built, tested and deployed on CPython 3.15

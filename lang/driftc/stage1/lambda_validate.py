@@ -75,31 +75,21 @@ def validate_lambdas_non_retaining(
 
 	match_consumes = match_consumes_capture(binding_types, type_table) if binding_types is not None and type_table is not None else None
 
-	def _is_ref_valued_type(ty) -> bool:
-		"""True for `&T` / `&mut T` and `Optional<&T>` / `Optional<&mut T>`."""
-		if ty is None or type_table is None:
-			return False
-		from lang.driftc.core.types_core import TypeKind as _TK
-		td = type_table.get(ty)
-		if td.kind is _TK.REF:
-			return True
-		inst = type_table.get_variant_instance(ty)
-		if inst is None:
-			return False
-		optional_base = type_table.get_variant_base(module_id="lang.core", name="Optional")
-		if optional_base is None or inst.base_id != optional_base or len(inst.type_args) != 1:
-			return False
-		return type_table.get(inst.type_args[0]).kind is _TK.REF
-
 	def _unsafe_boxed_capture(lam: H.HLambda) -> tuple[str, str] | None:
 		"""If `lam` is a boxed callback whose env would hold a raw pointer
 		into the enclosing frame, return (code, message); else None.
 
 		Two hazard classes (both make the closure's env carry a pointer whose
 		referent's liveness nothing ties to the closure):
-		- a MOVE/COPY capture whose captured VALUE is `&T`/`&mut T`/`Optional<&T>`
-		  (implicit read of a ref-typed binding, or explicit `captures(copy
-		  ref)` — `&T` is Copy so the plain Copy check passes it);
+		- a MOVE/COPY capture whose captured VALUE is a reference or holds one
+		  anywhere inside it (`TypeTable.contains_ref` answers YES: `&T`,
+		  `Optional<&T>`, a variant arm, a nested struct field, a type argument,
+		  an array element). This covers an implicit read of such a binding and
+		  an explicit `captures(copy x)` — `&T` is Copy so the plain Copy check
+		  passes it. A value for which `contains_ref` answers UNKNOWN (an
+		  interface value, a type variable) is not a hazard by this test:
+		  rejecting on UNKNOWN would reject every callback that captures
+		  another callback;
 		- a REF/REF_MUT-KIND capture (e.g. an implicit borrow from a `&self`
 		  method call like `x.clone()` on a captured local, which classifies
 		  the capture REF ahead of the boxed MOVE default) — the env stores
@@ -109,6 +99,7 @@ def validate_lambdas_non_retaining(
 			return None
 		if not getattr(lam, "capture_as_move", False):
 			return None
+		from lang.driftc.core.types_core import ContainsRef as _ContainsRef, TypeKind as _TK
 		from lang.driftc.stage1 import closures as _C
 		caps = lam.captures or discover_captures(lam, is_copy_projected_field=is_copy_projected_field, match_consumes=match_consumes).captures
 		# EXPLICIT `captures(&x)` / `captures(ref_mut x)` clauses already have
@@ -143,10 +134,11 @@ def validate_lambdas_non_retaining(
 				ty = resolve_projected_capture_type(cap.key, binding_types, type_table)
 			else:
 				ty = binding_types.get(int(cap.key.root_local))
-			if _is_ref_valued_type(ty):
+			if ty is not None and type_table.contains_ref(ty) is _ContainsRef.YES:
+				captured = "a reference value" if type_table.get(ty).kind is _TK.REF else "a value that holds a reference"
 				return (
 					"E_ESCAPE_REF_CAPTURE",
-					"boxed callback captures a reference value and escapes its defining "
+					f"boxed callback captures {captured} and escapes its defining "
 					"scope; the closure would carry the raw pointer past the frame that "
 					"supplied it. Capture the owned value instead, pass the reference as a "
 					"call argument, or keep the callback local (only call it, do not "

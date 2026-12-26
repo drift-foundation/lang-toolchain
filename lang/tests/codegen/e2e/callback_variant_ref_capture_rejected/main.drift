@@ -1,0 +1,22 @@
+module main;
+
+// A returned boxed callback captures a user variant that holds `&Handle`.
+// The referent lives in `make`'s frame, so the callback would read a dead
+// slot when called. Rejected like a plain `&T` capture.
+import std.core as core;
+
+pub struct Handle { pub tag: Int }
+
+pub variant MaybeRef<T> { Yes(value: T), No }
+
+fn make() nothrow -> core.Callback0<Int> {
+	val h = Handle(tag = 42);
+	val m: MaybeRef<&Handle> = MaybeRef::Yes(&h);
+	return core.callback0(| | captures(copy m) nothrow => { match m { Yes(p) => { return p.tag; }, No => { return 1; } } });
+}
+
+pub fn main() nothrow -> Int {
+	val cb = make();
+	if cb.call() == 42 { return 42; }
+	return 7;
+}

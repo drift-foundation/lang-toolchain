@@ -1,0 +1,12 @@
+{
+  "description": "e2e: an escaping boxed callback may not capture a variant that holds a reference",
+  "diagnostics": [
+    {
+      "message_contains": "boxed callback captures a value that holds a reference and escapes its defining scope",
+      "phase": "typecheck",
+      "line": 15,
+      "column": 37
+    }
+  ],
+  "exit_code": 1
+}

@@ -50,7 +50,7 @@ from lang.driftc.borrow_checker import (
 from lang.driftc.core.diagnostics import Diagnostic
 from lang.driftc.core.function_id import FunctionId
 from lang.driftc.core.span import Span
-from lang.driftc.core.types_core import TypeKind, TypeTable, TypeId
+from lang.driftc.core.types_core import ContainsRef, TypeKind, TypeTable, TypeId
 from lang.driftc.checker import FnSignature, user_facing_binding_name
 from lang.driftc.method_registry import CallableDecl
 from lang.driftc.method_resolver import MethodResolution, SelfMode
@@ -550,36 +550,40 @@ class BorrowChecker:
 				ids.add(int(cap.key.root_local))
 		return ids
 
-	def _has_ref_valued_move_or_copy_capture(self, lam: H.HLambda) -> bool:
-		"""True if any MOVE/COPY capture stores a reference VALUE into the env.
+	def _capture_holds_reference(self, cap: C.HCapture) -> bool:
+		"""True if a MOVE/COPY capture puts a reference into the closure env.
 
-		A MOVE/COPY capture whose captured value is itself `&T` / `&mut T` /
-		`Optional<&T>` copies the raw borrow-pointer into the closure env. The
-		loan-based escape computation cannot see it: it tracks only REF/REF_MUT
-		captures, and a `&T` PARAM carries no loan in this function's flow
-		state at all (the borrow happened in the caller). Without a bound, the
-		env carries a pointer whose referent's liveness nothing ties to the
-		closure — a use-after-scope once the closure escapes the frame that
-		supplied the reference.
+		The captured value is judged by its type with `TypeTable.contains_ref`:
+		a reference itself, or a value that holds one anywhere inside it (a
+		variant arm, a nested struct field, a type argument, an array element).
+		A projected capture is judged by the projected FIELD's type (a `&T`
+		field is bitcopy, so it passes the Copy-projected gate). UNKNOWN (an
+		interface value, a type variable) does not count: bounding on it would
+		bound every lambda that captures a callback.
 		"""
-		for cap in lam.captures or []:
-			if cap.kind not in (C.HCaptureKind.MOVE, C.HCaptureKind.COPY):
-				continue
-			if cap.key.proj:
-				# Projected capture: judge the projected FIELD's type (a `&T`
-				# field is bitcopy, so it passes the Copy-projected gate).
-				place = self._place_from_capture_key(cap.key)
-				ty = self._type_of_place(place) if place is not None else None
-				if ty is None:
-					continue
-				td = self.type_table.get(ty)
-				if td.kind is TypeKind.REF:
-					return True
-				if self._is_optional_ref_type(ty, is_mut=True) or self._is_optional_ref_type(ty, is_mut=False):
-					return True
-			elif self._is_ref_binding_id(int(cap.key.root_local)):
+		if cap.kind not in (C.HCaptureKind.MOVE, C.HCaptureKind.COPY):
+			return False
+		if cap.key.proj:
+			place = self._place_from_capture_key(cap.key)
+			ty = self._type_of_place(place) if place is not None else None
+		else:
+			if self._is_ref_binding_id(int(cap.key.root_local)):
 				return True
-		return False
+			ty = self.binding_types.get(int(cap.key.root_local)) if self.binding_types is not None else None
+		return ty is not None and self.type_table.contains_ref(ty) is ContainsRef.YES
+
+	def _has_ref_valued_move_or_copy_capture(self, lam: H.HLambda) -> bool:
+		"""True if any MOVE/COPY capture stores a reference into the env.
+
+		Such a capture copies the raw borrow-pointer (or a value carrying it)
+		into the closure env. The loan-based escape computation cannot see it:
+		it tracks only REF/REF_MUT captures, and a `&T` PARAM carries no loan in
+		this function's flow state at all (the borrow happened in the caller).
+		Without a bound, the env carries a pointer whose referent's liveness
+		nothing ties to the closure — a use-after-scope once the closure escapes
+		the frame that supplied the reference.
+		"""
+		return any(self._capture_holds_reference(cap) for cap in lam.captures or [])
 
 	def _lambda_escape_level(self, lam: H.HLambda, state: _FlowState) -> EscapeLevel:
 		"""Compute the effective escape level of a lambda based on its captured loans."""
@@ -624,9 +628,7 @@ class BorrowChecker:
 				break
 		if not notes and self._has_ref_valued_move_or_copy_capture(lam):
 			for cap in lam.captures or []:
-				if cap.kind not in (C.HCaptureKind.MOVE, C.HCaptureKind.COPY):
-					continue
-				if not cap.key.proj and self._is_ref_binding_id(int(cap.key.root_local)):
+				if self._capture_holds_reference(cap):
 					name = self.binding_names.get(int(cap.key.root_local), "?") if self.binding_names else "?"
 					notes.append(
 						f"captured `{name}` holds a reference value; the closure would carry the raw "

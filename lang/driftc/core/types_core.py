@@ -46,6 +46,28 @@ class TypeKind(Enum):
 	UNKNOWN = auto()
 
 
+class ContainsRef(Enum):
+	"""Answer of `TypeTable.contains_ref`: can a value of the type hold a reference?
+
+	- `YES`: a `&T` / `&mut T` is reachable inside the type.
+	- `NO`: none is, and every part of the type could be inspected.
+	- `UNKNOWN`: no reference is visible, but some part cannot be inspected: a
+	  type variable, an interface value (the erased value behind it may hold
+	  one), or a type that is not defined yet.
+
+	The answer has no truth value on purpose. `if table.contains_ref(ty):` would
+	fold `UNKNOWN` into one of the other two without the caller deciding which,
+	so callers compare with `is ContainsRef.YES` (or `NO` / `UNKNOWN`).
+	"""
+
+	NO = auto()
+	YES = auto()
+	UNKNOWN = auto()
+
+	def __bool__(self) -> bool:
+		raise TypeError("ContainsRef has three answers; compare with `is ContainsRef.YES`, `NO` or `UNKNOWN`")
+
+
 @dataclass(frozen=True)
 class TypeParamId:
 	"""Stable identity for a type parameter within a function/signature."""
@@ -429,6 +451,8 @@ class TypeTable:
 		self._array_base_id: TypeId | None = None
 		# Cache for drop-needs checks.
 		self._needs_drop_cache: dict[TypeId, bool] = {}
+		# Cache for `contains_ref`; see there for what is kept and when it is dropped.
+		self._contains_ref_cache: dict[TypeId, ContainsRef] = {}
 		# Default Destructible query fallback so early instantiations don't error.
 		self.set_destructible_query(lambda _tid: None, allow_fallback=True)
 		# Compile-time constants keyed by their fully-qualified symbol name.
@@ -1702,6 +1726,10 @@ class TypeTable:
 			else:
 				internal_tombstone_ctor = "__drift_internal_tombstone"
 				internal_tombstone_tag = len(arms)
+		if inst_id in self.variant_instances:
+			# Redefinition (e.g. `finalize_variants` rebuilding instances): answers
+			# computed from the old arms are stale.
+			self._contains_ref_cache.clear()
 		self.variant_instances[inst_id] = VariantInstance(
 			base_id=base_id,
 			type_args=list(type_args),
@@ -1842,6 +1870,9 @@ class TypeTable:
 		field_types: list[TypeId],
 	) -> None:
 		"""Create and store a concrete StructInstance for `inst_id`."""
+		if inst_id in self.struct_instances:
+			# Redefinition: answers computed from the old fields are stale.
+			self._contains_ref_cache.clear()
 		self.struct_instances[inst_id] = StructInstance(
 			base_id=base_id,
 			type_args=list(type_args),
@@ -2055,6 +2086,8 @@ class TypeTable:
 			ref_mut=None,
 			field_names=list(td.field_names),
 		)
+		# The struct's fields changed: `contains_ref` answers that went through it are stale.
+		self._contains_ref_cache.clear()
 		schema = self.struct_bases.get(struct_id)
 		if schema is not None and not schema.type_params:
 			inst = self.struct_instances.get(struct_id)
@@ -2537,32 +2570,136 @@ class TypeTable:
 		status = self.copy_status(ty)
 		return bool(status)
 
-	def _contains_kind(self, tid: TypeId, kinds: set[TypeKind], *, seen: set[TypeId]) -> bool:
-		if tid in seen:
-			return False
-		seen.add(tid)
-		td = self.get(tid)
-		if td.kind in kinds:
-			return True
-		if td.kind is TypeKind.STRUCT:
-			inst = self.get_struct_instance(tid)
-			if inst is None:
-				return False
-			return any(self._contains_kind(f, kinds, seen=seen) for f in inst.field_types)
-		if td.kind is TypeKind.VARIANT:
-			inst = self.get_variant_instance(tid)
-			if inst is None:
-				return False
-			for arm in inst.arms:
-				if any(self._contains_kind(f, kinds, seen=seen) for f in arm.field_types):
-					return True
-			return False
-		if td.kind is TypeKind.ARRAY and td.param_types:
-			return self._contains_kind(td.param_types[0], kinds, seen=seen)
-		for child in td.param_types:
-			if self._contains_kind(child, kinds, seen=seen):
-				return True
-		return False
+	def contains_ref(self, ty: TypeId) -> ContainsRef:
+		"""
+		Can a value of type `ty` hold a reference (`&T` / `&mut T`) anywhere inside it?
+
+		This is the one structural test behind "a value of this type may not
+		outlive what it borrows from". It follows everything a value of the type
+		can carry:
+		- struct fields (of the instance; of the declaration when a struct has no
+		  instance),
+		- variant arm fields,
+		- type arguments of structs and variants. A container may keep its payload
+		  behind a raw pointer (`Arc<Optional<&T>>`), where no field shows it,
+		- array elements and the two parts of an FnResult,
+		- the nominal type a forward nominal stands for.
+
+		A raw pointer and a function type answer NO: neither is a borrow, and a
+		function type holds no value of its parameter or result types. A type
+		variable and an interface answer UNKNOWN, see `ContainsRef`. YES wins over
+		UNKNOWN: a struct with a `&T` field and an interface field holds a
+		reference.
+
+		The walk is a reachability search with a visited set, so a recursive type
+		terminates and gets the same answer whichever of its members is asked
+		first. Answers are cached. An answer that depended on a type not fully
+		defined yet (a placeholder field, an unresolved forward nominal, a variant
+		without its instance) is not kept, and the cache is dropped when a struct or
+		variant that already had a definition gets a new one.
+		"""
+		cache = self._contains_ref_cache
+		hit = cache.get(ty)
+		if hit is not None:
+			return hit
+		seen: set[TypeId] = set()
+		stack: list[TypeId] = [ty]
+		found = False
+		unknown = False
+		settled = True
+		while stack:
+			tid = stack.pop()
+			if tid in seen:
+				continue
+			seen.add(tid)
+			hit = cache.get(tid)
+			if hit is ContainsRef.YES:
+				found = True
+				break
+			if hit is ContainsRef.NO:
+				continue
+			if hit is ContainsRef.UNKNOWN:
+				# Cached UNKNOWN: nothing reachable from `tid` is a reference.
+				unknown = True
+				continue
+			td = self.get(tid)
+			kind = td.kind
+			if kind is TypeKind.REF:
+				found = True
+				break
+			if kind in (TypeKind.SCALAR, TypeKind.VOID, TypeKind.ERROR, TypeKind.RAW_PTR, TypeKind.FUNCTION):
+				continue
+			if kind in (TypeKind.TYPEVAR, TypeKind.INTERFACE):
+				unknown = True
+				continue
+			if kind is TypeKind.UNKNOWN:
+				unknown = True
+				settled = False
+				continue
+			if kind is TypeKind.FORWARD_NOMINAL:
+				# Which type the name stands for can change while declarations
+				# are still arriving, so nothing reached through it is kept.
+				settled = False
+				target = self._forward_nominal_target(td)
+				if target is None or target == tid:
+					unknown = True
+				else:
+					stack.append(target)
+				continue
+			if kind is TypeKind.STRUCT:
+				struct_inst = self.struct_instances.get(tid)
+				if struct_inst is not None:
+					stack.extend(struct_inst.field_types)
+					stack.extend(struct_inst.type_args)
+				elif td.field_names is not None:
+					stack.extend(td.param_types)
+				else:
+					unknown = True
+					settled = False
+				continue
+			if kind is TypeKind.VARIANT:
+				variant_inst = self.variant_instances.get(tid)
+				if variant_inst is not None:
+					for arm in variant_inst.arms:
+						stack.extend(arm.field_types)
+					stack.extend(variant_inst.type_args)
+				else:
+					# No arms to look at (a generic base, or instances not built
+					# yet): only the type arguments are visible.
+					unknown = True
+					settled = False
+					stack.extend(td.param_types)
+				continue
+			# ARRAY (element type) and FNRESULT (ok and error types).
+			stack.extend(td.param_types)
+		if found:
+			result = ContainsRef.YES
+		elif unknown:
+			result = ContainsRef.UNKNOWN
+		else:
+			result = ContainsRef.NO
+		if settled:
+			if result is ContainsRef.NO:
+				# Nothing reachable from `ty` is a reference or an unknown part,
+				# so the same holds for every type the walk went through.
+				for tid in seen:
+					cache[tid] = ContainsRef.NO
+			else:
+				cache[ty] = result
+		return result
+
+	def _forward_nominal_target(self, td: TypeDef) -> TypeId | None:
+		"""The declared nominal type a FORWARD_NOMINAL stands for, if there is one."""
+		kinds = (TypeKind.STRUCT, TypeKind.VARIANT, TypeKind.INTERFACE)
+		for kind in kinds:
+			target = self.get_nominal(kind=kind, module_id=td.module_id, name=td.name)
+			if target is not None:
+				return target
+		for kind in kinds:
+			target = self.find_unique_nominal_by_name(kind=kind, name=td.name)
+			if target is not None:
+				return target
+		return None
 
 	def copy_status(self, ty: TypeId) -> bool | None:
 		if not hasattr(self, "_copy_cache_proof"):
