@@ -56,6 +56,8 @@ implement Bag {
 	pub fn fill(self: &mut Bag, n: Int) nothrow -> Int { self.items.push(n); return n; }
 }
 fn mk_bags() nothrow -> Array<Bag> { var a: Array<Bag> = []; a.push(mk_bag()); a.push(mk_bag()); return move a; }
+fn more_bags(bs: &mut Array<Bag>) nothrow -> Int { bs.reserve(100); return 0; }
+fn more(xs: &mut Array<Int>) nothrow -> Int { xs.reserve(100); return 0; }
 """
 
 # Every built-in Array method that mutates, as a statement on `xs`.
@@ -188,6 +190,10 @@ _REJECTED_SHAPES: dict[str, str] = {
 	"receiver_element": "var bs = mk_bags(); return bs[0].count(bs.remove(1).items.len);",
 	"mutable_receiver_element": "var bs = mk_bags(); return bs[0].fill(unsafe { bs.clear(); 1 });",
 	"built_in_receiver_in_element": "var bs = mk_bags(); bs[0].items.push(bs.remove(1).items.len); return bs.len;",
+	"built_in_get_receiver_in_element": "var bs = mk_bags(); return match bs[0].items.get(unsafe { bs.reserve(100); 0 }) { Some(p) => { *p }, None => { 0 } };",
+	"built_in_get_receiver_in_element_call": "var bs = mk_bags(); return match bs[0].items.get(more_bags(bs)) { Some(p) => { *p }, None => { 0 } };",
+	"built_in_get_receiver_in_element_through_reference": "var bs = mk_bags(); val b = &mut bs; return match b[0].items.get(more_bags(b)) { Some(p) => { *p }, None => { 0 } };",
+	"built_in_get_receiver_in_element_stored": "var bs = mk_bags(); val o = bs[0].items.get(more_bags(bs)); return bs.len;",
 	"some_of_borrow": _XS + "var o: Optional<&Int> = Optional::None(); o = Optional::Some(&xs[0]); xs.push(9); " + _READ_O,
 }
 
@@ -279,6 +285,8 @@ _ACCEPTED_SHAPES: dict[str, str] = {
 	"replace_reads_the_array": _XS + "val a = mem.replace(xs[0], xs[1]); val b = mem.replace(xs[0], xs.len); mem.swap(xs[0], xs[1]); return a + b;",
 	"index_reads_the_array": _XS + "xs[xs.len - 1] = xs[xs[1] - 1]; xs[0] = xs.remove(1); xs[0] += xs.remove(1); return xs[read(xs) - xs[0]];",
 	"receiver_element_reads_the_array": "var bs = mk_bags(); val k = bs[0].count(bs.len) + bs[0].count(bs[1].items.len); bs[0].items.push(bs[1].items.len); bs.clear(); return k;",
+	"get_index_changes_the_array": _XS + "var b = mk_bag(); val k = match xs.get(more(xs)) { Some(p) => { *p }, None => { 0 } }; return match b.items.get(b.items.remove(0)) { Some(p) => { *p + k }, None => { k } };",
+	"get_receiver_element_reads_the_array": "var bs = mk_bags(); val k = match bs[0].items.get(bs.len) { Some(p) => { *p }, None => { 0 } }; val n = match bs[0].items.get(bs[1].items.len - 1) { Some(p) => { *p }, None => { 0 } }; bs.clear(); return k + n;",
 	"reading_methods": _XS + "val r = &xs[0]; val a = xs.len() + xs.cap() + xs.capacity(); val d = xs.dup(); val g = xs.range(); val o = xs.get(1); return *r + a + d.len;",
 }
 

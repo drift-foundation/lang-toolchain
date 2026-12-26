@@ -1,0 +1,6 @@
+{
+  "description": "xs.push(xs.remove(0)) moves the first element to the end. The array header was read before the argument ran, so the push wrote back the old length (2 3 3 1).",
+  "exit_code": 3,
+  "stderr": "",
+  "stdout": "2 3 1 \n"
+}

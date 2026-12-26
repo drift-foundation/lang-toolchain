@@ -1,5 +1,42 @@
 # Drift development history
 
+## 2026-12-26 (0.41.0: LANGUAGE_BUG — a built-in array method reads the array after its arguments ran; ABI 23 unchanged)
+
+**LANGUAGE_BUG: `xs.push(xs.remove(0))` lost an update, `xs.push(grow(xs))` freed a buffer twice.**
+The lowering of a built-in `Array` method loaded the array header (length, capacity,
+buffer) first, then evaluated the arguments, then stored a header computed from the
+old one.  An argument that changed the same array was overwritten: `xs.push(xs.remove(0))`
+on `[1, 2, 3]` gave `2 3 3 1` instead of `2 3 1`, and after an argument that reallocated
+the array the method used and freed the old buffer.  No borrow is active in either
+program, so accepting them was right.
+
+- Every argument is now evaluated, left to right, before the header is loaded
+  (`HIRToMIR._lower_array_intrinsic_method`, `lang/driftc/stage2/hir_to_mir.py`).  This
+  holds for all built-in methods that take an argument: `push`, `insert`, `remove`,
+  `swap_remove`, `swap`, `set`, `reserve`, `extend`, `truncate`, `remove_range`, `get`.
+- `xs.insert(i(), v())` evaluated `v()` before `i()`; it now evaluates `i()` first.
+- `xs.get(f());` as a statement did not call `f`; it does now.
+- **Newly rejected:** `bs[0].items.get(grow(bs))`, where the array is inside an element of
+  the array that the argument changes: `cannot take mutable borrow while borrow active on
+  'bs'`.  The address of `bs[0].items` is taken before the argument runs, and the argument
+  may move the elements.  The mutating methods, `bs[0].items.push(grow(bs))`, were already
+  rejected this way.  An argument that only reads `bs` is accepted
+  (`lang/driftc/borrow_checker_pass.py`).
+- Not changed: a method declared `self: &mut T` still rejects an argument that borrows its
+  receiver (`conflicting borrows in the same statement`).
+- Pinned by the e2e cases `array_push_removed_from_same_array`,
+  `array_push_argument_grows_array` and `array_method_argument_changes_array`, and by
+  `lang/tests/driver/test_array_mutator_receiver_loan.py`.
+
+**Migration.**
+- `bs[0].items.get(f(bs))` with an `f` that changes `bs`: compute the index first,
+  `val i = f(bs); bs[0].items.get(i)`.
+- Check `insert` calls whose index and value both have side effects, and `get` calls whose
+  result is unused: see above.
+
+Other code needs no change.  No runtime boundary or package format changed, so
+`DRIFT_RT_ABI_VERSION` stays 23.
+
 ## 2026-12-24 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

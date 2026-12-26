@@ -2472,7 +2472,8 @@ class BorrowChecker:
 				self._hold_operand(state, expr.receiver)
 
 			# The address of a receiver inside an array is taken before the arguments are evaluated: `xs[0].add(xs.remove(1).n)`.
-			by_address = deferred_recv is not None or not params_include_receiver
+			# The built-in `get` (`borrows_receiver`) also reads its array through that address, after the arguments.
+			by_address = deferred_recv is not None or not params_include_receiver or expr.borrows_receiver
 			element = place_from_expr(expr.receiver.subject if isinstance(expr.receiver, H.HBorrow) else expr.receiver, base_lookup=self.base_lookup) if by_address else None
 			held_element = self._hold_place(state, element) if element is not None and any(isinstance(p, IndexProj) for p in element.projections) else set()
 			for idx, arg in enumerate(expr.args):

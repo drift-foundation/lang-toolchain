@@ -1,0 +1,12 @@
+module main;
+
+// The argument of `push` pushes until the same array is reallocated: the push must not touch the old buffer.
+fn grow(xs: &mut Array<Int>) nothrow -> Int { xs.push(7); xs.push(8); xs.push(9); return 10; }
+
+pub fn main() nothrow -> Int {
+	var xs: Array<Int> = [1, 2, 3];
+	xs.push(grow(xs));
+	assert(xs.len == 7, "all four elements were added");
+	assert(xs[3] == 7 and xs[4] == 8 and xs[5] == 9, "the argument's elements are kept");
+	return xs[xs.len - 1];
+}

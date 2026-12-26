@@ -7106,6 +7106,43 @@ class HIRToMIR:
 		if recv_ptr is None:
 			raise AssertionError("array method missing receiver address (checker bug)")
 		elem_ty = array_def.param_types[0]
+		_arr_issues = array_method_arity_issues(name, len(expr.args), span=getattr(expr, "loc", None))
+		if _arr_issues:
+			raise AssertionError(_arr_issues[0].message)
+
+		# Evaluate every argument, left to right, BEFORE loading the array
+		# header.  An argument may itself change the receiver
+		# (`xs.push(xs.remove(0))`, `xs.push(grow(xs))`); a header loaded
+		# earlier would be stale, and the mutating methods write a header
+		# derived from it back over the receiver (lost length, double free
+		# of a reallocated buffer).  Branches below take their operands from
+		# `arg_vals` and must not lower argument expressions themselves.
+		# This also holds when the result is discarded: `xs.get(f());`
+		# still calls `f`.
+		arg_vals: list[M.ValueId] = []
+		for arg_idx, arg in enumerate(expr.args):
+			if name in ("push", "insert", "set") and arg_idx == len(expr.args) - 1:
+				# The element.  Route it through `_lower_call_arg` (not raw
+				# `lower_expr`) so HVar / projection / rvalue all end up at
+				# the SSA ownership state that `_call_arg_yields_owned_temp`
+				# predicts (a raw load double-released the source local: UAF
+				# in om_array_set_diag_entry hvar_local).
+				#
+				# drop_source is only safe when `_lower_call_arg` yields an
+				# OWNED temp (MoveOut for move-classified HVar, or lower_expr
+				# for rvalues).  For COPY-classified HVar (e.g.
+				# `Array<String>.push(local)`) `_lower_call_arg` falls through
+				# to a plain `lower_expr` load -- a borrowed view -- and
+				# dropping it would decrement the source local's refcount,
+				# causing UAF at the next store into that local.  See
+				# drift-net-tls v0.3.14 certification regression.
+				elem_owned = self._call_arg_yields_owned_temp(arg, elem_ty)
+				elem_val = self._lower_call_arg(arg, elem_ty)
+				arg_vals.append(self._ensure_array_elem_copy(elem_val, elem_ty, drop_source=elem_owned))
+			elif name == "extend":
+				arg_vals.append(self.lower_expr(arg))
+			else:
+				arg_vals.append(self.lower_expr(arg, expected_type=self._int_type))
 
 		array_val = self.b.new_temp()
 		self.b.emit(M.LoadRef(dest=array_val, ptr=recv_ptr, inner_ty=array_ty))
@@ -7165,10 +7202,7 @@ class HIRToMIR:
 		if name == "get":
 			if not want_value:
 				return True, None
-			_arr_issues = array_method_arity_issues("get", len(expr.args), span=getattr(expr, "loc", None))
-			if _arr_issues:
-				raise AssertionError(_arr_issues[0].message)
-			idx_val = self.lower_expr(expr.args[0], expected_type=self._int_type)
+			idx_val = arg_vals[0]
 			len_val = self.b.new_temp()
 			self.b.emit(M.ArrayLen(dest=len_val, array=array_val))
 			zero = self._const_int(0)
@@ -7239,10 +7273,7 @@ class HIRToMIR:
 		if name == "ref_at":
 			if not want_value:
 				return True, None
-			_arr_issues = array_method_arity_issues("ref_at", len(expr.args), span=getattr(expr, "loc", None))
-			if _arr_issues:
-				raise AssertionError(_arr_issues[0].message)
-			idx_val = self.lower_expr(expr.args[0], expected_type=self._int_type)
+			idx_val = arg_vals[0]
 			ptr = self.b.new_temp()
 			self.b.emit(
 				M.AddrOfArrayElem(
@@ -7257,9 +7288,6 @@ class HIRToMIR:
 			return True, ptr
 
 		if name == "pop":
-			_arr_issues = array_method_arity_issues("pop", len(expr.args), span=getattr(expr, "loc", None))
-			if _arr_issues:
-				raise AssertionError(_arr_issues[0].message)
 			# `pop` MUTATES the array: when the returned Optional<T> is
 			# DISCARDED (`a.pop();` in statement position, want_value=
 			# False) the element MUST still be removed.  Pre-0.33.38 this
@@ -7481,20 +7509,7 @@ class HIRToMIR:
 			return out, grew
 
 		if name in ("push", "insert"):
-			_arr_issues = array_method_arity_issues(name, len(expr.args), span=getattr(expr, "loc", None))
-			if _arr_issues:
-				raise AssertionError(_arr_issues[0].message)
-			val_arg = expr.args[-1]
-			val_owned = self._call_arg_yields_owned_temp(val_arg, elem_ty)
-			val = self._lower_call_arg(val_arg, elem_ty)
-			# drop_source is only safe when `_lower_call_arg` yields an OWNED
-			# temp (MoveOut for move-classified HVar, or lower_expr for
-			# rvalues).  For COPY-classified HVar (e.g. `Array<String>.push(local)`)
-			# `_lower_call_arg` falls through to a plain `lower_expr` load —
-			# a borrowed view — and dropping it would decrement the source
-			# local's refcount, causing UAF at the next store into that
-			# local.  See drift-net-tls v0.3.14 certification regression.
-			val = self._ensure_array_elem_copy(val, elem_ty, drop_source=val_owned)
+			val = arg_vals[-1]
 			len_val = self.b.new_temp()
 			self.b.emit(M.ArrayLen(dest=len_val, array=array_val))
 			cap_val = self.b.new_temp()
@@ -7513,7 +7528,7 @@ class HIRToMIR:
 				self.b.emit(M.StoreRef(ptr=recv_ptr, value=new_arr_gen, inner_ty=array_ty))
 				return True, None
 			# insert
-			idx_val = self.lower_expr(expr.args[0], expected_type=self._int_type)
+			idx_val = arg_vals[0]
 			eq_len = self.b.new_temp()
 			self.b.emit(M.BinaryOpInstr(dest=eq_len, op=H.BinaryOp.EQ, left=idx_val, right=len_val))
 			push_block = self.b.new_block("array_insert_push")
@@ -7586,16 +7601,13 @@ class HIRToMIR:
 			return True, None
 
 		if name in ("remove", "swap_remove"):
-			_arr_issues = array_method_arity_issues(name, len(expr.args), span=getattr(expr, "loc", None))
-			if _arr_issues:
-				raise AssertionError(_arr_issues[0].message)
 			# `remove`/`swap_remove` MUTATE the array.  The element-shift
 			# / swap and the StoreRef below must run even when the
 			# returned element is DISCARDED (want_value=False) -- the
 			# pre-0.33.38 `if not want_value: return True, None` was a
 			# silent no-op (same CORE_BUG class as `pop`).  On discard the
 			# moved-out element is dropped at the end instead of returned.
-			idx_val = self.lower_expr(expr.args[0], expected_type=self._int_type)
+			idx_val = arg_vals[0]
 			len_val = self.b.new_temp()
 			self.b.emit(M.ArrayLen(dest=len_val, array=array_val))
 			next_gen = _next_gen(array_val)
@@ -7666,11 +7678,8 @@ class HIRToMIR:
 			return True, val
 
 		if name == "swap":
-			_arr_issues = array_method_arity_issues("swap", len(expr.args), span=getattr(expr, "loc", None))
-			if _arr_issues:
-				raise AssertionError(_arr_issues[0].message)
-			idx_a = self.lower_expr(expr.args[0], expected_type=self._int_type)
-			idx_b = self.lower_expr(expr.args[1], expected_type=self._int_type)
+			idx_a = arg_vals[0]
+			idx_b = arg_vals[1]
 			# Bounds-check both indices.
 			tmp_a = self.b.new_temp()
 			self.b.emit(
@@ -7715,30 +7724,12 @@ class HIRToMIR:
 			return True, None
 
 		if name == "set":
-			_arr_issues = array_method_arity_issues("set", len(expr.args), span=getattr(expr, "loc", None))
-			if _arr_issues:
-				raise AssertionError(_arr_issues[0].message)
-			idx_val = self.lower_expr(expr.args[0], expected_type=self._int_type)
-			# Same ownership reasoning AND the same lowering machinery
-			# as push/insert: route the value through `_lower_call_arg`
-			# (not raw `lower_expr`) so HVar / projection / rvalue all
-			# end up at the SSA ownership state that
-			# `_call_arg_yields_owned_temp` predicts.  Pre-fix `set`
-			# called `lower_expr` directly, which produced a different
-			# ownership state for move-classified HVars — combined with
-			# `drop_source=True` from the helper, that double-released
-			# the source local on scope drop (UAF in
-			# om_array_set_diag_entry hvar_local scenario).
-			val_owned = self._call_arg_yields_owned_temp(expr.args[1], elem_ty)
-			val = self._lower_call_arg(expr.args[1], elem_ty)
-			val = self._ensure_array_elem_copy(val, elem_ty, drop_source=val_owned)
+			idx_val = arg_vals[0]
+			val = arg_vals[1]
 			self.b.emit(M.ArrayIndexStore(elem_ty=elem_ty, array=array_val, index=idx_val, value=val))
 			return True, None
 
 		if name in ("clear", "reserve", "shrink_to_fit"):
-			_arr_issues = array_method_arity_issues(name, len(expr.args), span=getattr(expr, "loc", None))
-			if _arr_issues:
-				raise AssertionError(_arr_issues[0].message)
 			if name == "clear":
 				len_val = self.b.new_temp()
 				self.b.emit(M.ArrayLen(dest=len_val, array=array_val))
@@ -7776,7 +7767,7 @@ class HIRToMIR:
 
 			if name == "reserve":
 				# reserve(n) = ensure total capacity >= n (no-op if cap already >= n)
-				requested_cap = self.lower_expr(expr.args[0], expected_type=self._int_type)
+				requested_cap = arg_vals[0]
 				cap_val = self.b.new_temp()
 				self.b.emit(M.ArrayCap(dest=cap_val, array=array_val))
 				already_ok = self.b.new_temp()
@@ -7841,10 +7832,7 @@ class HIRToMIR:
 
 		if name == "extend":
 			# Copy-only bulk append: extend(src: &Array<T>)
-			_arr_issues = array_method_arity_issues("extend", len(expr.args), span=getattr(expr, "loc", None))
-			if _arr_issues:
-				raise AssertionError(_arr_issues[0].message)
-			src_val = self.lower_expr(expr.args[0])
+			src_val = arg_vals[0]
 			src_len = self.b.new_temp()
 			self.b.emit(M.ArrayLen(dest=src_len, array=src_val))
 			zero = self._const_int(0)
@@ -7918,10 +7906,7 @@ class HIRToMIR:
 			return True, None
 
 		if name == "truncate":
-			_arr_issues = array_method_arity_issues("truncate", len(expr.args), span=getattr(expr, "loc", None))
-			if _arr_issues:
-				raise AssertionError(_arr_issues[0].message)
-			new_len_arg = self.lower_expr(expr.args[0], expected_type=self._int_type)
+			new_len_arg = arg_vals[0]
 			len_val = self.b.new_temp()
 			self.b.emit(M.ArrayLen(dest=len_val, array=array_val))
 			next_gen = _next_gen(array_val)
@@ -8003,12 +7988,9 @@ class HIRToMIR:
 			return True, None
 
 		if name == "remove_range":
-			_arr_issues = array_method_arity_issues("remove_range", len(expr.args), span=getattr(expr, "loc", None))
-			if _arr_issues:
-				raise AssertionError(_arr_issues[0].message)
-			start_val = self.lower_expr(expr.args[0], expected_type=self._int_type)
+			start_val = arg_vals[0]
 			self._local_types[start_val] = self._int_type
-			end_val = self.lower_expr(expr.args[1], expected_type=self._int_type)
+			end_val = arg_vals[1]
 			self._local_types[end_val] = self._int_type
 			len_val = self.b.new_temp()
 			self.b.emit(M.ArrayLen(dest=len_val, array=array_val))

@@ -1,0 +1,6 @@
+{
+  "description": "Every built-in Array method that takes an argument, with an argument that grows (reallocates) or shrinks the same array: the method works on the array as its arguments left it, arguments run left to right (insert evaluated its value before its index) and also when the result of get is not used.",
+  "exit_code": 0,
+  "stderr": "",
+  "stdout": "push: 44 | 0 1 2 138 139 7\ninsert index: 44 | 0 5 1 137 138 139\ninsert value: 44 | 0 7 1 137 138 139\nremove 0: 42 | 1 2 100 137 138 139\nswap_remove 0: 42 | 139 1 2 136 137 138\nswap: 43 | 139 1 2 137 138 0\nset index: 43 | 5 1 2 137 138 139\nset value: 43 | 0 1 2 137 138 7\nreserve: 43 | 0 1 2 137 138 139\nextend: 44 | 0 1 2 138 139 7\ntruncate: 42 | 0 1 2 136 137 138\nremove_range: 3 | 0 138 139\nget 139\npush: 2 | 0 8\ninsert: 2 | 5 0\nremove 0: 1 | 1\nswap_remove 0: 1 | 1\nswap: 2 | 1 0\nset: 2 | 0 8\nreserve: 1 | 0\nextend: 3 | 0 8 6\ntruncate: 1 | 0\nremove_range: 1 | 1\nget none\nthrough ref: 3 | 1 0 2\nthrough field: 44 | 1 2 0 138 139 7\nargument 1\nargument 2\nargument 0\nargument 3\nargument 4\norder: 4 | 3 2 1 2\nunused get: 1 | 3\n2 3 1\n2 1 3\ndestroy 2\ndestroy 1\ndestroy 3\nstopped\nthrow: 43 | 0 1 2 137 138 139\n"
+}

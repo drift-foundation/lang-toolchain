@@ -1,0 +1,6 @@
+{
+  "description": "xs.push(grow(xs)), where grow reallocates xs. The array header was read before the argument ran, so the push used and freed the old buffer again (double free).",
+  "exit_code": 10,
+  "stderr": "",
+  "stdout": ""
+}

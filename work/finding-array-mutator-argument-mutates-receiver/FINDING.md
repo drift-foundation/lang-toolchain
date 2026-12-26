@@ -1,6 +1,6 @@
 # Finding: `xs.push(f(xs))` writes back a stale array when the argument mutates `xs`
 
-LANGUAGE_BUG. Found while working on `work/finding-array-mutator-element-borrow` (its parent). Observed on 860e6b9e; the parent's change does not affect it. Repro: `repro.drift` next to this file.
+LANGUAGE_BUG. Found while working on the borrow of array elements across a built-in mutator (0.40.0). Observed on 860e6b9e, and again on 2e6afaa4. Repro: `repro.drift` next to this file.
 
 - **Observed:** `xs.push(xs.remove(0))` on `[1, 2, 3]` gives `2 3 3 1` (expected `2 3 1`); `xs.push(grow(xs))`, where `grow` pushes until the
   array is reallocated, aborts with `free(): double free detected`. No borrow is involved, so the borrow checker accepts it.

@@ -1,0 +1,17 @@
+module main;
+
+import std.console as console;
+
+// The argument of `push` removes an element from the same array: the push must see the array the argument left.
+fn show(xs: &Array<Int>) nothrow -> Void {
+	var s = "";
+	for x in xs { s = s + f"{*x} "; }
+	console.println(s);
+}
+
+pub fn main() nothrow -> Int {
+	var xs: Array<Int> = [1, 2, 3];
+	xs.push(xs.remove(0));
+	show(xs);
+	return xs.len;
+}
