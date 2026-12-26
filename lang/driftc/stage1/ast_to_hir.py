@@ -1035,6 +1035,7 @@ class AstToHIR:
 					args=[_rename_expr(a, mapping) for a in e.args],
 					kwargs=[H.HKwArg(name=kw.name, value=_rename_expr(kw.value, mapping), loc=kw.loc) for kw in e.kwargs],
 					type_args=getattr(e, "type_args", None),
+					origin=e.origin,
 					loc=getattr(e, "loc", Span()),
 				)
 			if isinstance(e, getattr(H, "HInvoke", ())):

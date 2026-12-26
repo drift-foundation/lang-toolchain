@@ -1,0 +1,6 @@
+{
+  "description": "Built-in Array mutators in match arms, loops, arguments, `try` and assertions once the borrows of the array (from `&xs[i]`, `xs.get(i)`, `for x in xs` or through another reference) have ended on every path, including an array moved on the path that leaves a loop.",
+  "exit_code": 0,
+  "stderr": "",
+  "stdout": "a \na b c c a b c c \na b c b a b c b \nc a b c owner \nleaving with c a b \na b c \nkept b\na b c \na b c again a \nb c a odd \nb c a even \nb! a b c b! a b b! a b b! c \nb! \nc c a3-3 a3-3+ \n"
+}

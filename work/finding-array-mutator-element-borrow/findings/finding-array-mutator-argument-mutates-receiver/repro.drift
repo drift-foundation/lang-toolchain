@@ -1,0 +1,12 @@
+module main;
+
+// The argument mutates the receiver.  Expected: 2 3 1, exit 10.  Observed: exit 134, double free.
+fn grow(xs: &mut Array<Int>) nothrow -> Int { xs.push(7); xs.push(8); xs.push(9); return 10; }
+
+pub fn main() nothrow -> Int {
+	var xs: Array<Int> = [1, 2, 3];
+	xs.push(xs.remove(0));
+	assert(xs.len == 3, "xs.push(xs.remove(0)) kept the old length");
+	xs.push(grow(xs));
+	return xs[xs.len - 1];
+}

@@ -741,6 +741,8 @@ class TypedFn:
 	# Lowering needs no transform (both are `ptr` values).
 	ptr_to_ref_coercions: Dict[int, TypeId] = field(default_factory=dict)
 	preseed_type_params: Dict[str, TypeId] = field(default_factory=dict)
+	# Type parameters that the `require` clauses of the function and its impl declare Copy.
+	copy_type_params: frozenset[TypeId] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -4788,6 +4790,12 @@ class TypeChecker:
 						ty_id = self.type_table.ensure_typevar(subj, name=tp_name)
 						key = _normalize_type_key(type_key_from_typeid(self.type_table, ty_id))
 						fn_require_assumed.add((key, trait_key))
+
+		copy_type_params = frozenset(
+			self.type_table.ensure_typevar(subj, name=type_param_names.get(subj))
+			for subj, trait_key in fn_require_assumed
+			if isinstance(subj, TypeParamId) and _is_core_copy_trait_key(trait_key)
+		)
 
 		def _function_ref_candidates(
 			name: str,
@@ -14440,6 +14448,7 @@ class TypeChecker:
 			binding_names=binding_names,
 			binding_mutable=binding_mutable,
 			binding_place_kind=binding_place_kind,
+			copy_type_params=copy_type_params,
 			call_resolutions=dict(call_resolutions),
 			# Callsite-indexed tables are detached PARTITIONED by finalized-
 			# body ownership (`_owned_callsite_ids` above): entries recorded

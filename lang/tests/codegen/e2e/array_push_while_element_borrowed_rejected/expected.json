@@ -1,0 +1,10 @@
+{
+  "description": "Negative: a built-in Array mutator is rejected while an element is borrowed; it used to compile and read freed memory.",
+  "diagnostics": [
+    {
+      "message_contains": "cannot take mutable borrow while borrow active on 'xs'",
+      "phase": "borrowcheck"
+    }
+  ],
+  "exit_code": 1
+}

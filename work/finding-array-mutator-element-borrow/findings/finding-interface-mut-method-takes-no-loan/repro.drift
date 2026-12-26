@@ -1,0 +1,13 @@
+module main;
+
+pub interface Counter { fn bump(self: &mut Self) nothrow -> Int; }
+fn peek(c: &Counter) nothrow -> Int { return 1; }
+
+// Expected: rejected (`c` is borrowed by `r` across `c.bump()`).  Observed: compiles.
+fn f(var c: Counter) nothrow -> Int {
+	val r = &c;
+	val k = c.bump();
+	return peek(r) + k;
+}
+
+pub fn main() nothrow -> Int { return 0; }

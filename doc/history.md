@@ -1,6 +1,6 @@
 # Drift development history
 
-## 2026-12-24 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; ABI 23)
+## 2026-12-24 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`
 and `JsonNode.clone_deep` / `JsonHandle.clone_deep` recursed once per nesting
@@ -206,6 +206,105 @@ example by taking the same lock again after the `if`.  It has to ask for it: mov
 the value in every branch (`core.drop_value(move z)` in an `else`), or give it a
 nested block that ends earlier.  The number of destructor calls is unchanged.  No
 runtime boundary changed, so `DRIFT_RT_ABI_VERSION` stays 23.
+
+### A built-in array mutator needs exclusive access to the array
+
+**LANGUAGE_BUG: `xs.push(9)` with a live `&xs[0]` compiled and read freed memory.**
+A built-in `Array` method has no declaration, and the borrow checker saw its receiver
+as a read.  A mutating one now borrows the receiver `&mut`, like any declared
+`self: &mut ...` method, and is rejected while the array, an element or an enclosing
+struct is borrowed: `cannot take mutable borrow while borrow active on 'xs'`.
+
+- The methods: `push`, `pop`, `insert`, `remove`, `swap_remove`, `swap`, `set`,
+  `clear`, `reserve`, `shrink_to_fit`, `extend`, `truncate`, `remove_range`,
+  `range_mut`.  With a live `&mut` borrow they were already rejected, as `cannot read
+  'xs' while it is mutably borrowed`; the message is now the one above.  `Deque`,
+  `HashMap`, `HashSet`, `TreeMap` and `TreeSet` declare their receivers and were
+  already checked; a `Void` call such as `d.push_back(1)` reported the conflict
+  without a location and now has one.
+- One list says which built-in methods mutate (`ARRAY_MUTATING_METHODS`,
+  `lang/driftc/call_contract.py`).  The type checker marks the call
+  (`HMethodCall.mutates_receiver`); the borrow checker and lambda capture discovery
+  read the mark.
+- `xs.extend(xs)` is rejected: the argument is borrowed while `xs` grows.
+- With `v: &View` and a field `r: &mut Array<Int>`, `v.r.push(1)` is rejected: a shared
+  reference gives no write access.  With `v: View` it is accepted, and now so is a
+  declared method in that place (`v.d.push_back(1)`).
+- A lambda whose body mutates `xs` this way captures `xs` as `&mut`, so calling it
+  while `xs` is borrowed is rejected.  `captures(&xs)` with `xs.push(..)` in the body
+  is rejected as §22.2.2 requires: `capture 'xs' is shared; capture &mut xs to mutate`.
+- `val o = xs.get(0);` borrows `xs` for as long as `o`, or the payload matched out of
+  it, is used: `get` is borrowed element access like `&xs[i]` (§12.2.1).  Matching an
+  `Optional<&mut T>` result directly, `match m.get_mut(k) { Some(v) => ... }`, borrows
+  the container while `v` is used, as binding the result already did.
+- `for x in xs` borrows `xs` while the loop variable, or a reference taken from it, is
+  used: `for x in xs { xs.push(9); return *x; }` and `for x in xs { r = x; } xs.push(9);
+  return *r;` compiled and read freed memory.  It holds for everything a `for` loop runs
+  over.  A change after the last use of `x` still compiles, and iterating on after it is
+  still the run-time abort of §8.3.
+
+**What else the borrow checker sees now**, for every borrow and every kind of change:
+- A reference made through another reference keeps the owner borrowed: with
+  `val p = &mut xs; val r = &p[0];`, `xs` stays borrowed while `r` is used, also after
+  the last use of `p`.  The value of a match, a ternary or `Optional::Some(&xs[0])`
+  carries its borrows too.
+- What an operand borrows stays borrowed until its call, constructor or literal is
+  complete: `f(xs[0], xs.remove(0))` and `f(xs.get(0), xs.remove(0))` are rejected, and so
+  are the other forms of the first argument (`Optional::Some(&xs[0])`, a match or `unsafe`
+  value, a struct or list that holds one).
+- The same holds where an element is located before the rest of the expression runs: the
+  receiver in `xs[0].m(xs.remove(1))`, the first argument of `mem.replace(xs[0],
+  xs.remove(1))`, and the array in `xs[xs.remove(0)]`.
+- Match arms, the arms of a `try` expression and `unsafe` blocks are checked like the
+  branches of an `if`: an `if`, a loop, a `try` or a match inside them is no longer
+  skipped, and what an arm borrows for or moves out of an outer variable holds after the
+  match.  `match o { Some(v) => { consume(move xs); }, None => { } }` followed by a use
+  of `xs` is a use after move.
+- Operands of `assert`, casts, f-strings, index expressions, error constructors and map
+  literals, and the attempt of a `try` expression, are checked.
+- In a `catch`, a reference may hold any borrow made in the `try` body.
+- A reference whose last use is in the arguments of a method call does not conflict with
+  the receiver, `xs.push(*r)`, unless an argument is itself a reference, `xs.extend(r)`.
+- `break` and `continue` are followed.  A move or a borrow on a path that leaves the loop
+  no longer counts for the next iteration, so `while true { if done { val z = move xs;
+  break; } }`, rejected before as a use after move, is accepted.
+- A borrow ends with the last use of its reference: one made and last used inside a loop
+  body or a match arm used to last until the end of the body or arm.  A use inside a
+  lambda, an f-string, a cast, an `assert` or a nested block of an arm counts; it used
+  to be overlooked, so a conflicting change before it was accepted.
+- A payload passed to a call keeps the matched value borrowed after the match only if the
+  signature has a place to keep a reference; `cmp(a: &String, b: &String) -> Int` has none.
+- `*r` with `r: &T` and `require T is core.Copy` is a copy, not a move of a projected place.
+- A conflict in a loop is reported once.
+- A `for` loop inside a match arm is type-checked like any other `for` loop; the compiler
+  lost track of what it was when it renamed the arm's variables.
+
+- Pinned by `lang/tests/driver/test_array_mutator_receiver_loan.py` and the e2e cases
+  `array_push_while_element_borrowed_rejected`, `array_mutate_after_borrow_ends` and
+  `array_mutate_across_control_flow`.
+
+**Not covered yet.**  A reference returned by any other call (`d.at(0)`, `m.get(k)`, a
+function `f(p: &Int) -> &Int`, an iterator's `next()` called by hand) takes no loan: which
+argument such a result borrows from is not settled.  Neither does a reference inside a
+value that is stored: a struct holding one, a list of `xs.get(..)` results, a callback that
+captured one, `xs.range()`, or a loop variable that is a struct with reference fields.
+Lambda bodies are not checked on the inside.  A move in a `try` body is not seen in its
+`catch`.
+
+**Migration.**  Per site:
+- the element is Copy: read it before the change, `val first = xs[0]; xs.push(9);`
+  (`xs.push(*r)` is accepted when it is the last use of `r`);
+- otherwise finish with the reference first, or borrow again after the change
+  (`xs.push(9); val r = &xs[0];`);
+- a call that borrows an element and changes the array: compute the change first,
+  `val k = xs.remove(1); f(xs[0], k);`, minding that it now happens before the borrow;
+- `xs.extend(xs)`: `val ys = xs.dup(); xs.extend(ys);`;
+- `captures(&xs)` on a lambda that changes `xs`: `captures(&mut xs)`;
+- a change through a `&mut` field of `v: &View`: take `v: &mut View`;
+- a use after a move in a match arm: assign the variable again in the arm, or `return` from it.
+
+No in-tree Drift source needed a change.  No runtime boundary or package format
+changed, so `DRIFT_RT_ABI_VERSION` stays 23.
 
 ## 2026-12-23 (0.39.0: the toolchain moves to CPython 3.15; Python floor 3.15 enforced by `just venv`, `just deps-check` and the deploy)
 

@@ -405,6 +405,25 @@ ARRAY_METHOD_ARITY_TABLE: dict[str, int] = {
 	"remove_range": 2,
 }
 
+# Built-in Array methods that mutate the receiver (`self: &mut Array<T>`); the other built-in Array methods only read it.
+# The type checker requires a mutable receiver for these and marks the call (`HMethodCall.mutates_receiver`).
+ARRAY_MUTATING_METHODS: frozenset[str] = frozenset({
+	"push",
+	"pop",
+	"insert",
+	"remove",
+	"swap_remove",
+	"swap",
+	"set",
+	"clear",
+	"reserve",
+	"shrink_to_fit",
+	"extend",
+	"truncate",
+	"remove_range",
+	"range_mut",
+})
+
 
 def array_method_arity_issues(method_name: str, arg_count: int, *, span: Span | None = None) -> list[CallContractIssue]:
 	expected = ARRAY_METHOD_ARITY_TABLE.get(method_name)
@@ -449,6 +468,7 @@ __all__ = [
 	"CtorFieldSpec",
 	"ctor_call_issues",
 	"ARRAY_METHOD_ARITY_TABLE",
+	"ARRAY_MUTATING_METHODS",
 	"array_method_arity_issues",
 	"call_kwargs_issues",
 ]

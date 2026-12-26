@@ -1,0 +1,19 @@
+module main;
+
+import std.console as console;
+
+pub error Boom { }
+fn fail() -> Int { throw Boom(); }
+
+// Expected: rejected, `xs` is used after `move xs`.  Observed: compiles; the handler sees an empty array.
+pub fn main() nothrow -> Int {
+	var xs: Array<String> = ["a", "b"];
+	try {
+		val z = move xs;
+		val k = fail();
+	} catch {
+		console.println("left " + f"{xs.len}");
+		return xs.len;
+	}
+	return 9;
+}

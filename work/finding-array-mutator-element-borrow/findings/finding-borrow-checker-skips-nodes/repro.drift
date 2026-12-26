@@ -1,0 +1,12 @@
+module main;
+
+// Expected: rejected.  Observed: compiles and reads freed memory.
+pub fn main() nothrow -> Int {
+	var xs: Array<Int> = [42, 2, 3];
+	val r = &xs[0];
+	match Optional::Some(1) {
+		Some(v) => { if v == 1 { xs = [1]; } },
+		None => { }
+	}
+	return *r;
+}

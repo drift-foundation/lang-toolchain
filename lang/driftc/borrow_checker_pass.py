@@ -10,21 +10,25 @@ Scope:
 - Applies implicit moves in consuming positions for non-Copy places (explicit
   `move` is always allowed and always moves).
 - Adds explicit borrow handling (& / &mut) with shared-vs-mut conflicts.
-- Loan lifetimes: function-wide for most forms, block-liveness regions for
-  explicit HLet+HBorrow (NLL-lite: until last use within scope), and
-  temporary-borrow dropping for expr/cond/call scopes. Full general region
-  analysis for all borrow forms is still TODO.
+- Loan lifetimes: a reference held by a binding keeps its loans until the last
+  use of the binding (liveness); temporary borrows end with their call,
+  condition or expression statement. Other forms (a reference inside a value)
+  are function-wide or not tracked.
+- A block nested in an expression (match arm, `try` expression arm, unsafe
+  expression) is checked as a flow of its own (`_run_flow`) whose exits join the
+  state of the enclosing block.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from typing import Callable, Dict, List, Mapping, Optional, Set, Tuple
 
 from lang.driftc import stage1 as H
 from lang.driftc.stage1 import closures as C
 from lang.driftc.stage1.capture_discovery import discover_captures
+from lang.driftc.stage1.node_ids import default_should_descend, iter_hir_walk
 from lang.driftc.borrow_checker import (
 	EscapeLevel,
 	Place,
@@ -49,6 +53,7 @@ from lang.driftc.method_resolver import MethodResolution, SelfMode
 from lang.driftc.stage1.call_info import CallInfo, CallTargetKind, IntrinsicKind
 from lang.driftc.call_contract import explicit_arg_param_types
 from collections import deque
+from itertools import chain
 
 
 # std.core callback-wrapper functions emitted by the type checker when a call
@@ -83,6 +88,20 @@ def _unwrap_callback_lambda(arg: object) -> "Optional[H.HLambda]":
 	return inner if isinstance(inner, H.HLambda) else None
 
 
+def _rebound_binding_id(stmt: H.HAssign) -> Optional[int]:
+	"""The binding that `name = value` gives a new value; None for an assignment into a place (`name.f = value`)."""
+	target = stmt.target
+	if isinstance(target, H.HPlaceExpr) and not target.projections:
+		target = target.base
+	return getattr(target, "binding_id", None) if isinstance(target, H.HVar) else None
+
+
+def _may_leave_loop(node: object) -> bool:
+	"""True if `node` contains a `break` or `continue` of a loop around it."""
+	walk = iter_hir_walk(node, should_descend=lambda o: not isinstance(o, (H.HLoop, H.HLambda)) and default_should_descend(o))
+	return any(isinstance(obj, (H.HBreak, H.HContinue)) for obj in walk)
+
+
 @dataclass
 class Terminator:
 	"""CFG terminator describing control-flow edges out of a basic block."""
@@ -100,6 +119,22 @@ class BasicBlock:
 	id: int
 	statements: List[H.HStmt] = field(default_factory=list)
 	terminator: Optional[Terminator] = None
+	# Where a `break` / `continue` in an arm nested in these statements goes.
+	break_target: Optional[int] = None
+	continue_target: Optional[int] = None
+	# The `catch` entries that a throw in these statements can reach.
+	handlers: Tuple[int, ...] = ()
+	# In a nested flow: the statements of the same source block that precede this basic block.
+	prefix: List[H.HStmt] = field(default_factory=list)
+
+
+# How control leaves a flow: past its end, by `break` / `continue` of a loop around it, or by a throw into a `catch`
+# around it.
+_EXIT_NEXT, _EXIT_BREAK, _EXIT_CONTINUE, _EXIT_CATCH = "next", "break", "continue", "catch"
+
+# A longer path through references is tracked as "somewhere inside" the place reached so far, so that a reference
+# advanced in a loop (`cur = &cur.next`) has finitely many loans.
+_MAX_REBORROW_PROJECTIONS = 4
 
 
 class LoanKind(Enum):
@@ -124,10 +159,14 @@ class Loan:
 	place: Place
 	kind: LoanKind
 	temporary: bool = False
-	live_blocks: Optional[frozenset[int]] = None  # None = function-wide; set filled by RegionBuilder once implemented.
+	live_blocks: Optional[frozenset[int]] = None  # Set for a binding that is never used: the blocks of its lexical scope.
 	origin_span: Span = field(default_factory=Span)
 	ref_binding_id: Optional[int] = None
 	max_escape: EscapeLevel = EscapeLevel.LOCAL
+	inside: bool = False  # The reference points somewhere inside `place`, not at `place` itself.
+	# Held by the iterator of a `for` loop, which itself checks for a change when it advances (spec 8.3): it conflicts with
+	# nothing, but the items it hands out borrow the same places.
+	by_iterator: bool = False
 
 
 @dataclass
@@ -161,13 +200,33 @@ class BorrowChecker:
 	_current_stmt_span: Optional[Span] = field(init=False, default=None, repr=False)
 	_current_stmt_index: Optional[int] = field(init=False, default=None, repr=False)
 	_current_block_stmts: Optional[list] = field(init=False, default=None, repr=False)
+	# The statement or branch condition being checked, and the refs still used after it.
+	_current_node: Optional[object] = field(init=False, default=None, repr=False)
+	_current_live_after: Set[int] = field(init=False, default_factory=set, repr=False)
+	_current_block: Optional[BasicBlock] = field(init=False, default=None, repr=False)
+	# The loans at the start of the current statement; later ones without a binding are temporaries of the statement.
+	_statement_loans: Set["Loan"] = field(init=False, default_factory=set, repr=False)
+	# Per flow: refs used at or after the start of a block, after each of its statements, and after all of them.
+	_ref_live_in: Dict[int, Set[int]] = field(init=False, default_factory=dict, repr=False)
+	_ref_live_after_stmt: Dict[int, List[Set[int]]] = field(init=False, default_factory=dict, repr=False)
+	_ref_live_out: Dict[int, Set[int]] = field(init=False, default_factory=dict, repr=False)
 	_ref_witness_in: Optional[Dict[int, Dict[int, Span]]] = field(init=False, default=None, repr=False)
-	_ref_live_after_stmt: Optional[Dict[int, List[Set[int]]]] = field(init=False, default=None, repr=False)
-	_ref_no_use_ids: Optional[Set[int]] = field(init=False, default=None, repr=False)
+	# Bindings that are never used, with the blocks of their lexical scope; and those of the enclosing flows.
+	_unused_ref_scopes: Dict[int, frozenset[int]] = field(init=False, default_factory=dict, repr=False)
+	_outer_unused_refs: Set[int] = field(init=False, default_factory=set, repr=False)
+	# States that leave the current block before its end: (target block, state).
+	_early_exits: List[Tuple[int, "_FlowState"]] = field(init=False, default_factory=list, repr=False)
+	# The loans carried by the value of a match, `try`, unsafe or `replace` expression, by node identity.
+	_result_loans: Dict[int, Set["Loan"]] = field(init=False, default_factory=dict, repr=False)
+	# Reported once per lambda (its captures are cached), so kept when a block is checked again.
+	_capture_diagnostics: List[Diagnostic] = field(init=False, default_factory=list, repr=False)
+	_next_block_id: int = field(init=False, default=0, repr=False)
 	_synthetic_ref_binding_ids: Set[int] = field(init=False, default_factory=set, repr=False)
 	_block_facts_in: Optional[Dict[int, Set[Tuple[int, int]]]] = field(init=False, default=None, repr=False)
 	_catch_binders_by_block: Dict[int, Tuple[str, Optional[int]]] = field(init=False, default_factory=dict, repr=False)
 	local_const_binding_ids: Set[int] = field(default_factory=set)
+	copy_type_params: frozenset[TypeId] = frozenset()  # Type parameters that the function requires to be Copy.
+	_may_hold_ref_cache: Dict[TypeId, bool] = field(init=False, default_factory=dict, repr=False)
 
 	def __post_init__(self) -> None:
 		# Ensure we always have a binding_id -> TypeId mapping to avoid repeated scans.
@@ -356,6 +415,29 @@ class BorrowChecker:
 			return arg_index + 1
 		return arg_index
 
+	def _visit_place_operands(self, state: _FlowState, expr: H.HExpr) -> None:
+		"""Check what is evaluated to reach a place: index expressions, and the temporary of `make().field`."""
+		if isinstance(expr, H.HPlaceExpr):
+			place = place_from_expr(expr, base_lookup=self.base_lookup)
+			for i, proj in enumerate(expr.projections):
+				if isinstance(proj, H.HPlaceIndex):
+					self._visit_index(state, replace(place, projections=place.projections[:i]) if place is not None else None, proj.index)
+		elif isinstance(expr, H.HField):
+			self._visit_place_operands(state, expr.subject)
+		elif isinstance(expr, H.HIndex):
+			self._visit_place_operands(state, expr.subject)
+			self._visit_index(state, place_from_expr(expr.subject, base_lookup=self.base_lookup), expr.index)
+		elif isinstance(expr, H.HUnary) and expr.op is H.UnaryOp.DEREF:
+			self._visit_place_operands(state, expr.expr)
+		elif not isinstance(expr, H.HVar):
+			self._visit_expr(state, expr, consume=False, escapes=False)
+
+	def _visit_index(self, state: _FlowState, array: Optional[Place], index: H.HExpr) -> None:
+		"""Check an index expression.  The array was located before it: `xs[f(&mut xs)]` would use the old elements."""
+		held = self._hold_place(state, array) if array is not None else set()
+		self._visit_expr(state, index, consume=False, escapes=False)
+		state.loans = state.loans - held
+
 	def _visit_call_arg_with_param(
 		self,
 		state: _FlowState,
@@ -376,6 +458,7 @@ class BorrowChecker:
 					place_expr = arg_expr.subject if isinstance(arg_expr, H.HBorrow) else arg_expr
 					place = place_from_expr(place_expr, base_lookup=self.base_lookup)
 					if place is not None:
+						self._visit_place_operands(state, place_expr)
 						self._borrow_place(
 							state,
 							place,
@@ -383,13 +466,16 @@ class BorrowChecker:
 							temporary=True,
 							span=getattr(arg_expr, "loc", call_span),
 						)
+						self._hold_operand(state, arg_expr)
 						return
 			else:
 				if self._reject_noncopy_projected_byvalue_arg(arg_expr, fallback_span=call_span):
 					return
 				self._consume_expr(state, arg_expr, escapes=False)
+				self._hold_operand(state, arg_expr, param_ty)
 				return
 		self._visit_expr(state, arg_expr, consume=False, escapes=False)
+		self._hold_operand(state, arg_expr, param_ty)
 
 	def _method_call_param_layout(
 		self,
@@ -414,10 +500,14 @@ class BorrowChecker:
 				param_types = explicit_arg_param_types(expr, call_info)
 				param_offset = 0
 				params_include_receiver = False
+		if expr.mutates_receiver:
+			# A built-in method has no declaration to resolve to; it takes the receiver's loan like a declared one.
+			receiver_autoborrow = SelfMode.SELF_BY_REF_MUT
 		return param_types, param_offset, params_include_receiver, receiver_autoborrow
 
 	def _add_lambda_capture_loans(self, state: _FlowState, lam: H.HLambda) -> None:
 		self._check_lambda_captures(lam)
+		capture_loans: Set[Loan] = set()
 		for cap in lam.captures:
 			if cap.kind not in (C.HCaptureKind.REF, C.HCaptureKind.REF_MUT):
 				continue
@@ -425,13 +515,18 @@ class BorrowChecker:
 			if place is None:
 				continue
 			kind = LoanKind.MUT if cap.kind is C.HCaptureKind.REF_MUT else LoanKind.SHARED
+			# The captures of one lambda do not conflict with each other: `b` and `b.items` may both be captured.
+			before = set(state.loans)
 			self._borrow_place(
 				state,
 				place,
 				kind,
 				temporary=True,
-				span=cap.span,
+				span=cap.span if cap.span.line is not None else self._best_effort_expr_span(lam),
 			)
+			capture_loans |= state.loans - before
+			state.loans = before
+		state.loans |= capture_loans
 
 	def _lambda_has_borrow_capture(self, lam: H.HLambda) -> bool:
 		self._check_lambda_captures(lam)
@@ -677,6 +772,7 @@ class BorrowChecker:
 			lam.captures = result.captures
 			for d in result.diagnostics:
 				self.diagnostics.append(d)
+				self._capture_diagnostics.append(d)
 		if self.binding_types is None:
 			return
 		for cap in lam.captures:
@@ -745,24 +841,9 @@ class BorrowChecker:
 
 		# Collect local-const binding_ids from the HIR block.
 		local_const_bids: set[int] = set()
-		def _scan_for_local_consts(block: H.HBlock) -> None:
-			for stmt in block.statements:
-				if isinstance(stmt, H.HLocalConst) and stmt.binding_id is not None:
-					local_const_bids.add(int(stmt.binding_id))
-				elif isinstance(stmt, H.HIf):
-					_scan_for_local_consts(stmt.then_block)
-					if stmt.else_block:
-						_scan_for_local_consts(stmt.else_block)
-				elif isinstance(stmt, H.HLoop):
-					_scan_for_local_consts(stmt.body)
-				elif isinstance(stmt, H.HTry):
-					_scan_for_local_consts(stmt.body)
-					for arm in stmt.catches:
-						_scan_for_local_consts(arm.block)
-				elif isinstance(stmt, H.HBlock):
-					_scan_for_local_consts(stmt)
-		if isinstance(typed_fn.body, H.HBlock):
-			_scan_for_local_consts(typed_fn.body)
+		for obj in iter_hir_walk(typed_fn.body):
+			if isinstance(obj, H.HLocalConst) and obj.binding_id is not None:
+				local_const_bids.add(int(obj.binding_id))
 
 		return cls(
 			type_table=type_table,
@@ -778,6 +859,7 @@ class BorrowChecker:
 			module_id=getattr(getattr(typed_fn, "fn_id", None), "module", None),
 			enable_auto_borrow=enable_auto_borrow,
 			local_const_binding_ids=local_const_bids,
+			copy_type_params=getattr(typed_fn, "copy_type_params", frozenset()),
 		)
 
 	def _is_copy(self, ty: Optional[TypeId]) -> bool:
@@ -785,9 +867,7 @@ class BorrowChecker:
 		if ty is None:
 			return False
 		copy_status = self.type_table.copy_status(ty)
-		if copy_status is None:
-			return False
-		return copy_status
+		return ty in self.copy_type_params if copy_status is None else copy_status
 
 	def _is_optional_ref_type(self, ty: Optional[TypeId], *, is_mut: bool) -> bool:
 		"""Return True if `ty` is Optional<&T> or Optional<&mut T>."""
@@ -813,12 +893,11 @@ class BorrowChecker:
 		if int(binding_id) in self._synthetic_ref_binding_ids:
 			return True
 		ty = self.binding_types.get(binding_id)
-		if ty is None:
-			return False
-		td = self.type_table.get(ty)
-		if td.kind is TypeKind.REF:
-			return True
-		return self._is_optional_ref_type(ty, is_mut=True) or self._is_optional_ref_type(ty, is_mut=False)
+		return ty is not None and self._is_ref_value_type(ty)
+
+	def _is_ref_value_type(self, ty: TypeId) -> bool:
+		"""True for `&T`, `&mut T` and `Optional` of either."""
+		return self.type_table.get(ty).kind is TypeKind.REF or self._is_optional_ref_type(ty, is_mut=True) or self._is_optional_ref_type(ty, is_mut=False)
 
 	def _state_for(self, state: _FlowState, place: Place) -> PlaceState:
 		"""
@@ -900,12 +979,8 @@ class BorrowChecker:
 			else:
 				self._diagnostic(f"use of uninitialized '{place.base.name}'", span)
 				return
-		overlap_loan = None
 		mut_loan = None
-		for loan in state.loans:
-			if not self._places_overlap(place, loan.place):
-				continue
-			overlap_loan = loan
+		for loan in self._conflicting_loans(state, place):
 			if loan.kind is LoanKind.MUT:
 				mut_loan = loan
 				break
@@ -1040,11 +1115,10 @@ class BorrowChecker:
 		if curr is PlaceState.MOVED:
 			self._diagnostic(f"use after move of '{place.base.name}'", span, code="E_USE_AFTER_MOVE")
 			return
-		for loan in state.loans:
-			if self._places_overlap(place, loan.place):
-				self._diagnostic(f"cannot move '{place.base.name}' while borrowed", span)
-				self._emit_loan_notes(loan, self._current_block_id)
-				return
+		for loan in self._conflicting_loans(state, place):
+			self._diagnostic(f"cannot move '{place.base.name}' while borrowed", span)
+			self._emit_loan_notes(loan, self._current_block_id)
+			return
 		self._set_state(state, place, PlaceState.MOVED)
 
 	def _force_move_place_use_implicit(self, state: _FlowState, place: Place, span: Span | None = None) -> None:
@@ -1054,12 +1128,15 @@ class BorrowChecker:
 		if curr is PlaceState.MOVED:
 			self._diagnostic(f"use after move of '{place.base.name}'", span, code="E_USE_AFTER_MOVE")
 			return
-		for loan in state.loans:
-			if self._places_overlap(place, loan.place):
-				self._diagnostic(f"cannot move '{place.base.name}' while borrowed", span)
-				self._emit_loan_notes(loan, self._current_block_id)
-				return
+		for loan in self._conflicting_loans(state, place):
+			self._diagnostic(f"cannot move '{place.base.name}' while borrowed", span)
+			self._emit_loan_notes(loan, self._current_block_id)
+			return
 		self._set_state(state, place, PlaceState.MOVED)
+
+	def _conflicting_loans(self, state: _FlowState, place: Place) -> List[Loan]:
+		"""The active loans that a use of `place` can conflict with."""
+		return [ln for ln in state.loans if not ln.by_iterator and self._places_overlap(place, ln.place)]
 
 	def _places_overlap(self, a: Place, b: Place) -> bool:
 		"""
@@ -1127,8 +1204,8 @@ class BorrowChecker:
 		then_is_neq = op is H.BinaryOp.NE
 		return (int(left_id), int(right_id), then_is_neq)
 
-	def _build_block_facts(self, blocks: List[BasicBlock]) -> Dict[int, Set[Tuple[int, int]]]:
-		"""Compute must-hold index inequality facts at block entry."""
+	def _build_block_facts(self, blocks: List[BasicBlock], base_facts: Set[Tuple[int, int]]) -> Dict[int, Set[Tuple[int, int]]]:
+		"""Compute must-hold index inequality facts at block entry; `base_facts` hold where the flow starts."""
 		succs: Dict[int, List[int]] = {}
 		preds: Dict[int, List[int]] = {blk.id: [] for blk in blocks}
 		for blk in blocks:
@@ -1175,19 +1252,19 @@ class BorrowChecker:
 					changed = True
 			out_edge = new_out
 
-		return in_facts
+		return {bid: facts | base_facts for bid, facts in in_facts.items()}
 
 	def _eval_temporary(self, state: _FlowState, expr: H.HExpr) -> None:
 		"""
 		Evaluate an expression in non-consuming position (expr stmt / cond).
 
 		New loans created during evaluation are dropped immediately to model
-		temporary borrow lifetimes (coarse NLL approximation).
+		temporary borrow lifetimes (coarse NLL approximation).  Those of a binding
+		stay: a match arm may have bound an outer reference.
 		"""
 		before = set(state.loans)
 		self._visit_expr(state, expr, consume=False, escapes=False)
-		new_loans = state.loans - before
-		state.loans -= new_loans
+		state.loans = {ln for ln in state.loans if ln in before or ln.ref_binding_id is not None}
 
 	def _borrow_place(
 		self,
@@ -1218,9 +1295,9 @@ class BorrowChecker:
 					if self.binding_types is not None:
 						base_ty = self.binding_types.get(place.base.local_id)
 					if base_ty is not None:
-						base_def = self.type_table.get(base_ty)
-						if base_def.kind is TypeKind.REF and base_def.ref_mut:
-							# Allow reborrowing a mutable reference held in an immutable binding.
+						# Allow reborrowing a mutable reference held in an immutable binding, or in a field of it
+						# (`_type_of_place` does not see through a shared reference on the way).
+						if any(ty is not None and self.type_table.get(ty).kind is TypeKind.REF and self.type_table.get(ty).ref_mut for ty in (base_ty, self._type_of_place(place))):
 							pass
 						else:
 							self._diagnostic(f"cannot take mutable borrow of immutable binding '{place.base.name}'", span)
@@ -1240,9 +1317,7 @@ class BorrowChecker:
 							span,
 						)
 						return
-		for loan in state.loans:
-			if not self._places_overlap(place, loan.place):
-				continue
+		for loan in self._conflicting_loans(state, place):
 			if kind is LoanKind.SHARED and loan.kind is LoanKind.MUT:
 				self._diagnostic(
 					f"cannot take shared borrow while mutable borrow active on '{place.base.name}'",
@@ -1254,21 +1329,22 @@ class BorrowChecker:
 				self._diagnostic(f"cannot take mutable borrow while borrow active on '{place.base.name}'", span)
 				self._emit_loan_notes(loan, self._current_block_id)
 				return
-		live_blocks = None
-		if not temporary and hasattr(self, "_ref_live_blocks") and self._ref_live_blocks is not None:
-			lbs = self._ref_live_blocks.get(ref_binding_id) if ref_binding_id is not None else None
-			if lbs is not None:
-				live_blocks = frozenset(lbs)
 		state.loans.add(
 			Loan(
 				place=place,
 				kind=kind,
 				temporary=temporary,
-				live_blocks=live_blocks,
+				live_blocks=self._unused_ref_scopes.get(ref_binding_id) if ref_binding_id is not None else None,
 				origin_span=span or Span(),
 				ref_binding_id=ref_binding_id,
 			)
 		)
+
+	def _rebind_place_loans(self, state: _FlowState, place: Place, loans: Set[Loan]) -> None:
+		"""`_bind_loans` after `swap` or `replace` wrote `place`: when it is a whole ref binding, it holds only `loans` now."""
+		if not place.projections and self._is_ref_binding_id(place.base.local_id):
+			state.loans = {ln for ln in state.loans if ln.ref_binding_id != place.base.local_id}
+			self._bind_loans(state, place.base.local_id, loans)
 
 	def _reject_write_while_borrowed(self, state: _FlowState, place: Place, span: Span | None = None) -> bool:
 		"""
@@ -1281,78 +1357,172 @@ class BorrowChecker:
 
 		Returns True when the write is permitted, False when rejected.
 		"""
-		for loan in state.loans:
-			if self._places_overlap(place, loan.place):
-				self._diagnostic(f"cannot write to '{place.base.name}' while it is borrowed", span)
-				self._emit_loan_notes(loan, self._current_block_id)
-				return False
+		for loan in self._conflicting_loans(state, place):
+			self._diagnostic(f"cannot write to '{place.base.name}' while it is borrowed", span)
+			self._emit_loan_notes(loan, self._current_block_id)
+			return False
 		return True
 
-	def _loan_live_here(self, loan: Loan, block_id: Optional[int]) -> bool:
+	def _loan_live_here(self, loan: Loan, block_id: int) -> bool:
 		"""
-		Check if a loan is live at a given block. When live_blocks is None, treat as live everywhere.
+		Check if a loan is live at the start of a block: its binding is used later, or is never used and in scope.
 		"""
-		if loan.live_blocks is None:
+		rid = loan.ref_binding_id
+		if rid is None or rid in self._outer_unused_refs or rid in self._ref_live_in.get(block_id, ()):
 			return True
-		if block_id is None:
-			return False
-		return block_id in loan.live_blocks
+		return loan.live_blocks is not None and block_id in loan.live_blocks
 
 	def _filter_live_loans(self, loans: Set[Loan], block_id: int) -> Set[Loan]:
 		"""Filter a loan set to those live at the given block."""
 		return {ln for ln in loans if self._loan_live_here(ln, block_id)}
 
-	def _drop_dead_ref_bound_loans_after_stmt(self, state: _FlowState, block_id: int, stmt_index: int) -> None:
-		if not self._ref_live_after_stmt:
-			return
-		live_after = self._ref_live_after_stmt.get(block_id)
-		if live_after is None or stmt_index >= len(live_after):
-			return
-		live_refs = live_after[stmt_index]
-		no_use = self._ref_no_use_ids or set()
+	def _drop_dead_ref_bound_loans(self, state: _FlowState) -> None:
+		"""End the loans of refs that are not used after the current statement."""
 		state.loans = {
 			ln
 			for ln in state.loans
 			if ln.ref_binding_id is None
 			or ln.temporary
-			or ln.ref_binding_id in no_use
-			or ln.ref_binding_id in live_refs
+			or ln.ref_binding_id in self._unused_ref_scopes
+			or ln.ref_binding_id in self._outer_unused_refs
+			or ln.ref_binding_id in self._current_live_after
 		}
 
-	def _clone_loans_from_ref(
-		self,
-		state: _FlowState,
-		src_rid: int,
-		dst_rid: int,
-		*,
-		drop_dst: bool,
-	) -> None:
-		if src_rid == dst_rid:
-			return
-		if drop_dst:
-			state.loans = {ln for ln in state.loans if ln.ref_binding_id != dst_rid}
-		live_blocks = None
-		if self._ref_live_blocks is not None:
-			dst_blocks = self._ref_live_blocks.get(dst_rid)
-			if dst_blocks is not None:
-				live_blocks = frozenset(dst_blocks)
-		clones: Set[Loan] = set()
-		for loan in state.loans:
-			if loan.ref_binding_id != src_rid:
+	def _loans_through_ref(self, state: _FlowState, place: Place, *, is_mut: bool) -> Set[Loan]:
+		"""
+		The loans that a borrow of `place` keeps alive when `place` is reached through a ref binding.
+
+		With `p = &mut xs`, `&p[0]` points into `xs`: `xs` stays borrowed while the new reference is in use, even when `p`
+		is not used any more.
+		"""
+		rid = place.base.local_id
+		if not self._is_ref_binding_id(rid):
+			return set()
+		projections = place.projections[1:] if place.projections and isinstance(place.projections[0], DerefProj) else place.projections
+		loans: Set[Loan] = set()
+		for ln in state.loans:
+			if ln.ref_binding_id != rid:
 				continue
-			clones.add(
-				Loan(
-					place=loan.place,
-					kind=loan.kind,
-					temporary=loan.temporary,
-					live_blocks=live_blocks,
-					origin_span=loan.origin_span,
-					ref_binding_id=dst_rid,
-					max_escape=loan.max_escape,
-				)
-			)
-		if clones:
-			state.loans |= clones
+			# `&p` itself (a reference to the reference) and a long path are only known to lead into the place.
+			exact = not ln.inside and bool(place.projections) and len(ln.place.projections) + len(projections) <= _MAX_REBORROW_PROJECTIONS
+			loans.add(replace(
+				ln,
+				place=Place(ln.place.base, ln.place.projections + projections) if exact else ln.place,
+				kind=ln.kind if is_mut else LoanKind.SHARED,
+				inside=not exact,
+			))
+		return loans
+
+	def _carried_loans(self, state: _FlowState, expr: Optional[H.HExpr]) -> Set[Loan]:
+		"""
+		The loans that the reference (`&T` or `Optional<&T>`) produced by `expr` depends on.
+
+		A binding that receives the value takes them over (`_bind_loans`).  Called after `expr` was checked.  A reference
+		returned by an ordinary call is not tracked, except `Optional<&mut T>`, which borrows the receiver or first argument.
+		"""
+		if expr is None:
+			return set()
+		if isinstance(expr, H.HBorrow):
+			place = place_from_expr(expr.subject, base_lookup=self.base_lookup)
+			if place is None:
+				return self._carried_loans(state, expr.subject)
+			direct = Loan(place=place, kind=LoanKind.MUT if expr.is_mut else LoanKind.SHARED, origin_span=self._best_effort_expr_span(expr))
+			return {direct} | self._loans_through_ref(state, place, is_mut=expr.is_mut)
+		if isinstance(expr, (H.HMove, H.HCopy)):
+			return self._carried_loans(state, expr.subject)
+		if isinstance(expr, H.HUnary) and expr.op is H.UnaryOp.DEREF and isinstance(expr.expr, H.HBorrow):
+			# `*&r` reads `r`.
+			return self._carried_loans(state, expr.expr.subject)
+		place = place_from_expr(expr, base_lookup=self.base_lookup)
+		if place is not None:
+			# Reading a reference: `r`, or `*rr` with `rr: & &T`.
+			if not self._is_ref_binding_id(place.base.local_id) or any(not isinstance(p, DerefProj) for p in place.projections):
+				return set()
+			value_ty = self._type_of_place(place)
+			if value_ty is not None and not self._is_ref_value_type(value_ty):
+				return set()
+			return {replace(ln, inside=ln.inside or bool(place.projections)) for ln in state.loans if ln.ref_binding_id == place.base.local_id}
+		if isinstance(expr, H.HTernary):
+			return self._carried_loans(state, expr.then_expr) | self._carried_loans(state, expr.else_expr)
+		if id(expr) in self._result_loans:
+			return self._result_loans[id(expr)] | (self._carried_loans(state, expr.attempt) if isinstance(expr, H.HTryExpr) else set())
+		if isinstance(expr, (H.HField, H.HIndex)):
+			return self._carried_loans(state, expr.subject)
+		parts = self._literal_operands(expr)
+		if isinstance(expr, H.HCall) and self._call_info_is_constructor(expr):
+			parts = [*expr.args, *(kw.value for kw in expr.kwargs)]
+		if parts:
+			return {ln for part in parts for ln in self._carried_loans(state, part)}
+		if isinstance(expr, H.HCall) and expr.origin == "for_iter":
+			return {replace(ln, inside=True, by_iterator=True) for ln in self._iterated_loans(state, expr.args[0])}
+		if isinstance(expr, H.HCall) and expr.origin == "for_next":
+			# The item borrows what the loop runs over.
+			iterator = expr.args[0].subject if isinstance(expr.args[0], H.HBorrow) else expr.args[0]
+			place = place_from_expr(iterator, base_lookup=self.base_lookup)
+			return {replace(ln, by_iterator=False) for ln in state.loans if place is not None and ln.ref_binding_id == place.base.local_id}
+		source: Optional[H.HExpr] = None
+		is_mut = False
+		if isinstance(expr, H.HMethodCall) and expr.borrows_receiver:
+			source = expr.receiver
+		elif isinstance(expr, (H.HCall, H.HMethodCall, H.HInvoke)) and self._call_returns_optional_mut_ref(expr):
+			source = expr.receiver if isinstance(expr, H.HMethodCall) else expr.args[0] if expr.args else None
+			is_mut = True
+		if isinstance(source, H.HBorrow):
+			source = source.subject
+		place = place_from_expr(source, base_lookup=self.base_lookup) if source is not None else None
+		if place is None:
+			return set()
+		direct = Loan(place=place, kind=LoanKind.MUT if is_mut else LoanKind.SHARED, origin_span=self._best_effort_expr_span(expr), inside=True)
+		return {direct} | {replace(ln, inside=True) for ln in self._loans_through_ref(state, place, is_mut=is_mut)}
+
+	def _iterated_loans(self, state: _FlowState, source: H.HExpr) -> Set[Loan]:
+		"""The loans of what a `for` loop runs over; an iterable passed by value has none."""
+		if isinstance(source, H.HUnary) and source.op is H.UnaryOp.DEREF and isinstance(source.expr, H.HBorrow):
+			# The type checker turns `iter(&r)` with a reference `r` into `iter(*&r)`.
+			source = source.expr.subject
+		loans = self._carried_loans(state, source)
+		place = place_from_expr(source, base_lookup=self.base_lookup)
+		ty = self._type_of_place(place) if place is not None else None
+		if ty is not None and self.type_table.get(ty).kind is TypeKind.REF:
+			# `for x in p` with `p: &mut Array<T>` also borrows through `p` itself.
+			kind = LoanKind.MUT if self.type_table.get(ty).ref_mut else LoanKind.SHARED
+			loans = loans | {Loan(place=place, kind=kind, origin_span=self._best_effort_expr_span(source))}
+		return loans
+
+	def _hold_operand(self, state: _FlowState, operand: H.HExpr, param_ty: Optional[TypeId] = None) -> Set[Loan]:
+		"""
+		Keep what the value of a checked operand borrows borrowed while the operands after it are evaluated, and during the
+		call: `f(xs.get(0), xs.remove(0))`.
+
+		Adds temporary loans, which a call ends when it returns.  Returns those it added.
+		"""
+		if param_ty is not None and not self._type_may_hold_ref(param_ty):
+			return set()
+		held = {replace(ln, ref_binding_id=None, temporary=True, live_blocks=None) for ln in self._carried_loans(state, operand)} - state.loans
+		state.loans = state.loans | held
+		return held
+
+	def _hold_place(self, state: _FlowState, place: Place) -> Set[Loan]:
+		"""`_hold_operand` for a place whose address is taken before the operands after it are evaluated.  They may read it."""
+		held = {Loan(place=place, kind=LoanKind.SHARED, temporary=True, origin_span=self._current_stmt_span or Span())} - state.loans
+		state.loans = state.loans | held
+		return held
+
+	@staticmethod
+	def _literal_operands(expr: H.HExpr) -> List[H.HExpr]:
+		"""The operands that an array or map literal or an error constructor stores in its value."""
+		if isinstance(expr, H.HArrayLiteral):
+			return list(expr.elements)
+		if isinstance(expr, H.HMapLiteral):
+			return [operand for entry in expr.entries for operand in (entry.key, entry.value)]
+		if isinstance(expr, H.HExceptionInit):
+			return [*expr.pos_args, *(kw.value for kw in expr.kw_args)]
+		return []
+
+	def _bind_loans(self, state: _FlowState, dst_rid: int, loans: Set[Loan]) -> None:
+		"""Make `dst_rid` the holder of `loans`, next to those it holds."""
+		live_blocks = self._unused_ref_scopes.get(dst_rid)
+		state.loans = state.loans | {replace(ln, ref_binding_id=dst_rid, temporary=False, live_blocks=live_blocks) for ln in loans}
 
 	def _param_types_for_call(self, expr: H.HCall) -> Optional[List[TypeId]]:
 		"""Return param TypeIds for a call if a signature is available; otherwise None."""
@@ -1365,286 +1535,142 @@ class BorrowChecker:
 				return sig.param_type_ids
 		return None
 
-	def _build_regions(self, blocks: List[BasicBlock], scopes: List[Set[int]]) -> Optional[Dict[int, Set[int]]]:
+	def _build_regions(self, blocks: List[BasicBlock], scopes: List[Set[int]], exit_live: Dict[int, Set[int]], outer_witness: Dict[int, Span]) -> None:
 		"""
-		Compute per-ref live block sets for explicit borrows.
+		Compute where each ref binding is live in one flow.
 
-		NLL-lite policy: explicit borrow bindings are live until their last use,
-		approximated via a fixed-point liveness analysis over the CFG.
-
-		Returns mapping ref_binding_id -> set(block_ids) or None if no ref info.
+		NLL-lite policy: a ref binding is live until its last use, by a fixed-point liveness analysis over the CFG.
+		`exit_live` gives the refs used after the flow, per exit block; `outer_witness` the span of a use of each.
 		"""
-		ref_defs: Dict[int, int] = {}  # ref_binding_id -> def block
-		ref_uses: Dict[int, Set[int]] = {}
+		let_blocks: Dict[int, int] = {}  # ref bound by a `let` of this flow -> its block
+		used: Set[int] = set()
 		ref_use_spans: Dict[int, Dict[int, Span]] = {}
-		use_by_block: Dict[int, Set[int]] = {blk.id: set() for blk in blocks}
-		def_by_block: Dict[int, Set[int]] = {blk.id: set() for blk in blocks}
 		uses_stmt: Dict[int, List[Set[int]]] = {blk.id: [set() for _ in blk.statements] for blk in blocks}
 		defs_stmt: Dict[int, List[Set[int]]] = {blk.id: [set() for _ in blk.statements] for blk in blocks}
+		jumps_stmt: Dict[int, List[bool]] = {blk.id: [blk.break_target is not None and _may_leave_loop(stmt) for stmt in blk.statements] for blk in blocks}
 		uses_term: Dict[int, Set[int]] = {blk.id: set() for blk in blocks}
-		succs: Dict[int, List[int]] = {}
+		succs: Dict[int, List[int]] = {blk.id: blk.terminator.targets if blk.terminator else [] for blk in blocks}
+
+		def _record_uses(node: object, block_id: int, into: Set[int]) -> None:
+			for rid, span in self._ref_binding_ids_in_expr(node).items():
+				into.add(rid)
+				used.add(rid)
+				ref_use_spans.setdefault(rid, {}).setdefault(block_id, span)
 
 		for blk in blocks:
-			succs[blk.id] = blk.terminator.targets if blk.terminator else []
 			for stmt_i, stmt in enumerate(blk.statements):
+				stmt_uses = uses_stmt[blk.id][stmt_i]
 				if isinstance(stmt, H.HLet):
-					self._collect_ref_uses_in_expr(stmt.value, blk.id, ref_uses, ref_use_spans)
-					uses_stmt[blk.id][stmt_i] |= self._ref_binding_ids_in_expr(stmt.value)
 					bid = getattr(stmt, "binding_id", None)
-					if bid is not None and self._call_returns_optional_ref(stmt.value):
+					if bid is not None and (self._call_returns_optional_mut_ref(stmt.value) or getattr(stmt.value, "origin", None) == "for_iter"):
 						self._synthetic_ref_binding_ids.add(int(bid))
+					_record_uses(stmt.value, blk.id, stmt_uses)
 					if self._is_ref_binding_id(bid):
-						def_by_block[blk.id].add(int(bid))
 						defs_stmt[blk.id][stmt_i].add(int(bid))
-						ref_defs.setdefault(int(bid), blk.id)
+						let_blocks.setdefault(int(bid), blk.id)
 				elif isinstance(stmt, H.HAssign):
-					tgt = stmt.target
-					if isinstance(tgt, H.HPlaceExpr) and tgt.projections:
-						self._collect_ref_uses_in_expr(tgt, blk.id, ref_uses, ref_use_spans)
-						uses_stmt[blk.id][stmt_i] |= self._ref_binding_ids_in_expr(tgt)
-					self._collect_ref_uses_in_expr(stmt.value, blk.id, ref_uses, ref_use_spans)
-					uses_stmt[blk.id][stmt_i] |= self._ref_binding_ids_in_expr(stmt.value)
-					if isinstance(tgt, H.HPlaceExpr) and not tgt.projections and isinstance(tgt.base, H.HVar):
-						tgt_bid = getattr(tgt.base, "binding_id", None)
-						if tgt_bid is not None and self._call_returns_optional_ref(stmt.value):
-							self._synthetic_ref_binding_ids.add(int(tgt_bid))
-						if self._is_ref_binding_id(getattr(tgt.base, "binding_id", None)):
-							def_by_block[blk.id].add(int(tgt.base.binding_id))
-							defs_stmt[blk.id][stmt_i].add(int(tgt.base.binding_id))
-							ref_defs.setdefault(int(tgt.base.binding_id), blk.id)
-				elif hasattr(H, "HAugAssign") and isinstance(stmt, getattr(H, "HAugAssign")):
-					self._collect_ref_uses_in_expr(stmt.target, blk.id, ref_uses, ref_use_spans)
-					self._collect_ref_uses_in_expr(stmt.value, blk.id, ref_uses, ref_use_spans)
-					uses_stmt[blk.id][stmt_i] |= self._ref_binding_ids_in_expr(stmt.target)
-					uses_stmt[blk.id][stmt_i] |= self._ref_binding_ids_in_expr(stmt.value)
-					if isinstance(stmt.target, H.HPlaceExpr) and isinstance(stmt.target.base, H.HVar):
-						if self._is_ref_binding_id(getattr(stmt.target.base, "binding_id", None)):
-							def_by_block[blk.id].add(int(stmt.target.base.binding_id))
-							defs_stmt[blk.id][stmt_i].add(int(stmt.target.base.binding_id))
-							ref_defs.setdefault(int(stmt.target.base.binding_id), blk.id)
-				elif isinstance(stmt, H.HReturn) and stmt.value is not None:
-					self._collect_ref_uses_in_expr(stmt.value, blk.id, ref_uses, ref_use_spans)
-					uses_stmt[blk.id][stmt_i] |= self._ref_binding_ids_in_expr(stmt.value)
-				elif isinstance(stmt, H.HThrow):
-					self._collect_ref_uses_in_expr(stmt.value, blk.id, ref_uses, ref_use_spans)
-					uses_stmt[blk.id][stmt_i] |= self._ref_binding_ids_in_expr(stmt.value)
-				elif isinstance(stmt, H.HExprStmt):
-					self._collect_ref_uses_in_expr(stmt.expr, blk.id, ref_uses, ref_use_spans)
-					uses_stmt[blk.id][stmt_i] |= self._ref_binding_ids_in_expr(stmt.expr)
-			if blk.terminator:
-				if blk.terminator.cond is not None:
-					self._collect_ref_uses_in_expr(blk.terminator.cond, blk.id, ref_uses, ref_use_spans)
-				if blk.terminator.value is not None:
-					self._collect_ref_uses_in_expr(blk.terminator.value, blk.id, ref_uses, ref_use_spans)
-				uses_term[blk.id] |= self._ref_binding_ids_in_expr(blk.terminator.cond)
-				uses_term[blk.id] |= self._ref_binding_ids_in_expr(blk.terminator.value)
-
-		for rid, blocks_using in ref_uses.items():
-			for bid in blocks_using:
-				use_by_block[bid].add(rid)
-
-		if not ref_defs:
-			self._ref_live_after_stmt = None
-			self._ref_no_use_ids = None
-			return None
-
-		def _smallest_scope_containing(block_id: int) -> Optional[Set[int]]:
-			best: Optional[Set[int]] = None
-			best_size = 0
-			for s in scopes:
-				if block_id not in s:
-					continue
-				if best is None or len(s) < best_size:
-					best = s
-					best_size = len(s)
-			return best
-
-		live_in: Dict[int, Set[int]] = {blk.id: set() for blk in blocks}
-		live_out: Dict[int, Set[int]] = {blk.id: set() for blk in blocks}
-		changed = True
-		while changed:
-			changed = False
-			for blk in reversed(blocks):
-				out_set: Set[int] = set()
-				for succ in succs.get(blk.id, []):
-					out_set |= live_in.get(succ, set())
-				in_set = set(use_by_block.get(blk.id, set()))
-				in_set |= out_set - def_by_block.get(blk.id, set())
-				if out_set != live_out.get(blk.id, set()) or in_set != live_in.get(blk.id, set()):
-					live_out[blk.id] = out_set
-					live_in[blk.id] = in_set
-					changed = True
-
-		ref_live_after_stmt: Dict[int, List[Set[int]]] = {}
-		for blk in blocks:
-			n = len(blk.statements)
-			if n == 0:
-				ref_live_after_stmt[blk.id] = []
-				continue
-			live: Set[int] = set(live_out.get(blk.id, set()))
-			live |= set(uses_term.get(blk.id, set()))
-			live_after: List[Set[int]] = [set() for _ in range(n)]
-			for i in range(n - 1, -1, -1):
-				live_after[i] = set(live)
-				live = (live - defs_stmt[blk.id][i]) | uses_stmt[blk.id][i]
-			ref_live_after_stmt[blk.id] = live_after
-		self._ref_live_after_stmt = ref_live_after_stmt
-
-		ref_regions: Dict[int, Set[int]] = {}
-		no_use_ids: Set[int] = set()
-		for rid, def_block in ref_defs.items():
-			scope = _smallest_scope_containing(def_block)
-			if scope is None:
-				continue
-			use_blocks = ref_uses.get(rid, set())
-			if not use_blocks:
-				# No tracked uses:
-				# - `_`/underscore-prefixed bindings are treated as intentionally
-				#   discarded and should not keep borrows alive past the statement.
-				# - other bindings stay conservative (lexical scope).
-				name = None
-				if self.binding_names is not None:
-					name = self.binding_names.get(rid)
-				if isinstance(name, str) and name.startswith("_"):
-					ref_regions[rid] = {def_block}
+					tgt_bid = _rebound_binding_id(stmt)
+					if tgt_bid is not None and self._call_returns_optional_mut_ref(stmt.value):
+						self._synthetic_ref_binding_ids.add(int(tgt_bid))
+					_record_uses(stmt, blk.id, stmt_uses)
+					if self._is_ref_binding_id(tgt_bid):
+						defs_stmt[blk.id][stmt_i].add(int(tgt_bid))
 				else:
-					ref_regions[rid] = set(scope)
-					no_use_ids.add(rid)
-				continue
-			region = {bid for bid, live in live_in.items() if rid in live}
-			region.add(def_block)
-			region &= scope
-			if not region:
-				region = set(scope)
-			ref_regions[rid] = set(region)
+					# `r += 1` through a ref reads it; it does not bind it to another place.
+					_record_uses(stmt, blk.id, stmt_uses)
+			if blk.terminator:
+				_record_uses(blk.terminator.cond, blk.id, uses_term[blk.id])
+				_record_uses(blk.terminator.value, blk.id, uses_term[blk.id])
 
-		witness_in: Dict[int, Dict[int, Span]] = {blk.id: {} for blk in blocks}
+		live_in: Dict[int, Set[int]] = {blk.id: set(exit_live.get(blk.id, ())) for blk in blocks}
+		live_out: Dict[int, Set[int]] = {blk.id: set() for blk in blocks}
+		live_after: Dict[int, List[Set[int]]] = {blk.id: [set() for _ in blk.statements] for blk in blocks}
 		changed = True
 		while changed:
 			changed = False
 			for blk in reversed(blocks):
+				if blk.id in exit_live:
+					continue
+				# Any statement can throw into a handler; an arm in a statement can leave the loop around the block.
+				live_catch: Set[int] = set().union(*(live_in[h] for h in blk.handlers))
+				live_loop_exits: Set[int] = live_in.get(blk.break_target, set()) | live_in.get(blk.continue_target, set())
+				live = set().union(live_catch, *(live_in[succ] for succ in succs[blk.id]))
+				if blk.terminator is not None and _may_leave_loop(blk.terminator.cond):
+					live |= live_loop_exits
+				live_out[blk.id] = set(live)
+				live |= uses_term[blk.id]
+				for i in range(len(blk.statements) - 1, -1, -1):
+					live_after[blk.id][i] = set(live)
+					live = (live - defs_stmt[blk.id][i]) | uses_stmt[blk.id][i] | live_catch
+					if jumps_stmt[blk.id][i]:
+						live |= live_loop_exits
+				if live != live_in[blk.id]:
+					live_in[blk.id] = live
+					changed = True
+		self._ref_live_in = live_in
+		self._ref_live_out = live_out
+		self._ref_live_after_stmt = live_after
+
+		self._unused_ref_scopes = {}
+		for rid, def_block in let_blocks.items():
+			# A binding without any use stays borrowed to the end of its lexical scope; `_`-prefixed names are treated as
+			# intentionally discarded and do not keep a borrow alive past the statement.
+			name = self.binding_names.get(rid) if self.binding_names is not None else None
+			if rid not in used and not (isinstance(name, str) and name.startswith("_")):
+				self._unused_ref_scopes[rid] = frozenset(min((s for s in scopes if def_block in s), key=len))
+
+		witness_in: Dict[int, Dict[int, Span]] = {blk.id: {rid: outer_witness[rid] for rid in exit_live.get(blk.id, ()) if rid in outer_witness} for blk in blocks}
+		changed = True
+		while changed:
+			changed = False
+			for blk in reversed(blocks):
+				if blk.id in exit_live:
+					continue
 				new_map: Dict[int, Span] = {}
-				for rid in live_in.get(blk.id, set()):
+				for rid in live_in[blk.id] | {rid for rid, spans in ref_use_spans.items() if blk.id in spans}:
 					span = ref_use_spans.get(rid, {}).get(blk.id)
 					if span is not None:
 						new_map[rid] = span
 						continue
-					for succ in succs.get(blk.id, []):
-						succ_map = witness_in.get(succ, {})
-						if rid in succ_map:
-							new_map[rid] = succ_map[rid]
+					for succ in [*succs[blk.id], *blk.handlers, blk.break_target, blk.continue_target]:
+						if succ is not None and rid in witness_in[succ]:
+							new_map[rid] = witness_in[succ][rid]
 							break
-				if new_map != witness_in.get(blk.id, {}):
+				if new_map != witness_in[blk.id]:
 					witness_in[blk.id] = new_map
 					changed = True
-
 		self._ref_witness_in = witness_in
-		self._ref_no_use_ids = no_use_ids
 
-		return ref_regions
+	def _ref_binding_ids_in_expr(self, node: object, *, skip: Optional[object] = None) -> Dict[int, Span]:
+		"""The ref bindings used anywhere in `node`, each with the span of its first use.
 
-	def _ref_binding_ids_in_expr(self, expr: Optional[H.HExpr]) -> Set[int]:
-		out: Set[int] = set()
-		if expr is None:
-			return out
-
-		def _walk(node: H.HExpr) -> None:
-			if hasattr(H, "HPlaceExpr") and isinstance(node, getattr(H, "HPlaceExpr")):
-				_walk(node.base)
-				for proj in node.projections:
-					if isinstance(proj, H.HPlaceIndex):
-						_walk(proj.index)
-				return
-			if isinstance(node, H.HVar):
-				bid_id = getattr(node, "binding_id", None)
-				if self._is_ref_binding_id(bid_id):
-					out.add(int(bid_id))
-				return
-			if isinstance(node, H.HField):
-				_walk(node.subject)
-				return
-			if isinstance(node, H.HIndex):
-				_walk(node.subject)
-				_walk(node.index)
-				return
-			if isinstance(node, H.HBorrow):
-				_walk(node.subject)
-				return
-			if isinstance(node, H.HCall):
-				_walk(node.fn)
-				for a in node.args:
-					_walk(a)
-				for kw in node.kwargs:
-					_walk(kw.value)
-				return
-			if isinstance(node, H.HMethodCall):
-				_walk(node.receiver)
-				for a in node.args:
-					_walk(a)
-				for kw in node.kwargs:
-					_walk(kw.value)
-				return
-			if isinstance(node, H.HInvoke):
-				_walk(node.callee)
-				for a in node.args:
-					_walk(a)
-				for kw in node.kwargs:
-					_walk(kw.value)
-				return
-			if isinstance(node, H.HBinary):
-				_walk(node.left)
-				_walk(node.right)
-				return
-			if isinstance(node, H.HUnary):
-				_walk(node.expr)
-				return
-			if isinstance(node, H.HTernary):
-				_walk(node.cond)
-				_walk(node.then_expr)
-				_walk(node.else_expr)
-				return
-			if isinstance(node, H.HArrayLiteral):
-				for el in node.elements:
-					_walk(el)
-				return
-			if hasattr(H, "HMatchExpr") and isinstance(node, getattr(H, "HMatchExpr")):
-				_walk(node.scrutinee)
-				for arm in node.arms:
-					for stmt in arm.block.statements:
-						if isinstance(stmt, H.HLet):
-							_walk(stmt.value)
-						elif isinstance(stmt, H.HAssign):
-							_walk(stmt.target)
-							_walk(stmt.value)
-						elif hasattr(H, "HAugAssign") and isinstance(stmt, getattr(H, "HAugAssign")):
-							_walk(stmt.target)
-							_walk(stmt.value)
-						elif hasattr(H, "HExprStmt") and isinstance(stmt, getattr(H, "HExprStmt")):
-							_walk(stmt.expr)
-						elif hasattr(H, "HReturn") and isinstance(stmt, getattr(H, "HReturn")):
-							_walk(stmt.value)
-						elif hasattr(H, "HBreak") and isinstance(stmt, getattr(H, "HBreak")):
-							val = getattr(stmt, "value", None)
-							if val is not None:
-								_walk(val)
-						elif hasattr(H, "HContinue") and isinstance(stmt, getattr(H, "HContinue")):
-							pass
-					if arm.result is not None:
-						_walk(arm.result)
-				return
-
-		_walk(expr)
-		return out
-
-	def _ref_binding_id_from_expr(self, expr: H.HExpr) -> Optional[int]:
-		bid_id: Optional[int] = None
-		if isinstance(expr, H.HVar):
-			bid_id = getattr(expr, "binding_id", None)
-		elif isinstance(expr, H.HPlaceExpr) and not expr.projections and isinstance(expr.base, H.HVar):
-			bid_id = getattr(expr.base, "binding_id", None)
-		if self._is_ref_binding_id(bid_id):
-			return int(bid_id)
-		return None
+		Every HIR node kind counts, including lambda bodies, f-strings and the statements nested in match arms: a use
+		this walk missed would end the loan early.  The target of `r = ..` is not a use, and a binding made inside
+		`node` is not visible outside it.  `skip` names a sub-expression to leave out."""
+		uses: Dict[int, Span] = {}
+		bound: Set[int] = set()
+		rebound: Set[int] = set()
+		for obj in iter_hir_walk(node, should_descend=lambda o: o is not skip and not isinstance(o, H.HBlock) and default_should_descend(o)):
+			if isinstance(obj, H.HVar):
+				if id(obj) not in rebound and self._is_ref_binding_id(getattr(obj, "binding_id", None)):
+					uses.setdefault(int(obj.binding_id), getattr(obj, "loc", Span()))
+			elif isinstance(obj, H.HLet) and obj.binding_id is not None:
+				bound.add(int(obj.binding_id))
+			elif isinstance(obj, H.HMatchArm):
+				bound.update(int(bid) for bid in obj.binder_ids)
+			elif isinstance(obj, H.HAssign) and _rebound_binding_id(obj) is not None:
+				rebound.add(id(obj.target.base if isinstance(obj.target, H.HPlaceExpr) else obj.target))
+			elif isinstance(obj, H.HBlock):
+				# A ref bound by an earlier statement of the block is not used from outside by the later ones.
+				bound_here: Set[int] = set()
+				for stmt in obj.statements:
+					for rid, span in self._ref_binding_ids_in_expr(stmt, skip=skip).items():
+						if rid not in bound_here:
+							uses.setdefault(rid, span)
+					bid = stmt.binding_id if isinstance(stmt, H.HLet) else _rebound_binding_id(stmt) if isinstance(stmt, H.HAssign) else None
+					if bid is not None:
+						bound_here.add(int(bid))
+		return {rid: span for rid, span in uses.items() if rid not in bound}
 
 	def _expr_references_any_binder(self, expr: Optional[H.HExpr], binder_ids: Set[int]) -> bool:
 		"""Return True iff `expr` (recursively) contains an `HVar`
@@ -1731,6 +1757,46 @@ class BorrowChecker:
 			return self._arm_binder_target_bid(expr.subject)
 		return None
 
+	def _type_may_hold_ref(self, ty: TypeId, _seen: Optional[Set[TypeId]] = None) -> bool:
+		"""False only if no value of type `ty` can contain a reference or a pointer."""
+		if ty in self._may_hold_ref_cache:
+			return self._may_hold_ref_cache[ty]
+		seen = _seen if _seen is not None else set()
+		if ty in seen:
+			return False
+		seen.add(ty)
+		td = self.type_table.get(ty)
+		inst = self.type_table.get_struct_instance(ty) if td.kind is TypeKind.STRUCT else self.type_table.get_variant_instance(ty) if td.kind is TypeKind.VARIANT else None
+		if td.kind in (TypeKind.SCALAR, TypeKind.VOID, TypeKind.ERROR):
+			result = False
+		elif td.kind in (TypeKind.ARRAY, TypeKind.RAW_PTR, TypeKind.FNRESULT) and td.param_types:
+			result = any(self._type_may_hold_ref(part, seen) for part in td.param_types)
+		elif inst is not None:
+			parts = [*inst.type_args, *(inst.field_types if td.kind is TypeKind.STRUCT else [f for arm in inst.arms for f in arm.field_types])]
+			result = any(self._type_may_hold_ref(part, seen) for part in parts)
+		else:
+			# A reference, an interface or function value, a type parameter, or a type that is not resolved.
+			result = True
+		if _seen is None or result:
+			self._may_hold_ref_cache[ty] = result
+		return result
+
+	def _call_may_keep_reference(self, call: H.HExpr) -> bool:
+		"""
+		True if a reference passed to `call` may outlive it: in the result, or in something another argument gives access
+		to.  `cmp(a: &String, b: &String) -> Int` has no such place.
+		"""
+		info = self._call_info_for_expr(call)
+		if info is None or info.target.kind is CallTargetKind.INDIRECT:
+			return True
+		if self._type_may_hold_ref(info.sig.user_ret_type):
+			return True
+		for ty in info.sig.param_types:
+			td = self.type_table.get(ty)
+			if self._type_may_hold_ref(td.param_types[0] if td.kind is TypeKind.REF and td.param_types else ty):
+				return True
+		return False
+
 	def _expr_passes_binder_to_call(self, expr: Optional[object], binder_ids: Set[int]) -> bool:
 		"""Return True iff `expr` (recursively) contains an HCall /
 		HMethodCall / HInvoke whose arguments or receiver reference
@@ -1738,7 +1804,9 @@ class BorrowChecker:
 
 		Conservative call-escape detection.  We can't see what a
 		callee does with a borrowed argument; treat any call that
-		takes an arm binder as potentially storing it.  The match
+		takes an arm binder as potentially storing it, unless its
+		signature has no place for a reference
+		(`_call_may_keep_reference`).  The match
 		handler then keeps the scrutinee loan live (rather than
 		dropping it as the no-escape case does), so subsequent
 		owner mutation / move / reassign is rejected by the
@@ -1767,6 +1835,12 @@ class BorrowChecker:
 
 		def _walk(node: object) -> None:
 			if found[0] or node is None:
+				return
+			if isinstance(node, (H.HCall, H.HMethodCall, H.HInvoke)) and not self._call_may_keep_reference(node):
+				# The call itself keeps nothing; look at the calls in its operands.
+				operands = [node.fn if isinstance(node, H.HCall) else node.receiver if isinstance(node, H.HMethodCall) else node.callee]
+				for operand in [*operands, *node.args, *(kw.value for kw in node.kwargs)]:
+					_walk(operand)
 				return
 			if isinstance(node, H.HCall):
 				for a in node.args:
@@ -2026,170 +2100,28 @@ class BorrowChecker:
 		self._collect_binding_ids_for_name_in_block(block, name, out)
 		return out
 
-	def _call_returns_optional_ref(self, expr: H.HExpr) -> bool:
-		if self.call_info_by_callsite_id is None:
-			return False
-		callsite_id = getattr(expr, "callsite_id", None)
-		info = self.call_info_by_callsite_id.get(callsite_id) if callsite_id is not None else None
-		if info is None:
-			return False
-		ty = info.sig.user_ret_type
-		return self._is_optional_ref_type(ty, is_mut=True)
-
-	def _borrow_from_optional_ref_call(
-		self,
-		state: _FlowState,
-		expr: H.HExpr,
-		dst_rid: Optional[int],
-	) -> None:
+	def _end_loans_of_read_arguments(self, state: _FlowState, call: H.HMethodCall) -> None:
 		"""
-		If `dst_rid` is an Optional<&T>/Optional<&mut T> binding and `expr` is a call
-		that returns such a value, borrow the receiver/arg0 place and tie the loan
-		to `dst_rid`. This keeps &mut iterators honest: you can't call `next()` again
-		while the prior element borrow is live.
-		"""
-		if dst_rid is None:
-			return
-		ty = self.binding_types.get(dst_rid) if self.binding_types is not None else None
-		if ty is None and self.call_info_by_callsite_id is not None:
-			callsite_id = getattr(expr, "callsite_id", None)
-			info = self.call_info_by_callsite_id.get(callsite_id) if callsite_id is not None else None
-			if info is not None:
-				ty = info.sig.user_ret_type
-		if ty is None:
-			return
-		kind: Optional[LoanKind] = None
-		if self._is_optional_ref_type(ty, is_mut=True):
-			kind = LoanKind.MUT
-		if kind is None:
-			return
-		place_expr: Optional[H.HExpr] = None
-		if isinstance(expr, H.HCall):
-			if expr.args:
-				place_expr = expr.args[0]
-		elif isinstance(expr, H.HMethodCall):
-			place_expr = expr.receiver
-		elif isinstance(expr, H.HInvoke):
-			if expr.args:
-				place_expr = expr.args[0]
-		elif isinstance(expr, H.HField):
-			self._borrow_from_optional_ref_call(state, expr.subject, dst_rid)
-			return
-		elif isinstance(expr, H.HIndex):
-			self._borrow_from_optional_ref_call(state, expr.subject, dst_rid)
-			return
-		elif hasattr(H, "HPlaceExpr") and isinstance(expr, getattr(H, "HPlaceExpr")):
-			self._borrow_from_optional_ref_call(state, expr.base, dst_rid)
-			return
-		if isinstance(place_expr, H.HBorrow):
-			place_expr = place_expr.subject
-		if place_expr is None:
-			return
-		place = place_from_expr(place_expr, base_lookup=self.base_lookup)
-		if place is None:
-			return
-		self._borrow_place(
-			state,
-			place,
-			kind,
-			temporary=False,
-			span=getattr(expr, "loc", Span()),
-			ref_binding_id=int(dst_rid),
-		)
+		End the loans of refs whose last use is in the arguments of `call`, before the call takes its receiver.
 
-	def _collect_ref_uses_in_expr(
-		self,
-		expr: H.HExpr,
-		bid: int,
-		ref_uses: Dict[int, Set[int]],
-		ref_use_spans: Optional[Dict[int, Dict[int, Span]]] = None,
-	) -> None:
-		if hasattr(H, "HPlaceExpr") and isinstance(expr, getattr(H, "HPlaceExpr")):
-			self._collect_ref_uses_in_expr(expr.base, bid, ref_uses, ref_use_spans)
-			for proj in expr.projections:
-				if isinstance(proj, H.HPlaceIndex):
-					self._collect_ref_uses_in_expr(proj.index, bid, ref_uses, ref_use_spans)
+		`xs.push(*r)` reads `*r` first and passes a value.  An argument that may hold a reference is in use during the call,
+		as in `xs.extend(r)`.
+		"""
+		info = self._call_info_for_expr(call)
+		if info is None or not call.args or call.kwargs or len(info.sig.param_types) < len(call.args):
 			return
-		if hasattr(H, "HMatchExpr") and isinstance(expr, getattr(H, "HMatchExpr")):
-			self._collect_ref_uses_in_expr(expr.scrutinee, bid, ref_uses, ref_use_spans)
-			for arm in expr.arms:
-				for stmt in arm.block.statements:
-					if isinstance(stmt, H.HLet):
-						self._collect_ref_uses_in_expr(stmt.value, bid, ref_uses, ref_use_spans)
-					elif isinstance(stmt, H.HAssign):
-						self._collect_ref_uses_in_expr(stmt.target, bid, ref_uses, ref_use_spans)
-						self._collect_ref_uses_in_expr(stmt.value, bid, ref_uses, ref_use_spans)
-					elif hasattr(H, "HAugAssign") and isinstance(stmt, getattr(H, "HAugAssign")):
-						self._collect_ref_uses_in_expr(stmt.target, bid, ref_uses, ref_use_spans)
-						self._collect_ref_uses_in_expr(stmt.value, bid, ref_uses, ref_use_spans)
-					elif hasattr(H, "HExprStmt") and isinstance(stmt, getattr(H, "HExprStmt")):
-						self._collect_ref_uses_in_expr(stmt.expr, bid, ref_uses, ref_use_spans)
-					elif hasattr(H, "HReturn") and isinstance(stmt, getattr(H, "HReturn")):
-						self._collect_ref_uses_in_expr(stmt.value, bid, ref_uses, ref_use_spans)
-					elif hasattr(H, "HBreak") and isinstance(stmt, getattr(H, "HBreak")):
-						val = getattr(stmt, "value", None)
-						if val is not None:
-							self._collect_ref_uses_in_expr(val, bid, ref_uses, ref_use_spans)
-					elif hasattr(H, "HContinue") and isinstance(stmt, getattr(H, "HContinue")):
-						pass
-				if arm.result is not None:
-					self._collect_ref_uses_in_expr(arm.result, bid, ref_uses, ref_use_spans)
+		if any(self._type_may_hold_ref(ty) for ty in info.sig.param_types[-len(call.args) :]):
 			return
-		if isinstance(expr, H.HVar):
-			bid_id = getattr(expr, "binding_id", None)
-			if bid_id is not None:
-				if self._is_ref_binding_id(int(bid_id)):
-					ref_uses.setdefault(bid_id, set()).add(bid)
-					if ref_use_spans is not None:
-						ref_use_spans.setdefault(bid_id, {}).setdefault(bid, getattr(expr, "loc", Span()))
-			return
-		if isinstance(expr, H.HField):
-			self._collect_ref_uses_in_expr(expr.subject, bid, ref_uses, ref_use_spans)
-			return
-		if isinstance(expr, H.HIndex):
-			self._collect_ref_uses_in_expr(expr.subject, bid, ref_uses, ref_use_spans)
-			self._collect_ref_uses_in_expr(expr.index, bid, ref_uses, ref_use_spans)
-			return
-		if isinstance(expr, H.HBorrow):
-			self._collect_ref_uses_in_expr(expr.subject, bid, ref_uses, ref_use_spans)
-			return
-		if isinstance(expr, H.HCall):
-			self._collect_ref_uses_in_expr(expr.fn, bid, ref_uses, ref_use_spans)
-			for a in expr.args:
-				self._collect_ref_uses_in_expr(a, bid, ref_uses, ref_use_spans)
-			for kw in expr.kwargs:
-				self._collect_ref_uses_in_expr(kw.value, bid, ref_uses, ref_use_spans)
-			return
-		if isinstance(expr, H.HMethodCall):
-			self._collect_ref_uses_in_expr(expr.receiver, bid, ref_uses, ref_use_spans)
-			for a in expr.args:
-				self._collect_ref_uses_in_expr(a, bid, ref_uses, ref_use_spans)
-			for kw in expr.kwargs:
-				self._collect_ref_uses_in_expr(kw.value, bid, ref_uses, ref_use_spans)
-			return
-		if isinstance(expr, H.HInvoke):
-			self._collect_ref_uses_in_expr(expr.callee, bid, ref_uses, ref_use_spans)
-			for a in expr.args:
-				self._collect_ref_uses_in_expr(a, bid, ref_uses, ref_use_spans)
-			for kw in expr.kwargs:
-				self._collect_ref_uses_in_expr(kw.value, bid, ref_uses, ref_use_spans)
-			return
-		if isinstance(expr, H.HBinary):
-			self._collect_ref_uses_in_expr(expr.left, bid, ref_uses, ref_use_spans)
-			self._collect_ref_uses_in_expr(expr.right, bid, ref_uses, ref_use_spans)
-			return
-		if isinstance(expr, H.HUnary):
-			self._collect_ref_uses_in_expr(expr.expr, bid, ref_uses, ref_use_spans)
-			return
-		if isinstance(expr, H.HTernary):
-			self._collect_ref_uses_in_expr(expr.cond, bid, ref_uses, ref_use_spans)
-			self._collect_ref_uses_in_expr(expr.then_expr, bid, ref_uses, ref_use_spans)
-			self._collect_ref_uses_in_expr(expr.else_expr, bid, ref_uses, ref_use_spans)
-			return
-		if isinstance(expr, H.HArrayLiteral):
-			for e in expr.elements:
-				self._collect_ref_uses_in_expr(e, bid, ref_uses, ref_use_spans)
-			return
+		ended = set(self._ref_binding_ids_in_expr(call.args)) - self._live_after_nested(call) - set(self._ref_binding_ids_in_expr(call.receiver))
+		state.loans = {ln for ln in state.loans if ln.ref_binding_id not in ended}
+
+	def _call_returns_optional_mut_ref(self, expr: H.HExpr) -> bool:
+		info = self._call_info_for_expr(expr)
+		return info is not None and self._is_optional_ref_type(info.sig.user_ret_type, is_mut=True)
+
+	def _call_info_is_constructor(self, expr: H.HCall) -> bool:
+		info = self._call_info_for_expr(expr)
+		return info is not None and info.target.kind is CallTargetKind.CONSTRUCTOR
 
 	def _reachable_forward(self, start: int, succs: Dict[int, List[int]]) -> Set[int]:
 		seen: Set[int] = set()
@@ -2234,6 +2166,7 @@ class BorrowChecker:
 		are properly tracked.
 		"""
 		if isinstance(expr, (H.HVar, H.HField, H.HIndex, H.HPlaceExpr)):
+			self._visit_place_operands(state, expr)
 			place = place_from_expr(expr, base_lookup=self.base_lookup)
 			if place is not None:
 				self._consume_place_value(state, place, consuming=consume, span=getattr(expr, "loc", Span()))
@@ -2254,6 +2187,7 @@ class BorrowChecker:
 				# lowered via temporary materialization in MIR; no place-loan to track.
 				self._visit_expr(state, expr.subject, consume=False, escapes=False)
 				return
+			self._visit_place_operands(state, expr.subject)
 			self._borrow_place(
 				state,
 				place,
@@ -2271,6 +2205,7 @@ class BorrowChecker:
 			if not self._is_copy(ty):
 				self._diagnostic(f"cannot copy '{user_facing_binding_name(place.base.name)}': type is not Copy", getattr(expr, "loc", Span()))
 				return
+			self._visit_place_operands(state, expr.subject)
 			self._consume_place_use(state, place, getattr(expr, "loc", Span()))
 			return
 		if hasattr(H, "HMove") and isinstance(expr, getattr(H, "HMove")):
@@ -2278,6 +2213,7 @@ class BorrowChecker:
 			if place is None:
 				self._diagnostic("move operand must be an addressable place", getattr(expr, "loc", Span()))
 				return
+			self._visit_place_operands(state, expr.subject)
 			self._force_move_place_use(state, place, getattr(expr, "loc", Span()))
 			return
 		if isinstance(expr, H.HCall):
@@ -2285,10 +2221,9 @@ class BorrowChecker:
 				self._apply_lambda_capture_moves(state, expr.fn)
 				pre_loans = set(state.loans)
 				self._add_lambda_capture_loans(state, expr.fn)
-				for arg in expr.args:
+				for arg in [*expr.args, *(kw.value for kw in expr.kwargs)]:
 					self._visit_expr(state, arg, consume=False, escapes=False)
-				for kw in expr.kwargs:
-					self._visit_expr(state, kw.value, consume=False, escapes=False)
+					self._hold_operand(state, arg)
 				# Call executes here; keep capture loans live for the duration of the call.
 				new_loans = state.loans - pre_loans
 				state.loans -= {ln for ln in new_loans if ln.temporary}
@@ -2311,6 +2246,10 @@ class BorrowChecker:
 					raise AssertionError("swap argument 0 must be an addressable place (checker bug)")
 				if b_place is None:
 					raise AssertionError("swap argument 1 must be an addressable place (checker bug)")
+				self._visit_place_operands(state, a_place_expr)
+				held = self._hold_place(state, a_place)
+				self._visit_place_operands(state, b_place_expr)
+				state.loans = state.loans - held
 				# swap reads both places (use-after-move checks) and then writes both.
 				self._consume_place_use(state, a_place, getattr(a_place_expr, "loc", Span()))
 				self._consume_place_use(state, b_place, getattr(b_place_expr, "loc", Span()))
@@ -2321,6 +2260,9 @@ class BorrowChecker:
 				# swap preserves initialized state when it succeeds.
 				self._set_state(state, a_place, PlaceState.VALID)
 				self._set_state(state, b_place, PlaceState.VALID)
+				a_loans, b_loans = self._carried_loans(state, a_place_expr), self._carried_loans(state, b_place_expr)
+				self._rebind_place_loans(state, a_place, b_loans)
+				self._rebind_place_loans(state, b_place, a_loans)
 				return
 			if intrinsic_kind is IntrinsicKind.REPLACE:
 				if len(expr.args) != 2:
@@ -2334,11 +2276,16 @@ class BorrowChecker:
 					# old value (use-after-move), lower the replacement,
 					# reject write-while-borrowed conflicts, and mark
 					# the place VALID after the swap.
+					self._visit_place_operands(state, place_base)
 					self._consume_place_use(state, place, getattr(place_base, "loc", Span()))
+					held = self._hold_place(state, place)
 					self._visit_expr(state, new_expr, consume=True, escapes=False)
+					state.loans = state.loans - held
 					if not self._reject_write_while_borrowed(state, place, getattr(place_base, "loc", Span())):
 						return
 					self._set_state(state, place, PlaceState.VALID)
+					self._result_loans[id(expr)] = self._carried_loans(state, place_base)
+					self._rebind_place_loans(state, place, self._carried_loans(state, new_expr))
 					return
 				# Named &mut T value (HVar binding, parameter, method-call
 				# return, etc.).  The underlying place's borrow rights were
@@ -2350,7 +2297,9 @@ class BorrowChecker:
 				# tracking is skipped — we don't have direct access to the
 				# underlying place from a ref-valued expression.
 				self._visit_expr(state, place_expr, consume=False, escapes=False)
+				held = self._hold_operand(state, place_expr)
 				self._visit_expr(state, new_expr, consume=True, escapes=False)
+				state.loans = state.loans - held
 				return
 
 			pre_loans = set(state.loans)
@@ -2491,13 +2440,24 @@ class BorrowChecker:
 				recv_expr = expr.receiver.subject if isinstance(expr.receiver, H.HBorrow) else expr.receiver
 				recv_place = place_from_expr(recv_expr, base_lookup=self.base_lookup)
 				if recv_place is not None and (recv_kind is not None or receiver_autoborrow is not None):
+					self._visit_place_operands(state, recv_expr)
 					kind_to_use = recv_kind
 					if kind_to_use is None and receiver_autoborrow is not None:
 						kind_to_use = LoanKind.MUT if receiver_autoborrow is SelfMode.SELF_BY_REF_MUT else LoanKind.SHARED
+					if expr.mutates_receiver and self._state_for(state, recv_place) is not PlaceState.VALID:
+						# A moved built-in receiver is reported as a use after move, like any other use of it.
+						self._visit_expr(state, expr.receiver, consume=False, escapes=False)
+						if self._state_for(state, recv_place) is not PlaceState.VALID:
+							kind_to_use = None
 					if kind_to_use is not None:
-						deferred_recv = (recv_place, kind_to_use, getattr(expr.receiver, "loc", Span()))
+						recv_span = self._best_effort_expr_span(expr.receiver)
+						if recv_span.line is None:
+							# An auto-borrowed receiver has no location of its own; the call does.
+							recv_span = self._best_effort_expr_span(expr)
+						deferred_recv = (recv_place, kind_to_use, recv_span)
 				else:
 					self._visit_expr(state, expr.receiver, consume=False, escapes=False)
+					self._hold_operand(state, expr.receiver)
 			elif param_types and params_include_receiver:
 				pty = param_types[0]
 				if pty is not None and self.type_table.get(pty).kind is not TypeKind.REF:
@@ -2506,12 +2466,19 @@ class BorrowChecker:
 					self._consume_expr(state, expr.receiver, escapes=False)
 				else:
 					self._visit_expr(state, expr.receiver, consume=False, escapes=False)
+				self._hold_operand(state, expr.receiver, pty)
 			else:
 				self._visit_expr(state, expr.receiver, consume=False, escapes=False)
+				self._hold_operand(state, expr.receiver)
 
+			# The address of a receiver inside an array is taken before the arguments are evaluated: `xs[0].add(xs.remove(1).n)`.
+			by_address = deferred_recv is not None or not params_include_receiver
+			element = place_from_expr(expr.receiver.subject if isinstance(expr.receiver, H.HBorrow) else expr.receiver, base_lookup=self.base_lookup) if by_address else None
+			held_element = self._hold_place(state, element) if element is not None and any(isinstance(p, IndexProj) for p in element.projections) else set()
 			for idx, arg in enumerate(expr.args):
 				if isinstance(arg, H.HBorrow):
 					self._visit_expr(state, arg, consume=False, escapes=False)
+					self._hold_operand(state, arg)
 					continue
 				param_idx = idx + param_offset
 				pty = param_types[param_idx] if (param_types and param_idx < len(param_types)) else None
@@ -2549,8 +2516,10 @@ class BorrowChecker:
 					param_ty=pty,
 					call_span=getattr(expr, "loc", Span()),
 				)
+			state.loans = state.loans - held_element
 			if deferred_recv is not None:
 				recv_place, kind_to_use, span = deferred_recv
+				self._end_loans_of_read_arguments(state, expr)
 				self._borrow_place(state, recv_place, kind_to_use, temporary=True, span=span)
 			new_loans = state.loans - pre_loans
 			state.loans -= {ln for ln in new_loans if ln.temporary}
@@ -2669,27 +2638,30 @@ class BorrowChecker:
 						self._force_move_place_use_implicit(
 							state, _scrut_place, getattr(expr, "loc", Span())
 						)
+			live_after_match = self._live_after_nested(expr)
+			carried_loans = self._carried_loans(state, expr.scrutinee)
 			new_loans = set(state.loans) - pre_scrut_loans
 			any_mut_loan = any(ln.kind is LoanKind.MUT for ln in new_loans)
 			any_escape = False
+			self._result_loans.pop(id(expr), None)
+			arm_ends: List[_FlowState] = []
 			for arm in expr.arms:
 				arm_state = _FlowState(place_states=dict(state.place_states), loans=set(state.loans))
 				arm_binder_ids: Set[int] = set()
 				for bname in getattr(arm, "binders", []) or []:
-					bids = self._binding_ids_for_name_in_block(arm.block, bname)
+					bids = self._binding_ids_for_name_in_block(arm.block, bname) | {int(bid) for name, bid in zip(arm.binders, arm.binder_ids) if name == bname}
 					if arm.result is not None:
 						self._collect_binding_ids_for_name_in_expr(arm.result, bname, bids)
-					self._set_state(arm_state, Place(PlaceBase(PlaceKind.LOCAL, -1, bname)), PlaceState.VALID)
-					for bid in sorted(bids):
-						base = self._base_for_binding(bid)
-						if base is None:
-							base = PlaceBase(PlaceKind.LOCAL, bid, bname)
-						self._set_state(arm_state, Place(base), PlaceState.VALID)
-						arm_binder_ids.add(int(bid))
-				arm_block = BasicBlock(id=self._current_block_id or 0, statements=list(arm.block.statements), terminator=None)
-				arm_state = self._transfer_block(arm_block, arm_state)
-				if arm.result is not None:
-					self._visit_expr(arm_state, arm.result, consume=consume, escapes=escapes)
+					self._mark_binder_valid(arm_state, bname, bids)
+					arm_binder_ids |= bids
+				# A payload that is a reference (`match xs.get(0) { Some(p) => ..`) keeps what the scrutinee borrows borrowed.
+				for bid in arm_binder_ids:
+					arm_state.loans = {ln for ln in arm_state.loans if ln.ref_binding_id != bid}
+					if self._is_ref_binding_id(bid):
+						self._bind_loans(arm_state, bid, {replace(ln, inside=True) for ln in carried_loans})
+				arm_end = self._run_arm(expr, arm.block, arm.result, arm_state, live_after_match, consume=consume, escapes=escapes)
+				if arm_end is not None:
+					arm_ends.append(arm_end)
 				# G2: detect any arm-binder escape (store + call shapes).
 				escape, store_to_outer = self._arm_binder_escapes(
 					arm.block, arm.result, arm_binder_ids,
@@ -2710,17 +2682,111 @@ class BorrowChecker:
 							"this would extend exclusive access to the scrutinee",
 							getattr(arm, "loc", Span()),
 						)
+			# Continue with the join of the arms that reach the end of the match.
+			self._join_arms(state, arm_ends)
 			# G1 / G2: drop loans only when no escape was detected.
 			# Otherwise keep them live — F2 owner-extends contract
 			# for shared, conservative-but-sound for mut.
 			if not any_escape:
 				state.loans -= new_loans
 			return
-		if isinstance(expr, H.HArrayLiteral):
-			for el in expr.elements:
-				self._visit_expr(state, el, consume=False, escapes=False)
+		if isinstance(expr, H.HTryExpr):
+			live_after_try = self._live_after_nested(expr)
+			self._result_loans[id(expr)] = set()
+			before = _FlowState(place_states=dict(state.place_states), loans=set(state.loans))
+			self._visit_expr(state, expr.attempt, consume=False, escapes=False)
+			arm_ends = [_FlowState(place_states=dict(state.place_states), loans=set(state.loans))]
+			for try_arm in expr.arms:
+				arm_state = _FlowState(place_states=dict(before.place_states), loans=set(before.loans))
+				if try_arm.binder is not None:
+					bids = self._binding_ids_for_name_in_block(try_arm.block, try_arm.binder)
+					if try_arm.result is not None:
+						self._collect_binding_ids_for_name_in_expr(try_arm.result, try_arm.binder, bids)
+					self._mark_binder_valid(arm_state, try_arm.binder, bids)
+				arm_end = self._run_arm(expr, try_arm.block, try_arm.result, arm_state, live_after_try, consume=consume, escapes=escapes)
+				if arm_end is not None:
+					arm_ends.append(arm_end)
+			self._join_arms(state, arm_ends)
 			return
-		# Literals and other rvalues need no action.
+		if isinstance(expr, H.HUnsafeExpr):
+			self._result_loans.pop(id(expr), None)
+			end = self._run_arm(expr, expr.body, expr.result, state, self._live_after_nested(expr), consume=consume, escapes=escapes)
+			self._join_arms(state, [end] if end is not None else [])
+			return
+		operands = self._literal_operands(expr)
+		if isinstance(expr, H.HFString):
+			operands = [hole.expr for hole in expr.holes]
+		elif isinstance(expr, H.HCast):
+			operands = [expr.value]
+		held: Set[Loan] = set()
+		for operand in operands:
+			self._visit_expr(state, operand, consume=False, escapes=False)
+			held |= self._hold_operand(state, operand)
+		state.loans = state.loans - held
+		# Literals and names of functions and types need no action.
+
+	def _mark_binder_valid(self, state: _FlowState, name: str, binding_ids: Set[int]) -> None:
+		"""A binder of an arm holds a value where the arm starts."""
+		self._set_state(state, Place(PlaceBase(PlaceKind.LOCAL, -1, name)), PlaceState.VALID)
+		for bid in sorted(binding_ids):
+			self._set_state(state, Place(self._base_for_binding(bid) or PlaceBase(PlaceKind.LOCAL, bid, name)), PlaceState.VALID)
+
+	def _live_after_nested(self, expr: H.HExpr) -> Set[int]:
+		"""The refs used after `expr`, by the rest of the current statement or by what follows it."""
+		return self._current_live_after | set(self._ref_binding_ids_in_expr(self._current_node, skip=expr))
+
+	def _run_arm(
+		self,
+		owner: H.HExpr,
+		block: H.HBlock,
+		result: Optional[H.HExpr],
+		in_state: _FlowState,
+		live_after: Set[int],
+		*,
+		consume: bool,
+		escapes: bool,
+	) -> Optional[_FlowState]:
+		"""
+		Check a block nested in the expression `owner`, then its result expression.
+
+		Returns the state in which it reaches the end of `owner`, or None if it never does.  A state that leaves it by
+		`break`, `continue` or a throw goes on from the statement around `owner`.
+		"""
+		exits: Dict[str, Set[int]] = {_EXIT_NEXT: live_after | set(self._ref_binding_ids_in_expr(result))}
+		targets: Dict[str, Tuple[int, ...]] = {}
+		around = self._current_block
+		if around is not None:
+			targets = {_EXIT_BREAK: (around.break_target,), _EXIT_CONTINUE: (around.continue_target,), _EXIT_CATCH: around.handlers}
+			targets = {name: ids for name, ids in targets.items() if ids and ids[0] is not None}
+			exits.update({name: set().union(*(self._ref_live_in.get(i, set()) for i in ids)) for name, ids in targets.items()})
+		ends = self._run_flow(block, in_state, exits, nested=True)
+		for name, ids in targets.items():
+			if name in ends:
+				# Leaving the statement ends its temporaries.
+				ends[name].loans = {ln for ln in ends[name].loans if ln.ref_binding_id is not None or ln in self._statement_loans}
+				self._early_exits.extend((i, ends[name]) for i in ids)
+		state = ends.get(_EXIT_NEXT)
+		if state is None:
+			return None
+		if result is not None:
+			prev_node, prev_live_after = self._current_node, self._current_live_after
+			self._current_node, self._current_live_after = result, live_after
+			self._visit_expr(state, result, consume=consume, escapes=escapes)
+			self._result_loans.setdefault(id(owner), set()).update(self._carried_loans(state, result))
+			self._current_node, self._current_live_after = prev_node, prev_live_after
+		# What the block borrowed ends with it, except for the refs that are used later.
+		state.loans = {ln for ln in state.loans if (ln in in_state.loans if ln.ref_binding_id is None else ln.ref_binding_id in live_after or ln.ref_binding_id in self._unused_ref_scopes or ln.ref_binding_id in self._outer_unused_refs)}
+		return state
+
+	def _join_arms(self, state: _FlowState, ends: List[_FlowState]) -> None:
+		"""Set `state` to the join of the arms' end states.  Nothing follows if no arm reaches the end."""
+		if not ends:
+			return
+		joined = ends[0]
+		for end in ends[1:]:
+			joined = self._join_states(joined, end)
+		state.place_states = joined.place_states
+		state.loans = joined.loans
 
 	def _transfer_block(self, block: BasicBlock, in_state: _FlowState) -> _FlowState:
 		"""
@@ -2731,8 +2797,13 @@ class BorrowChecker:
 		prev_stmt_span = self._current_stmt_span
 		prev_stmt_index = self._current_stmt_index
 		prev_block_stmts = self._current_block_stmts
+		prev_node = self._current_node
+		prev_live_after = self._current_live_after
+		prev_around = self._current_block
+		prev_statement_loans = self._statement_loans
+		self._current_block = block
 		self._current_block_id = block.id
-		self._current_block_stmts = block.statements
+		self._current_block_stmts = [*block.prefix, *block.statements]
 		try:
 			state = _FlowState(
 				place_states=dict(in_state.place_states),
@@ -2752,16 +2823,15 @@ class BorrowChecker:
 				else:
 					shadow_block = H.HBlock(statements=list(block.statements))
 					bids = self._binding_ids_for_name_in_block(shadow_block, catch_binder)
-				self._set_state(state, Place(PlaceBase(PlaceKind.LOCAL, -1, catch_binder)), PlaceState.VALID)
-				for bid in sorted(bids):
-					base = self._base_for_binding(bid)
-					if base is None:
-						base = PlaceBase(PlaceKind.LOCAL, bid, catch_binder)
-					self._set_state(state, Place(base), PlaceState.VALID)
+				self._mark_binder_valid(state, catch_binder, bids)
+			self._add_throw_exits(block, state)
 			for stmt_i, stmt in enumerate(block.statements):
 				stmt_loc = getattr(stmt, "loc", None)
 				self._current_stmt_span = stmt_loc if isinstance(stmt_loc, Span) else Span.from_loc(stmt_loc)
-				self._current_stmt_index = stmt_i
+				self._current_stmt_index = len(block.prefix) + stmt_i
+				self._current_node = stmt.value if isinstance(stmt, H.HLet) or (isinstance(stmt, H.HAssign) and _rebound_binding_id(stmt) is not None) else stmt
+				self._current_live_after = self._ref_live_after_stmt[block.id][stmt_i]
+				self._statement_loans = set(state.loans)
 				if isinstance(stmt, H.HLet):
 					if isinstance(stmt.value, H.HBorrow):
 						place = place_from_expr(stmt.value.subject, base_lookup=self.base_lookup)
@@ -2773,6 +2843,7 @@ class BorrowChecker:
 							else:
 								self._diagnostic("cannot borrow from a non-lvalue expression", getattr(stmt.value, "loc", Span()))
 						else:
+							self._visit_place_operands(state, stmt.value.subject)
 							self._borrow_place(
 								state,
 								place,
@@ -2780,23 +2851,18 @@ class BorrowChecker:
 								span=getattr(stmt.value, "loc", Span()),
 								ref_binding_id=getattr(stmt, "binding_id", None),
 							)
+							if getattr(stmt, "binding_id", None) is not None:
+								self._bind_loans(state, int(stmt.binding_id), self._loans_through_ref(state, place, is_mut=stmt.value.is_mut))
 					else:
 						if isinstance(stmt.value, H.HLambda):
 							self._report_lambda_escape_if_borrowed(stmt.value, span=getattr(stmt.value, "loc", Span()))
-						self._consume_expr(state, stmt.value, escapes=False)
+						self._check_bound_value(state, stmt.value, getattr(stmt, "binding_id", None), rebind=False)
 					if getattr(stmt, "binding_id", None) is not None:
 						base = PlaceBase(PlaceKind.LOCAL, stmt.binding_id, stmt.name)
 					else:
 						base = self.base_lookup(H.HVar(stmt.name))
 					if base is not None:
 						self._set_state(state, Place(base), PlaceState.VALID)
-					dst_rid = getattr(stmt, "binding_id", None)
-					if self._is_ref_binding_id(dst_rid) or self._call_returns_optional_ref(stmt.value):
-						src_rid = self._ref_binding_id_from_expr(stmt.value)
-						if src_rid is not None:
-							self._clone_loans_from_ref(state, src_rid, int(dst_rid), drop_dst=False)
-						else:
-							self._borrow_from_optional_ref_call(state, stmt.value, dst_rid)
 				elif isinstance(stmt, H.HAssign):
 					tgt_place = place_from_expr(stmt.target, base_lookup=self.base_lookup)
 					if (
@@ -2809,9 +2875,13 @@ class BorrowChecker:
 						if bid is not None and self.binding_types is not None:
 							ty = self.binding_types.get(bid)
 							if ty is not None and self.type_table.get(ty).kind is TypeKind.REF:
+								place = place_from_expr(stmt.value.subject, base_lookup=self.base_lookup)
+								reborrowed: Set[Loan] = set()
+								if place is not None:
+									self._visit_place_operands(state, stmt.value.subject)
+									reborrowed = self._loans_through_ref(state, place, is_mut=stmt.value.is_mut)
 								# Rebind: drop any prior loan tied to this ref binding id.
 								state.loans = {ln for ln in state.loans if ln.ref_binding_id != bid}
-								place = place_from_expr(stmt.value.subject, base_lookup=self.base_lookup)
 								if place is None:
 									if stmt.value.is_mut:
 										self._diagnostic("cannot borrow from a non-lvalue expression", getattr(stmt.value, "loc", Span()))
@@ -2827,11 +2897,14 @@ class BorrowChecker:
 										span=getattr(stmt.value, "loc", Span()),
 										ref_binding_id=bid,
 									)
+									self._bind_loans(state, int(bid), reborrowed)
 								if tgt_place is not None:
 									self._set_state(state, tgt_place, PlaceState.VALID)
-								self._drop_dead_ref_bound_loans_after_stmt(state, block.id, stmt_i)
+								self._drop_dead_ref_bound_loans(state)
+								self._add_throw_exits(block, state)
 								continue
-					self._consume_expr(state, stmt.value, escapes=False)
+					self._check_bound_value(state, stmt.value, _rebound_binding_id(stmt), rebind=True)
+					self._visit_place_operands(state, stmt.target)
 					if tgt_place is not None:
 						# MVP rule: do not silently "drop" active borrows on assignment.
 						# Instead, reject the write while any *live* loan overlaps the target.
@@ -2849,30 +2922,18 @@ class BorrowChecker:
 						if tgt_span.line is None and self._current_stmt_span is not None and self._current_stmt_span.line is not None:
 							tgt_span = self._current_stmt_span
 						self._diagnostic("assignment target is not an lvalue", tgt_span)
-					if (
-						isinstance(stmt.target, H.HPlaceExpr)
-						and not stmt.target.projections
-						and isinstance(stmt.target.base, H.HVar)
-						and not isinstance(stmt.value, H.HBorrow)
-					):
-						dst_rid = getattr(stmt.target.base, "binding_id", None)
-						if self._is_ref_binding_id(dst_rid) or self._call_returns_optional_ref(stmt.value):
-							src_rid = self._ref_binding_id_from_expr(stmt.value)
-							if src_rid is not None:
-								self._clone_loans_from_ref(state, src_rid, int(dst_rid), drop_dst=True)
-							else:
-								self._borrow_from_optional_ref_call(state, stmt.value, dst_rid)
 				elif hasattr(H, "HAugAssign") and isinstance(stmt, getattr(H, "HAugAssign")):
 					# Augmented assignment reads and writes the target place.
 					#
 					# Read: use-after-move checks apply because `x += y` must read the old `x`.
 					# Write: freeze-while-borrowed applies because it mutates the place.
 					self._consume_expr(state, stmt.value, escapes=False)
+					self._visit_place_operands(state, stmt.target)
 					tgt = place_from_expr(stmt.target, base_lookup=self.base_lookup)
 					tgt_span = getattr(stmt, "loc", getattr(stmt.target, "loc", Span()))
 					if tgt is None:
 						self._diagnostic("assignment target is not an lvalue", tgt_span)
-						self._drop_dead_ref_bound_loans_after_stmt(state, block.id, stmt_i)
+						self._drop_dead_ref_bound_loans(state)
 						continue
 					# Read the old value (may mark moved for move-only types if used as a value).
 					self._consume_place_use(state, tgt, tgt_span)
@@ -2888,170 +2949,210 @@ class BorrowChecker:
 					self._eval_temporary(state, stmt.expr)
 				elif isinstance(stmt, H.HThrow):
 					self._consume_expr(state, stmt.value, escapes=False)
-				# other stmts: continue
-				self._drop_dead_ref_bound_loans_after_stmt(state, block.id, stmt_i)
+				elif isinstance(stmt, H.HAssert):
+					self._eval_temporary(state, stmt.cond)
+					if stmt.msg is not None:
+						self._eval_temporary(state, stmt.msg)
+				# The rest evaluates nothing (a local constant, a rethrow) or ends the block (`_build_cfg`).
+				self._drop_dead_ref_bound_loans(state)
+				self._add_throw_exits(block, state)
 
 			# Terminator expressions
 			term = block.terminator
 			if term and term.kind == "branch" and term.cond is not None:
+				self._current_node = term.cond
+				self._current_live_after = self._ref_live_out[block.id]
+				self._statement_loans = set(state.loans)
 				self._eval_temporary(state, term.cond)
 			# return/throw values were evaluated (and temp-borrow dropped) in the stmt loop
 
 			return state
 		finally:
+			self._current_block = prev_around
 			self._current_block_id = prev_block
 			self._current_stmt_span = prev_stmt_span
 			self._current_stmt_index = prev_stmt_index
 			self._current_block_stmts = prev_block_stmts
+			self._current_node = prev_node
+			self._current_live_after = prev_live_after
+			self._statement_loans = prev_statement_loans
+
+	def _add_throw_exits(self, block: BasicBlock, state: _FlowState) -> None:
+		"""A throw at this point can enter the handlers with the current loans.  (Moves in a `try` body are not joined.)"""
+		self._early_exits.extend((handler, _FlowState(loans=set(state.loans))) for handler in block.handlers)
+
+	def _check_bound_value(self, state: _FlowState, value: H.HExpr, dst_rid: Optional[int], *, rebind: bool) -> None:
+		"""Check a value that `dst_rid` receives; a reference takes over the loans that its value carries."""
+		before = set(state.loans)
+		self._consume_expr(state, value, escapes=False)
+		if dst_rid is None or not self._is_ref_binding_id(dst_rid):
+			return
+		loans = self._carried_loans(state, value)
+		if loans:
+			# The borrows made by the value belong to the binding now.
+			state.loans = {ln for ln in state.loans if ln in before or ln.ref_binding_id is not None}
+		if rebind:
+			state.loans = {ln for ln in state.loans if ln.ref_binding_id != dst_rid}
+		self._bind_loans(state, int(dst_rid), loans)
 
 	def check_block(self, block: H.HBlock) -> List[Diagnostic]:
 		"""Run move tracking on a HIR block by building a CFG and flowing states."""
 		self.diagnostics.clear()
 		self._catch_binders_by_block = {}
 		self._synthetic_ref_binding_ids.clear()
-		blocks, entry_id, scopes = self._build_cfg(block)
-		# Build region info for explicit borrows.
-		#
-		# NLL-lite: borrow bindings live until last use within their lexical scope.
-		# We approximate scope boundaries using the structured-CFG construction:
-		# each nested HIR block corresponds to a set of CFG blocks, and the borrow
-		# lifetime is capped to that smallest enclosing scope.
-		self._ref_live_blocks = self._build_regions(blocks, scopes)
-		if self._ref_live_blocks is None:
-			self._ref_witness_in = None
-			self._ref_live_after_stmt = None
-			self._ref_no_use_ids = None
-		self._block_facts_in = self._build_block_facts(blocks)
-		in_states: Dict[int, _FlowState] = {b.id: _FlowState() for b in blocks}
+		self._result_loans.clear()
+		self._capture_diagnostics.clear()
+		self._next_block_id = 0
 		# Parameters are initialized at function entry.
-		entry_state = in_states.get(entry_id)
-		if entry_state is not None and self.fn_types:
-			for base in self.fn_types.keys():
-				if base.kind is PlaceKind.PARAM or base.name == "self":
-					entry_state.place_states[Place(base)] = PlaceState.VALID
+		entry_state = _FlowState()
+		for base in self.fn_types.keys():
+			if base.kind is PlaceKind.PARAM or base.name == "self":
+				entry_state.place_states[Place(base)] = PlaceState.VALID
+		self._run_flow(block, entry_state, {_EXIT_NEXT: set()}, nested=False)
+		return self.diagnostics
+
+	def _run_flow(self, block: H.HBlock, in_state: _FlowState, live_exits: Dict[str, Set[int]], *, nested: bool) -> Dict[str, _FlowState]:
+		"""
+		Flow states through one block until they are stable.
+
+		`live_exits` names the ways out that exist here, with the refs used after each.  Returns the states of those that
+		are reached.  A nested flow starts in the middle of the block that contains it and restores that block's context.
+		"""
+		blocks, entry_id, scopes, exit_ids = self._build_cfg(block, exits=list(live_exits), nested=nested)
+		saved = (self._ref_live_in, self._ref_live_out, self._ref_live_after_stmt, self._ref_witness_in, self._unused_ref_scopes, self._outer_unused_refs, self._block_facts_in, self._early_exits, self.diagnostics)
+		outer_block = self._current_block_id
+		base_facts = (self._block_facts_in or {}).get(outer_block, set()) if nested else set()
+		outer_witness = (self._ref_witness_in or {}).get(outer_block, {}) if nested else {}
+		if nested:
+			self._outer_unused_refs = self._outer_unused_refs | set(self._unused_ref_scopes)
+		# Borrow bindings live until last use within their lexical scope.  Each nested HIR block corresponds to a set of CFG
+		# blocks; `scopes` approximates the lexical scopes by those sets.
+		self._build_regions(list(blocks.values()), scopes, {exit_ids[name]: live for name, live in live_exits.items()}, outer_witness)
+		self._block_facts_in = self._build_block_facts(list(blocks.values()), base_facts)
+		reached: Dict[int, _FlowState] = {entry_id: in_state}
+		found: Dict[int, List[Diagnostic]] = {}
 		worklist = [entry_id]
 		while worklist:
 			bid = worklist.pop()
-			blk = blocks[bid]
-			in_state = in_states[bid]
-			out_state = self._transfer_block(blk, in_state)
-			succs = blk.terminator.targets if blk.terminator else []
-			for succ in succs:
-				prev = in_states.get(succ, _FlowState())
-				merged = self._merge_states(prev, out_state, succ)
+			# A block is checked again when more states reach it; its last check reports.
+			self.diagnostics = [d for d in found.get(bid, []) if any(d is kept for kept in self._capture_diagnostics)]
+			found[bid] = self.diagnostics
+			self._early_exits = []
+			out_state = self._transfer_block(blocks[bid], reached[bid])
+			term = blocks[bid].terminator
+			for succ, state in [*((target, out_state) for target in (term.targets if term else [])), *self._early_exits]:
+				prev = reached.get(succ)
+				merged = self._merge_states(prev if prev is not None else _FlowState(), state, succ)
 				if merged != prev:
-					in_states[succ] = merged
+					reached[succ] = merged
 					worklist.append(succ)
-		return self.diagnostics
+		self._ref_live_in, self._ref_live_out, self._ref_live_after_stmt, self._ref_witness_in, self._unused_ref_scopes, self._outer_unused_refs, self._block_facts_in, self._early_exits, self.diagnostics = saved
+		self.diagnostics.extend(chain.from_iterable(found.values()))
+		return {name: reached[exit_id] for name, exit_id in exit_ids.items() if exit_id in reached}
 
 	def _merge_states(self, a: _FlowState, b: _FlowState, block_id: int) -> _FlowState:
-		"""Join two place-state maps using merge_place_state as the meet operator."""
-		result = _FlowState(place_states=dict(a.place_states), loans=self._filter_live_loans(a.loans, block_id))
+		"""Join two states at the start of a block, with only the loans that are live there."""
+		return self._join_states(_FlowState(a.place_states, self._filter_live_loans(a.loans, block_id)), _FlowState(b.place_states, self._filter_live_loans(b.loans, block_id)))
+
+	@staticmethod
+	def _join_states(a: _FlowState, b: _FlowState) -> _FlowState:
+		"""Join two states using merge_place_state as the meet operator."""
+		result = _FlowState(place_states=dict(a.place_states), loans=a.loans | b.loans)
 		for place, state_b in b.place_states.items():
 			state_a = result.place_states.get(place, PlaceState.UNINIT)
 			if state_a is state_b:
 				continue
 			result.place_states[place] = merge_place_state(state_a, state_b)
-		# Region-aware merge: keep only loans live at this join.
-		result.loans |= self._filter_live_loans(b.loans, block_id)
 		return result
 
-	def _build_cfg(self, block: H.HBlock) -> Tuple[List[BasicBlock], int, List[Set[int]]]:
+	def _build_cfg(self, block: H.HBlock, *, exits: List[str], nested: bool) -> Tuple[Dict[int, BasicBlock], int, List[Set[int]], Dict[str, int]]:
 		"""
 		Lower a structured HIR block into a rudimentary CFG.
 
 		Each HIf/HLoop/HTry introduces new blocks with branch/jump terminators.
 		Tail statements after a control construct are placed in a continuation
 		block so successors join correctly. Return/throw terminate a block with
-		no successors.
+		no successors; break/continue jump to the end or the head of their loop.
+
+		Returns the blocks by id, the entry id, the scopes, and an empty block for each way out named in `exits`.
 		"""
-		blocks: List[BasicBlock] = []
+		blocks: Dict[int, BasicBlock] = {}
 		# Each `build(...)` invocation corresponds to one lexical scope (HIR block)
 		# and returns the set of CFG blocks created for that scope. We keep those
 		# sets so borrow regions can approximate lexical lifetimes without NLL.
 		scope_sets: List[Set[int]] = []
 
 		def new_block() -> BasicBlock:
-			bb = BasicBlock(id=len(blocks))
-			blocks.append(bb)
+			bb = BasicBlock(id=self._next_block_id)
+			self._next_block_id += 1
+			blocks[bb.id] = bb
 			return bb
 
-		exit_block = new_block()
-		exit_block.terminator = Terminator(kind="jump", targets=[])
-		exit_id = exit_block.id
+		exit_ids: Dict[str, int] = {}
+		for name in exits:
+			exit_block = new_block()
+			exit_block.terminator = Terminator(kind="jump", targets=[])
+			exit_ids[name] = exit_block.id
 
-		def add_backedge(body_ids: List[int], body_entry: int, exit_id: int) -> None:
-			for bid in body_ids:
-				bb = blocks[bid]
-				if bb.terminator and exit_id in bb.terminator.targets and bb.terminator.kind == "jump":
-					if body_entry not in bb.terminator.targets:
-						bb.terminator.targets.append(body_entry)
-
-		def build(stmts: List[H.HStmt], cont: int) -> Tuple[int, List[int]]:
+		def build(stmts: List[H.HStmt], cont: int, brk: Optional[int], cnt: Optional[int], handlers: Tuple[int, ...], prefix: List[H.HStmt]) -> Tuple[int, List[int]]:
 			bb = new_block()
+			bb.break_target, bb.continue_target, bb.handlers, bb.prefix = brk, cnt, handlers, prefix
 			ids = [bb.id]
 			idx = 0
 			while idx < len(stmts):
 				stmt = stmts[idx]
-				if isinstance(stmt, H.HBlock):
+				if isinstance(stmt, (H.HBlock, H.HUnsafeBlock)):
 					# Inline nested blocks so move/borrow tracking sees desugared constructs.
-					stmts = stmts[:idx] + stmt.statements + stmts[idx + 1 :]
+					inner = stmt.block if isinstance(stmt, H.HUnsafeBlock) else stmt
+					stmts = stmts[:idx] + inner.statements + stmts[idx + 1 :]
 					continue
+				if isinstance(stmt, (H.HIf, H.HLoop, H.HTry)):
+					tail = stmts[idx + 1 :]
+					cont_entry, cont_ids = (cont, [])
+					if tail:
+						cont_entry, cont_ids = build(tail, cont, brk, cnt, handlers, [*prefix, *stmts[: idx + 1]] if nested else [])
+					ids.extend(cont_ids)
 				if isinstance(stmt, H.HIf):
-					tail = stmts[idx + 1 :]
-					cont_entry, cont_ids = (cont, [])
-					if tail:
-						cont_entry, cont_ids = build(tail, cont)
-					then_entry, then_ids = build(stmt.then_block.statements, cont_entry)
-					else_entry, else_ids = build(stmt.else_block.statements if stmt.else_block else [], cont_entry)
+					then_entry, then_ids = build(stmt.then_block.statements, cont_entry, brk, cnt, handlers, [])
+					else_entry, else_ids = build(stmt.else_block.statements if stmt.else_block else [], cont_entry, brk, cnt, handlers, [])
 					bb.terminator = Terminator(kind="branch", targets=[then_entry, else_entry], cond=stmt.cond)
-					ids.extend(then_ids + else_ids + cont_ids)
-					scope_sets.append(set(ids))
-					return bb.id, ids
-				if isinstance(stmt, H.HLoop):
-					tail = stmts[idx + 1 :]
-					cont_entry, cont_ids = (cont, [])
-					if tail:
-						cont_entry, cont_ids = build(tail, cont)
-					body_entry, body_ids = build(stmt.body.statements, cont_entry)
-					bb.terminator = Terminator(kind="branch", targets=[body_entry, cont_entry], cond=None)
-					add_backedge(body_ids, body_entry, cont_entry)
-					ids.extend(body_ids + cont_ids)
-					scope_sets.append(set(ids))
-					return bb.id, ids
-				if isinstance(stmt, H.HTry):
-					tail = stmts[idx + 1 :]
-					cont_entry, cont_ids = (cont, [])
-					if tail:
-						cont_entry, cont_ids = build(tail, cont)
-					body_entry, body_ids = build(stmt.body.statements, cont_entry)
-					catch_entries = []
-					catch_ids: List[int] = []
+					ids.extend(then_ids + else_ids)
+				elif isinstance(stmt, H.HLoop):
+					# The edge from the head to the continuation keeps a loop without `break` connected to what follows it.
+					head = new_block()
+					body_entry, body_ids = build(stmt.body.statements, head.id, cont_entry, head.id, handlers, [])
+					head.terminator = Terminator(kind="branch", targets=[body_entry, cont_entry], cond=None)
+					bb.terminator = Terminator(kind="jump", targets=[head.id])
+					ids.extend([head.id, *body_ids])
+				elif isinstance(stmt, H.HTry):
+					catch_entries: List[int] = []
 					for arm in stmt.catches:
-						entry, ids_arm = build(arm.block.statements, cont_entry)
+						entry, ids_arm = build(arm.block.statements, cont_entry, brk, cnt, handlers, [])
 						catch_entries.append(entry)
-						catch_ids.extend(ids_arm)
+						ids.extend(ids_arm)
 						if arm.binder is not None:
 							self._catch_binders_by_block[entry] = (
 								arm.binder, getattr(arm, "binder_id", None))
-					targets = [body_entry] + catch_entries
-					bb.terminator = Terminator(kind="branch", targets=targets, cond=None)
-					ids.extend(body_ids + catch_ids + cont_ids)
-					scope_sets.append(set(ids))
-					return bb.id, ids
-				if isinstance(stmt, (H.HReturn, H.HThrow)):
+					body_entry, body_ids = build(stmt.body.statements, cont_entry, brk, cnt, (*catch_entries, *handlers), [])
+					bb.terminator = Terminator(kind="branch", targets=[body_entry, *catch_entries], cond=None)
+					ids.extend(body_ids)
+				elif isinstance(stmt, (H.HReturn, H.HThrow)):
 					bb.statements.append(stmt)
 					bb.terminator = Terminator(kind="return" if isinstance(stmt, H.HReturn) else "throw", targets=[], value=stmt.value)
-					scope_sets.append(set(ids))
-					return bb.id, ids
-				bb.statements.append(stmt)
-				idx += 1
+				elif isinstance(stmt, H.HRethrow):
+					bb.terminator = Terminator(kind="throw", targets=[])
+				elif isinstance(stmt, (H.HBreak, H.HContinue)):
+					target = brk if isinstance(stmt, H.HBreak) else cnt
+					bb.terminator = Terminator(kind="jump", targets=[target] if target is not None else [])
+				else:
+					bb.statements.append(stmt)
+					idx += 1
+					continue
+				break
 			if bb.terminator is None:
 				bb.terminator = Terminator(kind="jump", targets=[cont])
 			scope_sets.append(set(ids))
 			return bb.id, ids
 
-		entry, ids = build(block.statements, exit_id)
-		# Ensure the top-level scope is recorded.
-		scope_sets.append(set(ids))
-		return blocks, entry, scope_sets
+		entry, ids = build(block.statements, exit_ids[_EXIT_NEXT], exit_ids.get(_EXIT_BREAK), exit_ids.get(_EXIT_CONTINUE), (exit_ids[_EXIT_CATCH],) if _EXIT_CATCH in exit_ids else (), [])
+		return blocks, entry, scope_sets, exit_ids

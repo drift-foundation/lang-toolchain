@@ -30,6 +30,9 @@ class _CaptureUsage:
 	borrow_mut: bool = False
 	move: bool = False
 	write: bool = False
+	# Receiver of a built-in mutating method (`xs.push(..)`): captured `&mut` like a write, but the body may also borrow
+	# the value elsewhere.
+	mutated: bool = False
 	span: Span = Span()
 
 
@@ -114,6 +117,7 @@ def discover_captures(
 		borrow_mut: bool = False,
 		move: bool = False,
 		write: bool = False,
+		mutated: bool = False,
 	) -> None:
 		if root is None or root in lambda_local_ids:
 			return
@@ -131,6 +135,7 @@ def discover_captures(
 		entry.borrow_mut = entry.borrow_mut or borrow_mut
 		entry.move = entry.move or move
 		entry.write = entry.write or write
+		entry.mutated = entry.mutated or mutated
 
 	def _flatten_field_chain(expr: H.HExpr) -> tuple[H.BindingId | None, list[str], str | None] | None:
 		# HPlaceExpr (canonical place)
@@ -184,6 +189,7 @@ def discover_captures(
 				borrow_mut=usage_kind == "borrow_mut",
 				move=usage_kind == "move",
 				write=usage_kind == "write",
+				mutated=usage_kind == "mutated",
 			)
 		if isinstance(place, H.HPlaceExpr):
 			for proj in place.projections:
@@ -199,6 +205,11 @@ def discover_captures(
 			return
 		if isinstance(e, H.HBorrow):
 			_walk_place_expr(e.subject, usage_kind="borrow_mut" if e.is_mut else "borrow_shared")
+			return
+		if isinstance(e, H.HMethodCall) and e.mutates_receiver and isinstance(e.receiver, (H.HVar, H.HField, H.HPlaceExpr)):
+			_walk_place_expr(e.receiver, usage_kind="mutated")
+			for arg in e.args:
+				_walk_expr(arg)
 			return
 		if isinstance(e, H.HVar):
 			_add_usage(e.binding_id, [], getattr(e, "span", Span()), root_name=e.name, read=True)
@@ -383,6 +394,7 @@ def discover_captures(
 			entry.borrow_mut = entry.borrow_mut or use.borrow_mut
 			entry.move = entry.move or use.move
 			entry.write = entry.write or use.write
+			entry.mutated = entry.mutated or use.mutated
 			if entry.span == Span():
 				entry.span = use.span
 		seen_names: set[str] = set()
@@ -456,7 +468,7 @@ def discover_captures(
 			use = root_usage.get(root_id)
 			if use is None:
 				continue
-			if use.write or use.borrow_mut:
+			if use.write or use.borrow_mut or use.mutated:
 				name = explicit_names.get(root_id, "value")
 				span = use.span if use.span != Span() else cap.span
 				diags.append(
@@ -493,9 +505,9 @@ def discover_captures(
 		elif use.borrow_mut or use.write:
 			kind = C.HCaptureKind.REF_MUT
 		elif use.borrow_shared:
-			kind = C.HCaptureKind.REF
-		elif use.read:
-			kind = C.HCaptureKind.MOVE if capture_as_move else C.HCaptureKind.REF
+			kind = C.HCaptureKind.REF_MUT if use.mutated else C.HCaptureKind.REF
+		elif use.read or use.mutated:
+			kind = C.HCaptureKind.MOVE if capture_as_move else C.HCaptureKind.REF_MUT if use.mutated else C.HCaptureKind.REF
 		else:
 			continue
 		# A MOVE-kind capture of a PROJECTED place (a struct field, not a
@@ -551,7 +563,7 @@ def discover_captures(
 		for cap_b in captures[i + 1 :]:
 			if not _overlaps(cap_a.key, cap_b.key):
 				continue
-			if cap_a.kind is C.HCaptureKind.REF and cap_b.kind is C.HCaptureKind.REF:
+			if all(cap.kind is C.HCaptureKind.REF or (cap.kind is C.HCaptureKind.REF_MUT and not (usage[cap.key].borrow_mut or usage[cap.key].write)) for cap in (cap_a, cap_b)):
 				continue
 			diags.append(
 				_cap_diag(

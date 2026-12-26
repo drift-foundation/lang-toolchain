@@ -1,0 +1,10 @@
+module main;
+
+// `p` is captured implicitly.  Expected: exit 2.  Observed: "drift_alloc_array: out of memory", abort.
+fn add(p: &mut Array<Int>) nothrow -> Void { (| | nothrow => { p.push(9); })(); }
+
+pub fn main() nothrow -> Int {
+	var xs: Array<Int> = [1];
+	add(xs);
+	return xs.len;
+}

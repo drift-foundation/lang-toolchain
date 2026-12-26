@@ -1,0 +1,6 @@
+{
+  "description": "Positive companion of array_push_while_element_borrowed_rejected: every built-in Array mutator runs once the borrows of the array have ended, including a borrow per loop iteration, within a match arm, and of another field.",
+  "exit_code": 0,
+  "stderr": "",
+  "stdout": "a z c ca\nc a b \nonly \na b c aa bb cc \na b c ac tail \na b c new a logged a \n"
+}

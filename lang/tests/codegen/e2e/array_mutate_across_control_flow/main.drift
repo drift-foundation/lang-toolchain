@@ -1,0 +1,172 @@
+module main;
+
+import std.console as console;
+
+// Array mutators in match arms, loops, arguments, `try` and assertions, once the borrows of the array have ended on every path that
+// reaches them.  Elements are Strings, so a stale element reference or a wrong drop shows up in the sanitizer lanes.
+
+pub error Odd { n: Int }
+
+fn join(xs: &Array<String>) nothrow -> String {
+	var s = "";
+	for x in xs { s = s + *x + " "; }
+	return s;
+}
+
+fn mk() nothrow -> Array<String> { return ["a", "b", "c"]; }
+
+fn even(n: Int) -> Int {
+	if n % 2 == 1 { throw Odd(n = n); }
+	return n;
+}
+
+fn payload_of_get() nothrow -> Void {
+	var xs = mk();
+	var i = 0;
+	while i < 9 {
+		match xs.get(i) {
+			Some(p) => {
+				val s = *p + *p;
+				if xs.len < 6 { xs.push(s); } else { xs.truncate(4); }
+			},
+			None => { xs.push("end"); break; }
+		}
+		i += 1;
+	}
+	val first = xs.get(0);
+	val kept = match first { Some(p) => { *p }, None => { "" } };
+	xs.clear();
+	xs.push(kept);
+	console.println(join(xs));
+}
+
+fn rebound_in_arm(limit: Int) nothrow -> Void {
+	var xs = mk();
+	var ys = mk();
+	var r = &ys[0];
+	match xs.get(limit) {
+		Some(p) => { r = p; },
+		None => { r = &ys[1]; }
+	}
+	val seen = *r;
+	xs.push(seen);
+	ys.push(seen);
+	console.println(join(xs) + join(ys));
+}
+
+fn reborrowed() nothrow -> Void {
+	var xs = mk();
+	val p = &mut xs;
+	val r = &p[2];
+	val s = *r;
+	p.insert(0, s);
+	xs.push("owner");
+	console.println(join(xs));
+}
+
+// The array is moved on the path that leaves the loop, and still owned on the others.
+fn moved_on_the_way_out(n: Int) nothrow -> Array<String> {
+	var xs = mk();
+	var i = 0;
+	while true {
+		if i == n {
+			val out = move xs;
+			console.println("leaving with " + join(out));
+			break;
+		}
+		match xs.pop() {
+			Some(s) => { xs.insert(0, s); },
+			None => { return move xs; }
+		}
+		i += 1;
+	}
+	return mk();
+}
+
+fn moved_in_arm(n: Int) nothrow -> Void {
+	var xs = mk();
+	match xs.get(n) {
+		Some(p) => { console.println("kept " + *p); },
+		None => {
+			val gone = move xs;
+			xs = mk();
+			xs.push("again " + gone[0]);
+		}
+	}
+	console.println(join(xs));
+}
+
+fn in_try(n: Int) nothrow -> Void {
+	var xs = mk();
+	val r = &xs[0];
+	val s = *r;
+	try {
+		xs.push(s);
+		val k = even(n);
+		xs.push("even");
+	} catch {
+		xs.push("odd");
+	}
+	assert(xs.remove(0) == "a");
+	console.println(join(xs));
+}
+
+// The loop variable is last used before the array changes, or by the argument of the change.
+fn in_for() nothrow -> Void {
+	var xs = mk();
+	var ys = mk();
+	var last = &ys[0];
+	for x in xs {
+		if *x == "b" {
+			val s = *x + "!";
+			xs.insert(0, s);
+			break;
+		}
+	}
+	for x in xs { xs.push(*x); break; }
+	match ys.pop() {
+		Some(s) => {
+			for x in xs { if *x != s { ys.push(*x); } }
+			ys.push(s);
+		},
+		None => { }
+	}
+	console.println(join(xs) + join(ys));
+	last = &ys[1];
+	for x in xs { last = x; }
+	val seen = *last;
+	xs.clear();
+	xs.push(seen);
+	console.println(join(xs));
+}
+
+fn describe(o: Optional<&String>, n: Int) nothrow -> String {
+	return match o { Some(p) => { *p + f"{n}" }, None => { f"-{n}" } };
+}
+
+// A borrow made for an argument ends with the call.
+fn in_arguments() nothrow -> Void {
+	var xs = mk();
+	var s = describe(xs.get(0), xs.len) + describe(xs.get(9), xs.len);
+	xs.push(s);
+	s = describe(xs.get(3), 7) + xs.remove(0);
+	xs.push(s);
+	xs.set(0, match xs.get(1) { Some(p) => { *p }, None => { "" } });
+	xs[xs.len - 1] = xs[xs.len - 2] + "+";
+	console.println(join(xs));
+}
+
+pub fn main() nothrow -> Int {
+	payload_of_get();
+	rebound_in_arm(2);
+	rebound_in_arm(7);
+	reborrowed();
+	console.println(join(moved_on_the_way_out(1)));
+	moved_in_arm(1);
+	moved_in_arm(5);
+	in_try(1);
+	in_try(2);
+	in_for();
+	in_arguments();
+	return 0;
+}

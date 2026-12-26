@@ -1,0 +1,15 @@
+module main;
+
+import std.console as console;
+import std.core as core;
+
+// The immediate lambda only reads `r`.  Expected: one "destroy".  Observed: two.
+pub struct R { pub n: Int }
+implement core.Destructible for R { pub fn destroy(self: R) nothrow -> Void { console.println("destroy"); } }
+fn read(r: &R) nothrow -> Int { return r.n; }
+
+pub fn main() nothrow -> Int {
+	val r = R(n = 3);
+	val k = (| | nothrow => { return read(r); })();
+	return k;
+}

@@ -1,0 +1,9 @@
+module main;
+
+// `xs.push` may move the elements, so it needs exclusive access to `xs` while `r` still points into it.
+pub fn main() nothrow -> Int {
+	var xs: Array<Int> = [42, 2, 3];
+	val r = &xs[0];
+	xs.push(9);
+	return *r;
+}

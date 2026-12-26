@@ -1,0 +1,83 @@
+module main;
+
+import std.console as console;
+
+// Built-in Array mutators once every borrow of the array has ended.  Elements are Strings, so a stale element
+// reference or a wrong drop shows up in the sanitizer lanes.
+
+pub struct Bag { pub items: Array<String>, pub log: Array<String> }
+
+fn join(xs: &Array<String>) nothrow -> String {
+	var s = "";
+	for x in xs { s = s + *x + " "; }
+	return s;
+}
+
+fn mk() nothrow -> Array<String> { return ["a", "b", "c"]; }
+
+fn straight() nothrow -> Void {
+	var xs = mk();
+	val r = &xs[0];
+	val first = *r;
+	xs.push(first);
+	xs.reserve(64);
+	xs.insert(1, xs[2]);
+	xs.swap(0, xs.len - 1);
+	xs.set(2, "z");
+	val gone = xs.remove(1);
+	val last = xs.swap_remove(0);
+	console.println(join(xs) + gone + last);
+	xs.extend(mk());
+	xs.remove_range(0, 2);
+	xs.truncate(3);
+	xs.shrink_to_fit();
+	console.println(join(xs));
+	xs.clear();
+	xs.push("only");
+	console.println(join(xs));
+}
+
+fn per_iteration() nothrow -> Void {
+	var xs = mk();
+	var i = 0;
+	while i < 3 {
+		val r = &xs[i];
+		val s = *r + *r;
+		xs.push(s);
+		i += 1;
+	}
+	console.println(join(xs));
+}
+
+fn in_match_arm() nothrow -> Void {
+	var xs = mk();
+	var ys = mk();
+	match ys.pop() {
+		Some(v) => {
+			val r = &xs[0];
+			val s = *r + v;
+			xs.push(s);
+			xs.push("tail");
+		},
+		None => { }
+	}
+	console.println(join(xs));
+}
+
+fn other_field(b: &mut Bag) nothrow -> Void {
+	val r = &b.items[0];
+	b.log.push(*r);
+	b.log.push("logged " + *r);
+	b.items.push("new");
+}
+
+pub fn main() nothrow -> Int {
+	straight();
+	per_iteration();
+	in_match_arm();
+	val none: Array<String> = [];
+	var b = Bag(items = mk(), log = move none);
+	other_field(b);
+	console.println(join(b.items) + join(b.log));
+	return 0;
+}

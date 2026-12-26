@@ -33,7 +33,7 @@ from lang.driftc.stage1 import hir_nodes as H
 from lang.driftc.stage1.node_ids import default_should_descend, iter_hir_walk
 from lang.driftc.stage1.place_expr import place_expr_from_lvalue_expr
 from lang.driftc.core.span import Span
-from lang.driftc.call_contract import CtorFieldSpec, ctor_call_issues, call_kwargs_issues, ARRAY_METHOD_ARITY_TABLE
+from lang.driftc.call_contract import CtorFieldSpec, ctor_call_issues, call_kwargs_issues, ARRAY_METHOD_ARITY_TABLE, ARRAY_MUTATING_METHODS
 from lang.driftc.core.type_resolve_common import resolve_opaque_type
 
 FIXED_WIDTH_TYPE_NAMES = {
@@ -2480,7 +2480,9 @@ def resolve_method_call(ctx: MethodResolverContext, expr: object, *, expected_ty
 		if recv_def.kind is TypeKind.ARRAY and recv_def.param_types:
 			elem_ty = recv_def.param_types[0]
 			recv_place = _receiver_place(expr.receiver)
-			needs_mut = expr.method_name in ("push", "insert", "remove", "swap_remove", "swap", "clear", "reserve", "shrink_to_fit", "range_mut", "set", "pop", "extend", "truncate", "remove_range")
+			needs_mut = expr.method_name in ARRAY_MUTATING_METHODS
+			expr.mutates_receiver = needs_mut
+			expr.borrows_receiver = expr.method_name == "get"
 			if needs_mut and not _receiver_can_mut_borrow(expr.receiver, recv_place, recv_ty):
 				diagnostics.append(_tc_diag(message=f"Array.{expr.method_name}() requires a mutable Array receiver", severity="error", span=getattr(expr, "loc", Span())))
 				return MethodCallResult(ctx.unknown_ty, None)

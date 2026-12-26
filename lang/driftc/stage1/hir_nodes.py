@@ -445,6 +445,13 @@ class HMethodCall(HExpr):
 	callsite_id: Optional[int] = None
 	origin: str | None = None
 	loc: Span = field(default_factory=Span)
+	# Set by the type checker: the call is a built-in Array method that mutates its receiver, so it borrows the receiver
+	# `&mut`.  A declared `&mut self` method gets an `HBorrow` receiver; a built-in one keeps the plain place.  Lambda
+	# capture discovery and the borrow checker read it.
+	mutates_receiver: bool = False
+	# Set by the type checker: the call is a built-in Array method whose result refers to an element of the receiver
+	# (`xs.get(0)`).  The borrow checker keeps the receiver borrowed while the result is in use.
+	borrows_receiver: bool = False
 
 
 @dataclass

@@ -123,6 +123,9 @@ def _to_jsonable(obj: Any) -> Any:
 			# pre-rule package valid with no payload-version bump).
 			if type_name == "HBorrow" and f.name in ("source_written", "policy_class", "materialized_rvalue"):
 				continue
+			# Marks of the emitting compiler's type checker; the consumer type-checks the body again and sets its own.
+			if type_name == "HMethodCall" and f.name in ("mutates_receiver", "borrows_receiver"):
+				continue
 			val = getattr(obj, f.name)
 			if normalize_file and f.name == "file":
 				out[f.name] = _normalize_emitted_loc_file(val)
