@@ -613,6 +613,10 @@ typedef struct DriftExec {
 	pthread_t *threads;
 	size_t stack_bytes;
 	int destroyed;
+	/* Set under mu once every worker has been joined: nothing will take from
+	 * the queue again, so drift_exec_enqueue refuses.  The record itself stays
+	 * valid; see drift_exec_retired_head. */
+	int retired;
 	struct DriftExec *reg_prev;
 	struct DriftExec *reg_next;
 	ExecNode *node_freelist;
@@ -696,6 +700,17 @@ static void exec_node_release(DriftExec *exec, ExecNode *node) {
 static __thread DriftExec *drift_exec_tls = NULL;
 static pthread_mutex_t drift_exec_registry_mu = PTHREAD_MUTEX_INITIALIZER;
 static DriftExec *drift_exec_registry_head = NULL;
+/* Destroyed executors, linked through reg_next (guarded by drift_exec_registry_mu).
+ *
+ * Executor handles are plain Copy values, and a fiber finds its home executor
+ * through vt->exec, so destroying an executor cannot revoke its pointers: while
+ * exit tears executors down one by one, fibers on the ones still running, the
+ * reactor thread's timers and the droppers of the later atexit handlers can all
+ * still reach a destroyed one.  Destroying therefore stops the workers but keeps
+ * the record, with shutting_down set, so that a late submission locks a valid
+ * mutex and is refused (drift_exec_submit returns 1).  The records are freed by
+ * drift_exec_free_retired, after the last atexit handler. */
+static DriftExec *drift_exec_retired_head = NULL;
 
 static void drift_exec_registry_add(DriftExec *exec) {
 	if (!exec) {
@@ -1919,8 +1934,8 @@ static void drift_exec_destroy_internal(DriftExec *exec) {
 	 * drift_exec_drain_all_admission_waiters() has already frozen every
 	 * executor and drained every waiter while ALL executors were alive,
 	 * because a waiter here may HOME on a different executor and
-	 * unparking it goes through that executor's mutex (destroying the
-	 * home first would make this drain a use-after-free). */
+	 * unparking it goes through that executor (destroying the home
+	 * first would leave the waiter with no worker to resume it). */
 	for (;;) {
 		uint64_t shutdown_wakes[64];
 		int n_shutdown_wakes = 0;
@@ -1959,6 +1974,7 @@ static void drift_exec_destroy_internal(DriftExec *exec) {
 	exec->head = NULL;
 	exec->tail = NULL;
 	exec->queue_len = 0;
+	exec->retired = 1;
 	pthread_mutex_unlock(&exec->mu);
 	while (node) {
 		ExecNode *next = node->next;
@@ -1977,26 +1993,49 @@ static void drift_exec_destroy_internal(DriftExec *exec) {
 			/* Ownership of VT allocations is centralized in the global VT registry.
 			 * Executor queue drain only finalizes queued work state/callback drop;
 			 * final memory reclamation is handled by join/drop paths or registry
-			 * cleanup to avoid duplicate free on stale/duplicate queue references. */
-			vt->exec = NULL;
+			 * cleanup to avoid duplicate free on stale/duplicate queue references.
+			 * vt->exec stays set: the record outlives the VT, and a concurrent
+			 * resumer reads vt->exec without a lock. */
 		}
 		free(node);
 		node = next;
 	}
 	/* Drain the ExecNode freelist. */
+	pthread_mutex_lock(&exec->mu);
 	ExecNode *fl = exec->node_freelist;
 	exec->node_freelist = NULL;
 	exec->node_freelist_len = 0;
+	pthread_mutex_unlock(&exec->mu);
 	while (fl) {
 		ExecNode *fn = fl->next;
 		free(fl);
 		fl = fn;
 	}
-	pthread_cond_destroy(&exec->cv);
-	pthread_cond_destroy(&exec->admit_cv);
-	pthread_mutex_destroy(&exec->mu);
 	free(exec->threads);
-	free(exec);
+	exec->threads = NULL;
+	/* Neither free the record nor destroy mu and the condvars: a submitter may
+	 * be about to lock mu, or be on its way out of an admission wait. */
+	pthread_mutex_lock(&drift_exec_registry_mu);
+	exec->reg_next = drift_exec_retired_head;
+	drift_exec_retired_head = exec;
+	pthread_mutex_unlock(&drift_exec_registry_mu);
+}
+
+/* Free the destroyed executors.  A destructor function, not an atexit handler:
+ * it runs after every atexit handler, so after all workers and the reactor
+ * thread are joined and the VT registry's droppers (which may submit) are done.
+ * If no teardown ran, the list is empty and nothing is freed. */
+__attribute__((destructor))
+static void drift_exec_free_retired(void) {
+	pthread_mutex_lock(&drift_exec_registry_mu);
+	DriftExec *exec = drift_exec_retired_head;
+	drift_exec_retired_head = NULL;
+	pthread_mutex_unlock(&drift_exec_registry_mu);
+	while (exec) {
+		DriftExec *next = exec->reg_next;
+		free(exec);
+		exec = next;
+	}
 }
 
 /* Shutdown topology prepass: drain EVERY executor's admission waiters
@@ -2145,7 +2184,14 @@ static void drift_vt_fiber_entry(uintptr_t arg) {
 }
 #endif
 
+/* Caller holds exec->mu.  On a retired executor no worker is left to run the VT:
+ * a fiber woken this late in process exit stays suspended, like every fiber still
+ * parked at exit, and the VT registry cleanup reclaims it.  Submissions never get
+ * here in that state; drift_exec_submit refuses them. */
 static void drift_exec_enqueue(DriftExec *exec, DriftVt *vt) {
+	if (exec->retired) {
+		return;
+	}
 	ExecNode *node = exec_node_alloc(exec);
 	if (!node) {
 		return;
@@ -3209,7 +3255,10 @@ uint64_t drift_exec_submit(uint64_t exec, uint64_t vt) {
 	}
 	DriftExec *ex = (DriftExec *)exec;
 	if (!ex) {
-		return 0;
+		/* No executor: creation failed, or this is the default executor after
+		 * exit cleared it.  The VT would never run, so refuse it; reporting
+		 * success would lose the task and hang its joiner. */
+		return 1;
 	}
 	DriftVt *h = (DriftVt *)vt;
 	if (atomic_load(&h->started)) {
@@ -3228,7 +3277,10 @@ uint64_t drift_exec_submit(uint64_t exec, uint64_t vt) {
 	 * shutdown prepass has closed admission, NO submission may enqueue —
 	 * including the free-capacity direct path.  (A shutdown-resumed
 	 * admission waiter re-submitting to a different, not-full executor
-	 * must fail fast here, not enqueue new work at exit.)  Fiber
+	 * must fail fast here, not enqueue new work at exit.)  The executor
+	 * may already be destroyed: its record is kept until after the last
+	 * atexit handler (drift_exec_retired_head), so the lock above and
+	 * this check are valid for any handle ever created.  Fiber
 	 * RESUMPTION is unaffected: unpark re-enqueues through
 	 * drift_exec_enqueue directly, which is not admission. */
 	if (ex->shutting_down || ex->admission_closed) {

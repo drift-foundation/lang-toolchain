@@ -328,6 +328,31 @@ Both had failed since the non-Copy field rule above.  No language, stdlib or
   workspace loader, which emits both impls as before.  Pinned by
   `test_parse_without_stdlib_synthesizes_neither_diagnostic_nor_throw`.
 
+### An executor handle stays valid until the process has exited
+
+**LANGUAGE_BUG (runtime): rare use of freed memory at process exit.**  Seen once in an
+AddressSanitizer run under load: a virtual thread waiting for room on a full executor,
+resumed by the shutdown, submitted to a second executor that exit had already freed.
+
+- Root cause (`drift_exec_destroy_internal` in
+  `lang/language_runtime/posix/thread_runtime.c`): exit destroys the executors one by
+  one, newest first, and freed each one at once, while virtual threads on the remaining
+  ones were still running.  They could submit to a freed executor, return from an
+  admission wait on it, or wake a virtual thread that belongs to it.
+- An executor that exit has destroyed now keeps its record until after the last exit
+  handler.  Submitting to it is refused at once, as while it is shutting down:
+  `CONCURRENCY_KIND_BUSY`, and the task's captures are destroyed once.
+- Submitting through the default executor after exit had cleared it, or to an executor
+  that could not be created for lack of memory, reported success and lost the task, so
+  that a join on it never returned.  It is refused the same way.  `spawn` reports this
+  through the returned handle, as any other refused submission.
+- The allocation report (`DRIFT_ALLOC_TRACK=1`) is written after the records are freed.
+- Pinned by `lang/tests/driver/test_exec_submit_after_destroy.py`, which forces each
+  order of teardown and access.
+
+**Migration.**  No source change.  The runtime is linked into each program: relink with
+0.40.0.  No runtime boundary changed, so `DRIFT_RT_ABI_VERSION` stays 23.
+
 ## 2026-12-23 (0.39.0: the toolchain moves to CPython 3.15; Python floor 3.15 enforced by `just venv`, `just deps-check` and the deploy)
 
 **Python.**  The toolchain is built, tested and deployed on CPython 3.15

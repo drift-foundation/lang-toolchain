@@ -113,7 +113,14 @@ void drift_alloc_report_now(void) {
 __attribute__((constructor))
 static void drift_alloc_ctor(void) {
 	drift_alloc_init_once();
-	(void)atexit(drift_alloc_report);
+}
+
+/* Report after everything else has been freed: destructor functions run after the
+ * atexit handlers, and one with priority 101 after those without a priority, such
+ * as the one that frees the executor records (posix/thread_runtime.c). */
+__attribute__((destructor(101)))
+static void drift_alloc_dtor(void) {
+	drift_alloc_report();
 }
 
 #if defined(DRIFT_ALLOC_WRAP_ENABLED)
