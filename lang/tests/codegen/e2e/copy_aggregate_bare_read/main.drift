@@ -1,0 +1,485 @@
+module main;
+
+// A bare read of a Copy struct or variant that holds a String duplicates it (spec 4.1, 4.6).
+// Each function reads a named value by value at one position, then checks that the value read
+// and the value produced both still have their text.  Covered types: a Copy struct (Tag),
+// Optional<String>, a user Copy variant (Name) and the stdlib ErrorParamsView (e.params).
+// Every function returns 0; main prints the name of each function that did not.
+
+import std.core as core;
+import std.console as console;
+import std.containers as containers;
+
+pub struct Tag {
+	pub text: String,
+}
+implement core.Copy for Tag {}
+
+implement Tag {
+	pub fn eat(self: Tag) nothrow -> Int {
+		return self.text.byte_length();
+	}
+}
+
+pub variant Name {
+	Plain(text: String),
+	Anon,
+}
+implement core.Copy for Name {}
+
+pub struct H {
+	pub tag: Tag,
+	pub opt: Optional<String>,
+	pub name: Name,
+	pub s: String,
+}
+
+pub struct Two {
+	pub a: Tag,
+	pub b: Tag,
+}
+implement core.Copy for Two {}
+
+pub error Failed { note: String }
+
+pub interface Show {
+	fn show(self: &Self) nothrow -> String;
+}
+implement Show for Tag {
+	pub fn show(self: &Tag) nothrow -> String {
+		return self.text;
+	}
+}
+
+implement core.Diagnostic for Tag {
+	pub fn to_json_text(self: &Tag) nothrow -> String {
+		return core.diagnostic_json_int(1);
+	}
+}
+pub error TagErr { tag: Tag }
+pub error CopyErr { tag: Tag }
+implement core.Copy for CopyErr {}
+
+fn mk(s: String) nothrow -> Tag {
+	return Tag(text = s + "-heap");
+}
+
+fn some(s: String) nothrow -> Optional<String> {
+	return Optional::Some(s + "-heap");
+}
+
+fn plain(s: String) nothrow -> Name {
+	return Name::Plain(s + "-heap");
+}
+
+fn mkh(s: String) nothrow -> H {
+	return H(tag = mk(s), opt = some(s), name = plain(s), s = s + "-heap");
+}
+
+fn tis(t: &Tag, s: String) nothrow -> Bool {
+	return t.text == s + "-heap";
+}
+
+fn iss(t: String, s: String) nothrow -> Bool {
+	return t == s + "-heap";
+}
+
+fn iso(o: &Optional<String>, s: String) nothrow -> Bool {
+	return match o {
+		Some(v) => { *v == s + "-heap" },
+		None => { false }
+	};
+}
+
+fn isn(o: &Name, s: String) nothrow -> Bool {
+	return match o {
+		Plain(v) => { *v == s + "-heap" },
+		Anon => { false }
+	};
+}
+
+fn eat(t: Tag) nothrow -> Int {
+	return t.text.byte_length();
+}
+
+fn eato(o: Optional<String>) nothrow -> Int {
+	return match move o {
+		Some(v) => { v.byte_length() },
+		None => { 0 }
+	};
+}
+
+fn eatn(n: Name) nothrow -> Int {
+	return match move n {
+		Plain(v) => { v.byte_length() },
+		Anon => { 0 }
+	};
+}
+
+fn id<T>(x: T) nothrow -> T require T is core.Copy {
+	return x;
+}
+
+fn rc(ok: Bool) nothrow -> Int {
+	return ok ? 0 : 1;
+}
+
+fn let_local() nothrow -> Int {
+	val t = mk("t");
+	val g = t;
+	return rc(tis(g, "t") and tis(t, "t"));
+}
+
+fn let_local_typed() nothrow -> Int {
+	val t = mk("t");
+	val g: Tag = t;
+	return rc(tis(g, "t") and tis(t, "t"));
+}
+
+fn let_optional() nothrow -> Int {
+	val o = some("o");
+	val g = o;
+	return rc(iso(g, "o") and iso(o, "o"));
+}
+
+fn let_error_params_view() nothrow -> Int {
+	try { throw Failed(note = "x"); } catch e { val a = e.params; val b = a; return 0; }
+}
+
+fn let_unsafe() nothrow -> Int {
+	val t = mk("t");
+	val g = unsafe { t };
+	return rc(tis(g, "t") and tis(t, "t"));
+}
+
+fn assign_local() nothrow -> Int {
+	val t = mk("t");
+	var g = mk("g");
+	g = t;
+	return rc(tis(g, "t") and tis(t, "t"));
+}
+
+fn assign_into_field_local() nothrow -> Int {
+	val t = mk("t");
+	var h = mkh("h");
+	h.tag = t;
+	return rc(tis(h.tag, "t") and tis(t, "t"));
+}
+
+fn assign_into_index_local() nothrow -> Int {
+	val t = mk("t");
+	var xs: Array<Tag> = [];
+	xs.push(mk("a"));
+	xs[0] = t;
+	return rc(tis(xs[0], "t") and tis(t, "t"));
+}
+
+fn assign_through_ref_local() nothrow -> Int {
+	val t = mk("t");
+	var g = mk("g");
+	{ val r = &mut g; *r = t; }
+	return rc(tis(g, "t") and tis(t, "t"));
+}
+
+fn assign_self() nothrow -> Int {
+	var t = mk("t");
+	t = t;
+	return rc(tis(t, "t"));
+}
+
+fn argument_local_twice() nothrow -> Int {
+	val t = mk("t");
+	val a = eat(t);
+	val b = eat(t);
+	return rc(a == 6 and b == 6 and tis(t, "t"));
+}
+
+fn argument_optional_twice() nothrow -> Int {
+	val o = some("o");
+	val a = eato(o);
+	val b = eato(o);
+	return rc(a == 6 and b == 6 and iso(o, "o"));
+}
+
+fn argument_same_call_f(a: Tag, b: Tag) nothrow -> Int {
+	return eat(a) + eat(b);
+}
+
+fn argument_same_call() nothrow -> Int {
+	val t = mk("t");
+	val a = argument_same_call_f(t, t);
+	return rc(a == 12 and tis(t, "t"));
+}
+
+fn argument_generic() nothrow -> Int {
+	val t = mk("t");
+	val a = id<type Tag>(t);
+	return rc(tis(a, "t") and tis(t, "t"));
+}
+
+fn argument_function_value() nothrow -> Int {
+	val t = mk("t");
+	val g = eat;
+	val a = g(t);
+	return rc(a == 6 and tis(t, "t"));
+}
+
+fn argument_callback() nothrow -> Int {
+	val t = mk("t");
+	val cb = core.callback1(|x: Tag| nothrow => { return x.text.byte_length(); });
+	val a = cb.call(t);
+	return rc(a == 6 and tis(t, "t"));
+}
+
+fn argument_pipeline() nothrow -> Int {
+	val t = mk("t");
+	val a = t |> eat();
+	return rc(a == 6 and tis(t, "t"));
+}
+
+fn argument_lambda() nothrow -> Int {
+	val t = mk("t");
+	val a = (|x: Tag| nothrow => { return x.text.byte_length(); })(t);
+	return rc(a == 6 and tis(t, "t"));
+}
+
+fn receiver_local() nothrow -> Int {
+	val t = mk("t");
+	val a = t.eat();
+	val b = t.eat();
+	return rc(a == 6 and b == 6 and tis(t, "t"));
+}
+
+fn ctor_struct_local() nothrow -> Int {
+	val t = mk("t");
+	val g = Two(a = t, b = t);
+	return rc(tis(g.a, "t") and tis(g.b, "t") and tis(t, "t"));
+}
+
+fn ctor_variant_local() nothrow -> Int {
+	val t = mk("t");
+	val g: Optional<Tag> = Optional::Some(t);
+	val k = match &g { Some(v) => { tis(v, "t") }, None => { false } };
+	return rc(k and tis(t, "t"));
+}
+
+fn push_local() nothrow -> Int {
+	val t = mk("t");
+	var xs: Array<Tag> = [];
+	xs.push(t);
+	xs.push(t);
+	return rc(tis(xs[0], "t") and tis(xs[1], "t") and tis(t, "t"));
+}
+
+fn insert_local() nothrow -> Int {
+	val t = mk("t");
+	var xs: Array<Tag> = [];
+	xs.insert(0, t);
+	xs.insert(0, t);
+	return rc(tis(xs[0], "t") and tis(xs[1], "t") and tis(t, "t"));
+}
+
+fn set_local() nothrow -> Int {
+	val t = mk("t");
+	var xs: Array<Tag> = [];
+	xs.push(mk("a"));
+	xs.set(0, t);
+	return rc(tis(xs[0], "t") and tis(t, "t"));
+}
+
+fn array_literal_local() nothrow -> Int {
+	val t = mk("t");
+	val xs = [t, t];
+	return rc(tis(xs[0], "t") and tis(xs[1], "t") and tis(t, "t"));
+}
+
+fn map_literal_local() nothrow -> Int {
+	val t = mk("t");
+	val m: containers.HashMap<String, Tag> = {"a": t};
+	return rc(tis(t, "t"));
+}
+
+fn return_local_f(t: Tag) nothrow -> Tag {
+	return t;
+}
+
+fn return_local() nothrow -> Int {
+	val t = mk("t");
+	val g = return_local_f(t);
+	return rc(tis(g, "t") and tis(t, "t"));
+}
+
+fn return_throwing_fn_f(t: Tag) -> Tag {
+	if t.text.byte_length() == 0 { throw Failed(note = "x"); }
+	return t;
+}
+
+fn return_throwing_fn() nothrow -> Int {
+	val t = mk("t");
+	val g = try return_throwing_fn_f(t) catch { mk("u") };
+	return rc(tis(g, "t") and tis(t, "t"));
+}
+
+fn interface_local() nothrow -> Int {
+	val t = mk("t");
+	val i: Show = t;
+	return rc(iss(i.show(), "t") and tis(t, "t"));
+}
+
+fn throw_local_f(t: Tag) nothrow -> Bool {
+	try { throw TagErr(tag = t); } catch { return tis(t, "t"); }
+}
+
+fn throw_local() nothrow -> Int {
+	val t = mk("t");
+	val k = throw_local_f(t);
+	return rc(k and tis(t, "t"));
+}
+
+fn throw_field_f(h: &H) nothrow -> Bool {
+	try { throw TagErr(tag = h.tag); } catch { return tis(h.tag, "h"); }
+}
+
+fn throw_field() nothrow -> Int {
+	val h = mkh("h");
+	val k = throw_field_f(h);
+	return rc(k and tis(h.tag, "h"));
+}
+
+fn throw_copy_error_value_f(e: CopyErr) nothrow -> Bool {
+	try { throw e; } catch { return tis(e.tag, "t"); }
+}
+
+fn throw_copy_error_value() nothrow -> Int {
+	val e = CopyErr(tag = mk("t"));
+	val k = throw_copy_error_value_f(e);
+	return rc(k and tis(e.tag, "t"));
+}
+
+fn throw_copy_error_local() nothrow -> Int {
+	val e = CopyErr(tag = mk("t"));
+	try { throw e; } catch { return rc(tis(e.tag, "t")); }
+}
+
+fn variant_let() nothrow -> Int {
+	val n = plain("n");
+	val g = n;
+	return rc(isn(g, "n") and isn(n, "n"));
+}
+
+fn variant_assign() nothrow -> Int {
+	val n = plain("n");
+	var g = plain("g");
+	g = n;
+	return rc(isn(g, "n") and isn(n, "n"));
+}
+
+fn variant_argument_twice() nothrow -> Int {
+	val n = plain("n");
+	val a = eatn(n);
+	val b = eatn(n);
+	return rc(a == 6 and b == 6 and isn(n, "n"));
+}
+
+fn variant_ctor() nothrow -> Int {
+	val n = plain("n");
+	val h = H(tag = mk("h"), opt = some("h"), name = n, s = "s");
+	return rc(isn(h.name, "n") and isn(n, "n"));
+}
+
+fn variant_push() nothrow -> Int {
+	val n = plain("n");
+	var xs: Array<Name> = [];
+	xs.push(n);
+	xs.push(n);
+	return rc(isn(xs[0], "n") and isn(xs[1], "n") and isn(n, "n"));
+}
+
+fn variant_return_f(n: Name) nothrow -> Name {
+	return n;
+}
+
+fn variant_return() nothrow -> Int {
+	val n = plain("n");
+	val g = variant_return_f(n);
+	return rc(isn(g, "n") and isn(n, "n"));
+}
+
+fn optional_assign() nothrow -> Int {
+	val o = some("o");
+	var g = some("g");
+	g = o;
+	return rc(iso(g, "o") and iso(o, "o"));
+}
+
+fn optional_ctor() nothrow -> Int {
+	val o = some("o");
+	val h = H(tag = mk("h"), opt = o, name = plain("h"), s = "s");
+	return rc(iso(h.opt, "o") and iso(o, "o"));
+}
+
+fn optional_push() nothrow -> Int {
+	val o = some("o");
+	var xs: Array<Optional<String>> = [];
+	xs.push(o);
+	xs.push(o);
+	return rc(iso(xs[0], "o") and iso(xs[1], "o") and iso(o, "o"));
+}
+
+fn optional_return_f(o: Optional<String>) nothrow -> Optional<String> {
+	return o;
+}
+
+fn optional_return() nothrow -> Int {
+	val o = some("o");
+	val g = optional_return_f(o);
+	return rc(iso(g, "o") and iso(o, "o"));
+}
+
+pub fn main() nothrow -> Int {
+	var failed = 0;
+	if let_local() != 0 { console.println("FAILED let_local"); failed = failed + 1; }
+	if let_local_typed() != 0 { console.println("FAILED let_local_typed"); failed = failed + 1; }
+	if let_optional() != 0 { console.println("FAILED let_optional"); failed = failed + 1; }
+	if let_error_params_view() != 0 { console.println("FAILED let_error_params_view"); failed = failed + 1; }
+	if let_unsafe() != 0 { console.println("FAILED let_unsafe"); failed = failed + 1; }
+	if assign_local() != 0 { console.println("FAILED assign_local"); failed = failed + 1; }
+	if assign_into_field_local() != 0 { console.println("FAILED assign_into_field_local"); failed = failed + 1; }
+	if assign_into_index_local() != 0 { console.println("FAILED assign_into_index_local"); failed = failed + 1; }
+	if assign_through_ref_local() != 0 { console.println("FAILED assign_through_ref_local"); failed = failed + 1; }
+	if assign_self() != 0 { console.println("FAILED assign_self"); failed = failed + 1; }
+	if argument_local_twice() != 0 { console.println("FAILED argument_local_twice"); failed = failed + 1; }
+	if argument_optional_twice() != 0 { console.println("FAILED argument_optional_twice"); failed = failed + 1; }
+	if argument_same_call() != 0 { console.println("FAILED argument_same_call"); failed = failed + 1; }
+	if argument_generic() != 0 { console.println("FAILED argument_generic"); failed = failed + 1; }
+	if argument_function_value() != 0 { console.println("FAILED argument_function_value"); failed = failed + 1; }
+	if argument_callback() != 0 { console.println("FAILED argument_callback"); failed = failed + 1; }
+	if argument_pipeline() != 0 { console.println("FAILED argument_pipeline"); failed = failed + 1; }
+	if argument_lambda() != 0 { console.println("FAILED argument_lambda"); failed = failed + 1; }
+	if receiver_local() != 0 { console.println("FAILED receiver_local"); failed = failed + 1; }
+	if ctor_struct_local() != 0 { console.println("FAILED ctor_struct_local"); failed = failed + 1; }
+	if ctor_variant_local() != 0 { console.println("FAILED ctor_variant_local"); failed = failed + 1; }
+	if push_local() != 0 { console.println("FAILED push_local"); failed = failed + 1; }
+	if insert_local() != 0 { console.println("FAILED insert_local"); failed = failed + 1; }
+	if set_local() != 0 { console.println("FAILED set_local"); failed = failed + 1; }
+	if array_literal_local() != 0 { console.println("FAILED array_literal_local"); failed = failed + 1; }
+	if map_literal_local() != 0 { console.println("FAILED map_literal_local"); failed = failed + 1; }
+	if return_local() != 0 { console.println("FAILED return_local"); failed = failed + 1; }
+	if return_throwing_fn() != 0 { console.println("FAILED return_throwing_fn"); failed = failed + 1; }
+	if interface_local() != 0 { console.println("FAILED interface_local"); failed = failed + 1; }
+	if throw_local() != 0 { console.println("FAILED throw_local"); failed = failed + 1; }
+	if throw_field() != 0 { console.println("FAILED throw_field"); failed = failed + 1; }
+	if throw_copy_error_value() != 0 { console.println("FAILED throw_copy_error_value"); failed = failed + 1; }
+	if throw_copy_error_local() != 0 { console.println("FAILED throw_copy_error_local"); failed = failed + 1; }
+	if variant_let() != 0 { console.println("FAILED variant_let"); failed = failed + 1; }
+	if variant_assign() != 0 { console.println("FAILED variant_assign"); failed = failed + 1; }
+	if variant_argument_twice() != 0 { console.println("FAILED variant_argument_twice"); failed = failed + 1; }
+	if variant_ctor() != 0 { console.println("FAILED variant_ctor"); failed = failed + 1; }
+	if variant_push() != 0 { console.println("FAILED variant_push"); failed = failed + 1; }
+	if variant_return() != 0 { console.println("FAILED variant_return"); failed = failed + 1; }
+	if optional_assign() != 0 { console.println("FAILED optional_assign"); failed = failed + 1; }
+	if optional_ctor() != 0 { console.println("FAILED optional_ctor"); failed = failed + 1; }
+	if optional_push() != 0 { console.println("FAILED optional_push"); failed = failed + 1; }
+	if optional_return() != 0 { console.println("FAILED optional_return"); failed = failed + 1; }
+	return failed;
+}

@@ -684,6 +684,42 @@ opportunistic uplifts)" for the full rule.
   per-shape patch — the two authorities covered the grid. The reusable trigger
   stays OPEN (this is one fired instance, not the full ownership-model rewrite).
 
+  **Fired again (2026-12-25) — COVERED, 0.40.0 (bare read of a Copy value with
+  drop work):** a Copy struct or variant that holds a `String` (`Tag { text:
+  String }`, `Optional<String>`, `ErrorParamsView`) was moved out of its local or
+  stored without a copy at about twenty by-value positions (`val g = t`, `f(t);
+  f(t);`, ternary / match-arm / catch-arm values, `mem.replace`, a second `match
+  o`, lambda captures) — double free, use after free, or an emptied source.
+  NEW recurrence class = **one ownership question answered by the wrong
+  predicate, and by each consumer separately**: "does a bare consume move?" was
+  read off `DropPolicy.is_cheap_copy` (False for a type that is not Copy AND for
+  a Copy type whose copy is a per-field retain); a bare local read was not
+  marked in `_ref_field_temps` although a field read was; and each consumer
+  decided on its own whether to call `_copy_if_ref_alias`.  Root-cause fix in
+  `stage2/hir_to_mir.py`, not per-position patches: `_consume_moves` /
+  `_copies_on_bare_read` answer the question from the Copy status; the bare
+  local read (`_visit_expr_HVar`, capture-slot read) marks its view; and
+  `_lower_owning_consume` is the single entry point that yields an owned value
+  (`_lower_call_arg` now delegates to it; the ternary / try branch stores, the
+  interface conversion, the capture prologue and the match scrutinee copy a
+  view the same way).  The control-flow-result authority
+  `_emit_cfg_result_extract` and `DropPolicy` are unchanged: their input was
+  wrong, not their rule.  Lowering-only, ABI 23.  Bounded matrix shipped: a
+  `copy_struct` type row in `lang/tests/codegen/e2e/__ownership_matrix__/_gen.py`
+  whose scenarios READ THE SOURCE AGAIN after the transfer (the retired
+  `diag_entry` row had the same type shape but only checked the destination, so
+  it never saw the defect), the new sites `ternary_branch`, `catch_arm`,
+  `statement` and `mem_replace` for every type row, a `rematch_source`
+  match-bind pattern, plus the e2e cases `copy_aggregate_*`,
+  `discarded_statement_not_dropped` and `consume_intrinsics_copy_operand`.
+  Standing lesson: a matrix row proves a transfer only if it also observes the
+  SOURCE afterwards; and a new consumer of a lowered value goes through
+  `_lower_owning_consume` (or, at a site with no parameter type that must
+  never move a bare name — an immediate-lambda argument may be a `&mut T`
+  name — through `_lower_value_copying_view`), it does not call `lower_expr`
+  and store the result.
+  The reusable trigger stays OPEN.
+
 - **Scope when triggered:** root-cause fix in the owning pass +
   a **bounded** conformance matrix (NOT an open-ended rewrite, NOT a
   full Cartesian product):

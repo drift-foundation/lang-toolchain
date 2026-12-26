@@ -597,8 +597,14 @@ class HMatchExpr(HExpr):
 
 @dataclass
 class HThrow(HStmt):
-	"""Throw an error/exception value. Semantically returns Err from this function."""
+	"""Throw an error/exception value. Semantically returns Err from this function.
+
+	`bare_name` records that the source wrote `throw e` with a bare local name and
+	stage1 wrapped the read in `HMove` before types were known.  The type checker
+	unwraps it again when `e` has a Copy type: a bare read of a Copy value
+	duplicates it (spec §4.1), so `e` stays usable."""
 	value: HExpr
+	bare_name: bool = False
 
 
 @dataclass

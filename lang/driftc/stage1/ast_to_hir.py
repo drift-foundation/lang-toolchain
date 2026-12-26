@@ -1246,7 +1246,7 @@ class AstToHIR:
 			if isinstance(st, H.HReturn):
 				return (H.HReturn(value=_rename_expr(st.value, mapping) if st.value is not None else None), mapping)
 			if isinstance(st, H.HThrow):
-				return (H.HThrow(value=_rename_expr(st.value, mapping) if st.value is not None else None), mapping)
+				return (H.HThrow(value=_rename_expr(st.value, mapping) if st.value is not None else None, bare_name=st.bare_name), mapping)
 			if isinstance(st, H.HExprStmt):
 				return (H.HExprStmt(expr=_rename_expr(st.expr, mapping)), mapping)
 			if isinstance(st, H.HIf):
@@ -1812,9 +1812,13 @@ class AstToHIR:
 		# local consumed, and lowering emits a move-out (zero-back) so the
 		# value is dropped exactly once.  Inline constructors (HExceptionInit)
 		# and other rvalues are already owned and need no wrapper.
-		if isinstance(value_h, H.HVar):
+		#
+		# Types are not known here.  `bare_name` lets the type checker undo the
+		# wrap for a Copy error, whose bare read duplicates instead (spec §4.1).
+		bare_name = isinstance(value_h, H.HVar)
+		if bare_name:
 			value_h = H.HMove(subject=value_h, loc=getattr(stmt, "loc", None) or Span())
-		return H.HThrow(value=value_h)
+		return H.HThrow(value=value_h, bare_name=bare_name)
 
 	def _visit_stmt_RaiseStmt(self, stmt: ast.RaiseStmt) -> H.HStmt:
 		raise NotImplementedError("Raise lowering not implemented yet")

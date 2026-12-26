@@ -1,0 +1,6 @@
+{
+  "description": "Bare reads of a Copy struct/variant holding a String (Tag, Optional<String>, a user variant, ErrorParamsView) duplicate the value at every by-value position: val, assignment (local, field, index, through a reference), argument and receiver twice, constructor, push/insert/set, array and map literal, return, interface value, exception field and throw of a Copy error. Each source is read again afterwards. The reads used to move the value out or share one String between two owners (double free).",
+  "exit_code": 0,
+  "stderr": "",
+  "stdout": ""
+}

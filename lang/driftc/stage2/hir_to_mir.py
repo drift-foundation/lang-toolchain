@@ -795,6 +795,34 @@ class HIRToMIR:
 		"""
 		return self._drop_policy(ty).is_cheap_copy
 
+	def _copies_on_bare_read(self, ty: TypeId) -> bool:
+		"""True for a Copy type whose copy is not cheap: a struct or variant that is
+		Copy and has drop work (`Tag { text: String }`, `Optional<String>`).
+
+		A bare read of such a value duplicates it (spec §4.1) with a `CopyValue`:
+		the read yields a VIEW of the source's storage (`_ref_field_temps`), and the
+		consumer that takes ownership copies it (`_copy_if_ref_alias`).  Cheap-copy
+		types (bitcopy, `String`) keep the plain load; `String` gets its retain from
+		the later String-stake pass.
+
+		PHASE 1 RESIDUAL (Copy-with-drop-work).  "The Copy claim is decided True
+		AND the copy is not cheap" is not a `DropPolicy` axis: `is_cheap_copy` is
+		False both for these types and for types that are not Copy at all, and
+		reading it as "not Copy" moved these values out of their source.
+		"""
+		if self._should_copy_value(ty):
+			return False
+		try:
+			return self._type_table.copy_status(ty) is True
+		except Exception:
+			return False
+
+	def _consume_moves(self, ty: TypeId) -> bool:
+		"""True when a bare name consumed by value is moved out of its local: the
+		type is not Copy.  `is_cheap_copy` alone cannot answer this (see
+		`_copies_on_bare_read`)."""
+		return not self._should_copy_value(ty) and not self._copies_on_bare_read(ty)
+
 	def _cfg_result_subexprs(self, expr: H.HExpr):
 		"""The per-branch result expressions of a control-flow value
 		expression (ternary branches / match-arm results), unwrapping a
@@ -1016,8 +1044,9 @@ class HIRToMIR:
 
 		Every read path that yields a VIEW of memory owned elsewhere — a
 		deref of `&T`, a field projection reached through a ref, the
-		array-index field fast path, a lambda capture-slot read — MUST route
-		its result through here. Non-bitcopy views are registered in
+		array-index field fast path, a lambda capture-slot read, a bare read
+		of a local whose type is Copy with drop work (`_copies_on_bare_read`)
+		— MUST route its result through here. Non-bitcopy views are registered in
 		`_ref_field_temps` so `_copy_if_ref_alias` upgrades them to
 		independently-owned values at every ownership-transfer boundary
 		(struct/variant construction, return, variable binding, call args).
@@ -1548,6 +1577,10 @@ class HIRToMIR:
 			# drop double-released the field's String. Bitcopy fields no-op
 			# inside the helper.
 			return self._mark_ref_alias_if_non_bitcopy(field_val, field_ty)
+		if self._copies_on_bare_read(field_ty):
+			# Any other slot (a MOVE capture read by its bare name): the same
+			# view of a Copy value the environment keeps owning.
+			return self._mark_ref_alias_if_non_bitcopy(field_val, field_ty)
 		return field_val
 
 	def _load_capture_slot_value(self, slot: int) -> M.ValueId:
@@ -1667,8 +1700,18 @@ class HIRToMIR:
 		inst = self._type_table.get_variant_instance(scrut_ty)
 		if inst is None:
 			raise AssertionError("match scrutinee variant instance missing (type table bug)")
+		# A by-value scrutinee that is Copy with drop work (`Optional<String>`) is
+		# an owned value here: a bare name or a field was duplicated just above
+		# (spec §4.1), anything else was already owned.  Its owner is a
+		# scope-registered temp, never the name the scrutinee read, so an arm
+		# that binds a payload moves out of the temp and leaves the name intact
+		# for the next read, and an arm that binds nothing leaves the temp to its
+		# scope drop instead of leaking the copy.
+		scrut_in_owned_temp = not scrut_is_ref and self._copies_on_bare_read(scrut_ty)
 		scrut_source_local: str | None = None
-		if isinstance(expr.scrutinee, H.HVar):
+		if scrut_in_owned_temp:
+			scrut_source_local = self._materialize_owned_temp(name_prefix="__match_scrut_src", ty=scrut_ty, value=scrut_val)
+		elif isinstance(expr.scrutinee, H.HVar):
 			scrut_source_local = self._canonical_local(getattr(expr.scrutinee, "binding_id", None), expr.scrutinee.name)
 
 		# Optional hidden local for the match result when used as a value.
@@ -1812,6 +1855,7 @@ class HIRToMIR:
 						if (
 							self._lambda_is_callback
 							and self._lambda_capture_slots is not None
+							and not scrut_in_owned_temp
 							and isinstance(expr.scrutinee, H.HVar)
 						):
 							_scrut_cap_key = self._capture_key_for_expr(expr.scrutinee)
@@ -2763,6 +2807,7 @@ class HIRToMIR:
 					self.b.emit(M.IfaceUpcast(dest=dest, iface=value, slot_offset=offsets[tgt_base]))
 					self._local_types[dest] = target_iface
 					return dest
+				value = self._copy_if_ref_alias(value, value_ty)
 				dest = self.b.new_temp()
 				self.b.emit(
 					M.ConstructIfaceValue(
@@ -3291,6 +3336,11 @@ class HIRToMIR:
 		local_ty = self._local_types.get(local_name)
 		if local_ty is not None:
 			self._local_types[dest] = local_ty
+			if self._copies_on_bare_read(local_ty):
+				# The load is a view of the local's storage, which the local
+				# still drops: mark it like a field read, so the consumer that
+				# takes ownership copies it (spec §4.1).
+				self._mark_ref_alias_if_non_bitcopy(dest, local_ty)
 		return dest
 
 	def _visit_expr_HBorrow(self, expr: H.HBorrow) -> M.ValueId:
@@ -4521,6 +4571,8 @@ class HIRToMIR:
 				# downstream CopyValue saw an aliased struct value
 				# whose nested fields still belonged to the source
 				# local — releasing that alias later would UAF.
+				# (`view` tells step 2 whether this step already copied.)
+				view = val
 				val = self._copy_if_ref_alias(val, val_ty)
 
 				# Step 2: K28-aftermath / drift-net-tls v0.3.14
@@ -4551,8 +4603,13 @@ class HIRToMIR:
 				# the right axis here.  Phase 2 adds the missing axis
 				# (or retires this branch via a ledger-driven
 				# rewrite); until then the raw queries are intentional.
+				#
+				# An element step 1 already copied is owned and independent,
+				# and is stored as is.  Copying it again would need the first
+				# copy dropped, and for a bare name (a shared view below, never
+				# dropped) would leak it.
 				copy_status = self._type_table.copy_status(val_ty)
-				if copy_status is True and not self._type_table.is_bitcopy(val_ty):
+				if val == view and copy_status is True and not self._type_table.is_bitcopy(val_ty):
 					copy_dest = self.b.new_temp()
 					self.b.emit(M.CopyValue(dest=copy_dest, value=val, ty=val_ty))
 					self._local_types[copy_dest] = val_ty
@@ -4796,7 +4853,7 @@ class HIRToMIR:
 			if inner_ty is None:
 				raise AssertionError("maybe_write(...) missing &mut T return type (checker bug)")
 			slot = self.lower_expr(expr.args[0])
-			val = self._lower_owning_consume(expr.args[1], expected=inner_ty)
+			val = self._lower_raw_consume_operand(expr.args[1], inner_ty)
 			raw_ptr = self.b.new_temp()
 			ptr_ty = self._type_table.new_ptr(inner_ty)
 			self.b.emit(M.PtrFromRef(dest=raw_ptr, src=slot, ptr_ty=ptr_ty))
@@ -5556,6 +5613,14 @@ class HIRToMIR:
 					# boundary in this file and because it is not yet
 					# verified redundant for STRUCT/VARIANT-typed captures.
 					env_val = self._copy_if_ref_alias(env_val, val_ty)
+					if self._copies_on_bare_read(val_ty):
+						# The copy needs an owner, and the stack environment of
+						# an immediate lambda is never dropped: a scope local
+						# of the caller owns it, the environment holds a view.
+						cap_local = self._materialize_owned_temp(name_prefix="__imm_cap", ty=val_ty, value=env_val)
+						env_val = self.b.new_temp()
+						self.b.emit(M.LoadLocal(dest=env_val, local=cap_local))
+						self._local_types[env_val] = val_ty
 					env_vals.append(env_val)
 					env_field_types.append(val_ty)
 			for idx, val in enumerate(env_vals):
@@ -5571,7 +5636,10 @@ class HIRToMIR:
 
 			env_ptr = self.b.new_temp()
 			self.b.emit(M.AddrOfLocal(dest=env_ptr, local=env_local, is_mut=False))
-		arg_vals = [self.lower_expr(a) for a in args]
+		# The hidden function owns its by-value arguments.  This site never
+		# moved a bare name (a `&mut T` name given to a `&mut T` parameter is
+		# reborrowed, and it is not Copy): only a view is copied.
+		arg_vals = [self._lower_value_copying_view(a) for a in args]
 
 		if self._current_fn_id is not None:
 			base_name = self._current_fn_id.name
@@ -6042,6 +6110,10 @@ class HIRToMIR:
 				# cb_drop would drop the env field).
 				continue
 			val = self._load_capture_from_env(slot)
+			if local_ty is not None and kind not in (C.HCaptureKind.MOVE, C.HCaptureKind.SHARE):
+				# The body local is registered for drop below, so it must own
+				# its value: a view of the environment's field is copied.
+				val = self._copy_if_ref_alias(val, local_ty)
 			self.b.emit(M.StoreLocal(local=local_name, value=val))
 			if local_ty is not None:
 				# MOVE/SHARE captures skip `_register_drop_local`, but the
@@ -6919,7 +6991,7 @@ class HIRToMIR:
 
 		The rules mirror `_lower_call_arg` exactly:
 		- HVar / projection-free HPlaceExpr with a MOVE-classified type
-		  → MoveOut → owned temp.
+		  → MoveOut (not Copy) or CopyValue (Copy with drop work) → owned temp.
 		- HVar / projection-free HPlaceExpr with a COPY-classified type
 		  → plain load (borrowed view sharing refcount with the local).
 		- HPlaceExpr with projections → `lower_expr` deep-copy → owned.
@@ -6955,7 +7027,7 @@ class HIRToMIR:
 			arg_ty = param_ty
 		if arg_ty is None:
 			return True
-		# MOVE-classified → MoveOut path → owned.
+		# MOVE-classified → MoveOut or CopyValue → owned.
 		# COPY-classified → fall-through to lower_expr, which for HVar
 		# produces a borrowed view.
 		return not self._should_copy_value(arg_ty)
@@ -8176,8 +8248,9 @@ class HIRToMIR:
 		event_fqn = f"{td.module_id}:{td.name}"
 		if event_fqn not in self._exception_schemas:
 			return None
-		# Lower (and thereby move/consume) the struct value.
-		struct_val = self.lower_expr(value_expr)
+		# Lower the struct value into one this throw owns: a `move` transfers
+		# it, a bare name of a Copy error is duplicated (spec §4.1).
+		struct_val = self._lower_value_copying_view(value_expr)
 		err_val = self.b.new_temp()
 		self._local_types[err_val] = self._type_table.ensure_error()
 		code_val = self.b.new_temp()
@@ -8366,7 +8439,7 @@ class HIRToMIR:
 		# Lower each resolved field value to a MIR temp.  ConstructStruct
 		# expects positional args in declaration order — `resolved` is
 		# already in that order.
-		field_vals: list[M.ValueId] = [self.lower_expr(val) for _name, val in resolved]
+		field_vals: list[M.ValueId] = [self._lower_value_copying_view(val) for _name, val in resolved]
 		return self._emit_diagnostic_owning_throw(
 			err_val=err_val,
 			code_val=code_val,
@@ -8538,14 +8611,17 @@ class HIRToMIR:
 
 		# Then branch: compute then_expr, store to temp, jump to join.
 		self.b.set_block(then_block)
-		then_val = self.lower_expr(expr.then_expr)
+		# The result local owns what a branch stores into it
+		# (`_emit_cfg_result_extract` moves it out as the single owner), so a
+		# branch that reads storage owned elsewhere stores its own copy.
+		then_val = self._copy_if_ref_alias(self.lower_expr(expr.then_expr), tern_ty)
 		self.b.emit(M.StoreLocal(local=temp_local, value=then_val))
 		if self.b.block.terminator is None:
 			self.b.set_terminator(M.Goto(target=join_block.name))
 
 		# Else branch: compute else_expr, store to temp, jump to join.
 		self.b.set_block(else_block)
-		else_val = self.lower_expr(expr.else_expr)
+		else_val = self._copy_if_ref_alias(self.lower_expr(expr.else_expr), tern_ty)
 		self.b.emit(M.StoreLocal(local=temp_local, value=else_val))
 		if self.b.block.terminator is None:
 			self.b.set_terminator(M.Goto(target=join_block.name))
@@ -8699,7 +8775,8 @@ class HIRToMIR:
 
 		# Lower attempt body.
 		self.b.set_block(attempt_block)
-		attempt_val = self.lower_expr(expr.attempt)
+		# Like a ternary branch: the result local owns the stored value.
+		attempt_val = self._copy_if_ref_alias(self.lower_expr(expr.attempt), try_ty)
 		# attempt in v1 is guaranteed to produce a value (non-void) by the checker.
 		self.b.emit(M.StoreLocal(local=temp_local, value=attempt_val))
 		if self.b.block.terminator is None:
@@ -8794,7 +8871,7 @@ class HIRToMIR:
 			self.lower_block(arm.block)
 			if arm.result is None:
 				raise RuntimeError("try/catch expression arm must produce a value")
-			arm_val = self.lower_expr(arm.result, expected_type=try_ty)
+			arm_val = self._copy_if_ref_alias(self.lower_expr(arm.result, expected_type=try_ty), try_ty)
 			self._current_catch_error = prev_catch_err
 			if self.b.block.terminator is None and should_drop_caught_error:
 				err_done = self.b.new_temp()
@@ -8988,7 +9065,7 @@ class HIRToMIR:
 						raise AssertionError("write(...) missing RawBuffer element type (checker bug)")
 					buf_val = self.lower_expr(stmt.expr.args[0])
 					idx_val = self.lower_expr(stmt.expr.args[1])
-					val_val = self._lower_owning_consume(stmt.expr.args[2], expected=elem_ty)
+					val_val = self._lower_raw_consume_operand(stmt.expr.args[2], elem_ty)
 					self.b.emit(M.RawBufferWrite(buffer=buf_val, raw_ty=raw_param, elem_ty=elem_ty, index=idx_val, value=val_val))
 					return
 				if intrinsic is IntrinsicKind.PTR_WRITE:
@@ -8998,7 +9075,7 @@ class HIRToMIR:
 					if elem_ty is self._unknown_type:
 						raise AssertionError("ptr_write(...) missing Ptr<T> element type (checker bug)")
 					ptr_val = self.lower_expr(stmt.expr.args[0])
-					val_val = self._lower_owning_consume(stmt.expr.args[1], expected=elem_ty)
+					val_val = self._lower_raw_consume_operand(stmt.expr.args[1], elem_ty)
 					self.b.emit(M.PtrWrite(ptr=ptr_val, value=val_val, elem_ty=elem_ty))
 					return
 				if intrinsic is IntrinsicKind.DROP_VALUE:
@@ -9019,7 +9096,7 @@ class HIRToMIR:
 					# for the HVar / projection-free HPlaceExpr cases, so
 					# the explicit `_mark_moved` block below is no longer
 					# needed.
-					val = self._lower_owning_consume(stmt.expr.args[0], expected=param_ty)
+					val = self._lower_raw_consume_operand(stmt.expr.args[0], param_ty)
 					self.b.emit(M.DropValue(value=val, ty=param_ty))
 					return
 				self.lower_expr(stmt.expr)
@@ -9114,6 +9191,16 @@ class HIRToMIR:
 		if self._type_table.is_void(expr_ty):
 			return
 		if self._should_copy_value(expr_ty):
+			return
+		# A discarded read of storage owned elsewhere (`t;`, `h.tag;`,
+		# `unsafe { t };`) yields a view its owner still drops: nothing was
+		# produced, so nothing is dropped here.  A bare name is not a by-value
+		# use for either checker, whatever its type, so `h;` leaves `h` alone.
+		place = stmt.expr
+		while isinstance(place, H.HUnsafeExpr):
+			place = place.result
+		if val in self._ref_field_temps or isinstance(place, (H.HVar, H.HPlaceExpr)):
+			self._ref_field_temps.discard(val)
 			return
 		self.b.emit(M.DropValue(value=val, ty=expr_ty))
 
@@ -9558,18 +9645,28 @@ class HIRToMIR:
 		self.b.emit(M.StoreRef(ptr=ptr, value=new, inner_ty=elem_ty))
 		return
 
-	def _lower_owning_consume(self, value_expr: H.HExpr, expected: TypeId | None) -> M.ValueId:
-		"""Lower an expression at an OWNING-CONSUMPTION boundary.
+	def _lower_owning_consume(self, value_expr: H.HExpr, expected: TypeId | None, *, destructible_moves: bool = True) -> M.ValueId:
+		"""Lower an expression at an OWNING-CONSUMPTION boundary and
+		return a value the consumer OWNS.
 
-		Used by `return <expr>;` and local-reassignment (`x = <expr>;`)
-		— both of which (1) consume the source value into the
-		destination, and (2) trigger downstream scope-drops that must
-		see the source local as MOVED if the value type is
-		move-classified.  Mirrors `_lower_call_arg`'s ownership
-		decision: HVar / projection-free HPlaceExpr of a
-		move-classified type → `MoveOut` (so scope-drops skip the
-		local); all other shapes → `lower_expr` (and the caller's
-		`_copy_if_ref_alias` upgrade for projection aliases).
+		The one entry point for a by-value consumer that may move a bare
+		name: `return <expr>;`, `x = <expr>;`, a match-arm result, the
+		operand of a consume intrinsic, and (through `_lower_call_arg`)
+		every by-value call, constructor and receiver operand.  Sites that
+		never moved a bare name use `_lower_value_copying_view` instead.
+		The ownership decision, by source shape:
+
+		  - HVar / projection-free HPlaceExpr of a type that is NOT Copy
+		    → `MoveOut`, so scope-drops see the source local as moved;
+		  - any read that yields a VIEW of storage owned elsewhere (a
+		    bare name or a field of a Copy type with drop work, `*r`, a
+		    capture slot) → `CopyValue` through `_copy_if_ref_alias`
+		    (spec §4.1: a bare read of a Copy value duplicates it);
+		  - everything else is already an owned rvalue.
+
+		`destructible_moves` keeps the consume-intrinsic rule below for a
+		type that is both Copy and Destructible; a call argument of such
+		a type is copied instead (`_lower_call_arg` passes False).
 
 		Pre-fix both paths used raw `lower_expr` — for `return src;`
 		(or `dst = src;`) where `src` is an HVar of e.g.
@@ -9612,8 +9709,8 @@ class HIRToMIR:
 			# test_lowering_drop_value_emits_moveout_for_non_copy_local`
 			# and the consume-intrinsic / maybe-uninit siblings.
 			must_move = arg_ty is not None and (
-				not self._should_copy_value(arg_ty)
-				or self._drop_policy(arg_ty).is_destructible
+				self._consume_moves(arg_ty)
+				or (destructible_moves and self._drop_policy(arg_ty).is_destructible)
 			)
 			if must_move:
 				subj_name = self._canonical_local(getattr(base, "binding_id", None), base.name)
@@ -9622,7 +9719,51 @@ class HIRToMIR:
 				self.b.emit(M.MoveOut(dest=moved_val, local=subj_name, ty=arg_ty))
 				self._local_types[moved_val] = arg_ty
 				return moved_val
-		return self.lower_expr(value_expr, expected_type=expected)
+		val = self.lower_expr(value_expr, expected_type=expected)
+		# A view of storage owned elsewhere becomes the consumer's own copy.
+		val_ty = expected if expected is not None else self._infer_expr_type(value_expr)
+		if val_ty is not None:
+			val = self._copy_if_ref_alias(val, val_ty)
+		return val
+
+	def _lower_value_copying_view(self, value_expr: H.HExpr) -> M.ValueId:
+		"""Lower a by-value operand at a site that has never moved a bare name
+		out of its local: an immediate-lambda argument, an exception field,
+		the struct value of `throw e`.
+
+		The plain `lower_expr`, plus the copy of a view of storage owned
+		elsewhere (a bare name or field of a Copy type with drop work, spec §4.1).
+		Unlike `_lower_owning_consume` it emits no `MoveOut`: these sites have
+		no parameter type to tell a reference parameter from a by-value one, and
+		a `&mut T` name is not Copy, so the bare-name move would zero a reference
+		the source keeps using.
+		"""
+		val = self.lower_expr(value_expr)
+		val_ty = self._infer_expr_type(value_expr)
+		if val_ty is not None:
+			val = self._copy_if_ref_alias(val, val_ty)
+		return val
+
+	def _lower_raw_consume_operand(self, value_expr: H.HExpr, expected: TypeId) -> M.ValueId:
+		"""`_lower_owning_consume` for the operand of `core.drop_value`,
+		`mem.write`, `mem.ptr_write` and `mem.maybe_write`.
+
+		These consume their operand into a `DropValue` / `RawBufferWrite` /
+		`PtrWrite`, none of which is a value position of the String-stake pass
+		(`string_stakes.py`), so a bare `String` name gets no retain there and the
+		intrinsic would take the local's own stake: the buffer was freed twice.
+		Copy it here.  A `String` field is a marked view and was copied above.
+		"""
+		val = self._lower_owning_consume(value_expr, expected)
+		base = value_expr
+		if isinstance(value_expr, H.HPlaceExpr) and not value_expr.projections:
+			base = value_expr.base
+		if expected == self._string_type and isinstance(base, H.HVar):
+			copied = self.b.new_temp()
+			self.b.emit(M.CopyValue(dest=copied, value=val, ty=expected))
+			self._local_types[copied] = expected
+			return copied
+		return val
 
 	def _lower_return_value(self, value_expr: H.HExpr) -> M.ValueId:
 		"""Backward-compatible shim around `_lower_owning_consume` for
@@ -10592,7 +10733,12 @@ class HIRToMIR:
 		never builds.  (The method receiver slot is intentionally
 		NOT gated; value-receiver implicit consume is spec §3.8.1.)
 
-		The `MoveOut(local=...)` branch below is therefore an INTERNAL
+		A bare name of a Copy type is duplicated, not transferred (spec
+		§4.1, §4.6): a cheap-copy type by a plain load, a Copy struct or
+		variant with drop work by `CopyValue`, so `f(t); f(t);` passes two
+		independent values and `t` stays usable.
+
+		The `MoveOut(local=...)` branch of `_lower_owning_consume` is therefore an INTERNAL
 		BACKSTOP, not the user-facing semantic.  It still fires for
 		compiler-synthesized / normalized HVar args that legitimately
 		represent an owned transfer at this slot (e.g. desugarings
@@ -10606,35 +10752,9 @@ class HIRToMIR:
 			ptd = self._type_table.get(param_ty)
 			if ptd.kind is TypeKind.REF:
 				return self.lower_expr(arg, expected_type=param_ty)
-		if isinstance(arg, H.HVar) or (hasattr(H, "HPlaceExpr") and isinstance(arg, getattr(H, "HPlaceExpr"))):
-			base = arg
-			if hasattr(H, "HPlaceExpr") and isinstance(arg, getattr(H, "HPlaceExpr")):
-				if arg.projections:
-					return self.lower_expr(arg)
-				base = arg.base
-			if isinstance(base, H.HVar):
-				arg_ty = self._infer_expr_type(base)
-				if param_ty is not None:
-					if not self._should_copy_value(param_ty):
-						arg_ty = param_ty
-				if arg_ty is not None:
-					if not self._should_copy_value(arg_ty):
-						# Internal backstop (see docstring): the
-						# type checker has already rejected any
-						# user-source bare non-Copy owner here.
-						subj_name = self._canonical_local(getattr(base, "binding_id", None), base.name)
-						self.b.ensure_local(subj_name)
-						moved_val = self.b.new_temp()
-						self.b.emit(M.MoveOut(dest=moved_val, local=subj_name, ty=arg_ty))
-						self._local_types[moved_val] = arg_ty
-						return moved_val
-		val = self.lower_expr(arg, expected_type=param_ty)
-		# If the arg was an aliased ref-field temp, deep-copy before passing
-		# ownership to the callee (struct/variant ctor, function call).
-		arg_ty = param_ty or self._infer_expr_type(arg)
-		if arg_ty is not None:
-			val = self._copy_if_ref_alias(val, arg_ty)
-		return val
+		# By-value operand: the shared owning-consume decision (move a bare
+		# name that is not Copy, copy a view, pass an owned rvalue through).
+		return self._lower_owning_consume(arg, param_ty, destructible_moves=False)
 
 	def _lower_constructor_call(self, expr: H.HCall, info: CallInfo) -> M.ValueId:
 		variant_ty = info.target.variant_type_id

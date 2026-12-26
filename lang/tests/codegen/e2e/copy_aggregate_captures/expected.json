@@ -1,0 +1,6 @@
+{
+  "description": "A Copy struct holding a String captured by immediate and boxed lambdas (implicit capture, captures(copy t), captures(move t)): only borrowed, never used, returned (return and tail expression), passed as an argument, read from a field of a move-captured struct, and returned twice from a boxed lambda. The capture copy and each body read own independent values. These used to share one String between the caller, the environment and the result (double free), or a second call of a move-capturing lambda returned an emptied value.",
+  "exit_code": 0,
+  "stderr": "",
+  "stdout": ""
+}

@@ -1,0 +1,246 @@
+module main;
+
+// A Copy struct that holds a String captured by a lambda and read by its bare name in the body.
+// `captures(copy t)` gives the lambda its own copy, a body read duplicates it again, and the
+// caller's `t` stays valid; a boxed lambda can be called twice.  `captures(move t)` moves `t` into
+// the lambda, and a body read still duplicates, so two calls return two values.
+// Every function returns 0; main prints the name of each function that did not.
+
+import std.core as core;
+import std.console as console;
+
+pub struct Tag {
+	pub text: String,
+}
+implement core.Copy for Tag {}
+
+pub variant Name {
+	Plain(text: String),
+	Anon,
+}
+implement core.Copy for Name {}
+
+pub struct H {
+	pub tag: Tag,
+	pub opt: Optional<String>,
+	pub name: Name,
+	pub s: String,
+}
+
+fn mk(s: String) nothrow -> Tag {
+	return Tag(text = s + "-heap");
+}
+
+fn some(s: String) nothrow -> Optional<String> {
+	return Optional::Some(s + "-heap");
+}
+
+fn plain(s: String) nothrow -> Name {
+	return Name::Plain(s + "-heap");
+}
+
+fn mkh(s: String) nothrow -> H {
+	return H(tag = mk(s), opt = some(s), name = plain(s), s = s + "-heap");
+}
+
+fn tis(t: &Tag, s: String) nothrow -> Bool {
+	return t.text == s + "-heap";
+}
+
+fn iss(t: String, s: String) nothrow -> Bool {
+	return t == s + "-heap";
+}
+
+fn iso(o: &Optional<String>, s: String) nothrow -> Bool {
+	return match o {
+		Some(v) => { *v == s + "-heap" },
+		None => { false }
+	};
+}
+
+fn eat(t: Tag) nothrow -> Int {
+	return t.text.byte_length();
+}
+
+fn rc(ok: Bool) nothrow -> Int {
+	return ok ? 0 : 1;
+}
+
+fn lambda_immediate_return_capture() nothrow -> Int {
+	val t = mk("t");
+	val g = (| | nothrow => { return t; })();
+	return rc(tis(g, "t") and tis(t, "t"));
+}
+
+fn lambda_immediate_return_field() nothrow -> Int {
+	val h = mkh("h");
+	val g = (| | nothrow => { return h.tag; })();
+	return rc(tis(g, "h") and tis(h.tag, "h"));
+}
+
+fn lambda_immediate_tail_capture() nothrow -> Int {
+	val t = mk("t");
+	val g = (| | nothrow => t)();
+	return rc(tis(g, "t") and tis(t, "t"));
+}
+
+fn lambda_immediate_tail_field() nothrow -> Int {
+	val h = mkh("h");
+	val g = (| | nothrow => h.tag)();
+	return rc(tis(g, "h") and tis(h.tag, "h"));
+}
+
+fn lambda_immediate_tail_param() nothrow -> Int {
+	val t = mk("t");
+	val g = (|x: Tag| nothrow => x)(t);
+	return rc(tis(g, "t") and tis(t, "t"));
+}
+
+fn lambda_immediate_block_tail_field() nothrow -> Int {
+	val h = mkh("h");
+	val g = (| | nothrow => { h.tag })();
+	return rc(tis(g, "h") and tis(h.tag, "h"));
+}
+
+fn lambda_immediate_copy_capture() nothrow -> Int {
+	val t = mk("t");
+	val g = (| | captures(copy t) nothrow => { return t; })();
+	return rc(tis(g, "t") and tis(t, "t"));
+}
+
+fn lambda_immediate_move_capture() nothrow -> Int {
+	val t = mk("t");
+	val g = (| | captures(move t) nothrow => { return t; })();
+	return rc(tis(g, "t"));
+}
+
+fn lambda_immediate_ternary() nothrow -> Int {
+	val t = mk("t");
+	val g = (| | nothrow => { return rc(true) == 0 ? t : mk("u"); })();
+	return rc(tis(g, "t") and tis(t, "t"));
+}
+
+fn lambda_immediate_borrow_only_capture() nothrow -> Int {
+	val t = mk("t");
+	val g = (| | nothrow => { return t.text.byte_length(); })();
+	return rc(g == 6 and tis(t, "t"));
+}
+
+fn lambda_immediate_unused_copy_capture() nothrow -> Int {
+	val t = mk("t");
+	val g = (| | captures(copy t) nothrow => { return 6; })();
+	return rc(g == 6 and tis(t, "t"));
+}
+
+fn lambda_boxed_borrow_only_capture() nothrow -> Int {
+	val t = mk("t");
+	val cb = core.callback0(| | captures(copy t) nothrow => { return t.text.byte_length(); });
+	return rc(cb.call() == 6 and cb.call() == 6 and tis(t, "t"));
+}
+
+fn lambda_boxed_unused_copy_capture() nothrow -> Int {
+	val t = mk("t");
+	val cb = core.callback0(| | captures(copy t) nothrow => { return 6; });
+	return rc(cb.call() == 6 and tis(t, "t"));
+}
+
+fn lambda_boxed_string_copy_capture() nothrow -> Int {
+	val s = "s" + "-heap";
+	val cb = core.callback0(| | captures(copy s) nothrow => { return s; });
+	val a = cb.call();
+	val b = cb.call();
+	return rc(iss(a, "s") and iss(b, "s") and iss(s, "s"));
+}
+
+fn lambda_boxed_move_capture() nothrow -> Int {
+	val t = mk("t");
+	val cb = core.callback0(| | captures(move t) nothrow => { return t; });
+	val a = cb.call();
+	val b = cb.call();
+	return rc(tis(a, "t") and tis(b, "t"));
+}
+
+fn lambda_boxed_return_capture() nothrow -> Int {
+	val t = mk("t");
+	val cb = core.callback0(| | captures(copy t) nothrow => { return t; });
+	val a = cb.call();
+	val b = cb.call();
+	return rc(tis(a, "t") and tis(b, "t") and tis(t, "t"));
+}
+
+fn lambda_boxed_return_field() nothrow -> Int {
+	val h = mkh("h");
+	val cb = core.callback0(| | captures(move h) nothrow => { return h.tag; });
+	val a = cb.call();
+	val b = cb.call();
+	return rc(tis(a, "h") and tis(b, "h"));
+}
+
+fn lambda_boxed_tail_field() nothrow -> Int {
+	val h = mkh("h");
+	val cb = core.callback0(| | captures(move h) nothrow => h.tag);
+	val a = cb.call();
+	val b = cb.call();
+	return rc(tis(a, "h") and tis(b, "h"));
+}
+
+fn lambda_boxed_ternary() nothrow -> Int {
+	val t = mk("t");
+	val cb = core.callback0(| | captures(copy t) nothrow => { return rc(true) == 0 ? t : mk("u"); });
+	val a = cb.call();
+	val b = cb.call();
+	return rc(tis(a, "t") and tis(b, "t") and tis(t, "t"));
+}
+
+fn lambda_boxed_ternary_local() nothrow -> Int {
+	val cb = core.callback0(| | nothrow => { val t = mk("t"); val g = rc(true) == 0 ? t : mk("u"); return rc(tis(g, "t") and tis(t, "t")); });
+	return cb.call();
+}
+
+fn lambda_boxed_argument_twice() nothrow -> Int {
+	val t = mk("t");
+	val cb = core.callback0(| | captures(copy t) nothrow => { return eat(t); });
+	return rc(cb.call() == 6 and cb.call() == 6 and tis(t, "t"));
+}
+
+fn argument_lambda_field() nothrow -> Int {
+	val h = mkh("h");
+	val a = (|x: Tag| nothrow => { return x.text.byte_length(); })(h.tag);
+	return rc(a == 6 and tis(h.tag, "h"));
+}
+
+fn lambda_boxed_optional_copy_capture() nothrow -> Int {
+	val o = some("o");
+	val cb = core.callback0(| | captures(copy o) nothrow => { return o; });
+	val a = cb.call();
+	val b = cb.call();
+	return rc(iso(a, "o") and iso(b, "o") and iso(o, "o"));
+}
+
+pub fn main() nothrow -> Int {
+	var failed = 0;
+	if lambda_immediate_return_capture() != 0 { console.println("FAILED lambda_immediate_return_capture"); failed = failed + 1; }
+	if lambda_immediate_return_field() != 0 { console.println("FAILED lambda_immediate_return_field"); failed = failed + 1; }
+	if lambda_immediate_tail_capture() != 0 { console.println("FAILED lambda_immediate_tail_capture"); failed = failed + 1; }
+	if lambda_immediate_tail_field() != 0 { console.println("FAILED lambda_immediate_tail_field"); failed = failed + 1; }
+	if lambda_immediate_tail_param() != 0 { console.println("FAILED lambda_immediate_tail_param"); failed = failed + 1; }
+	if lambda_immediate_block_tail_field() != 0 { console.println("FAILED lambda_immediate_block_tail_field"); failed = failed + 1; }
+	if lambda_immediate_copy_capture() != 0 { console.println("FAILED lambda_immediate_copy_capture"); failed = failed + 1; }
+	if lambda_immediate_move_capture() != 0 { console.println("FAILED lambda_immediate_move_capture"); failed = failed + 1; }
+	if lambda_immediate_ternary() != 0 { console.println("FAILED lambda_immediate_ternary"); failed = failed + 1; }
+	if lambda_immediate_borrow_only_capture() != 0 { console.println("FAILED lambda_immediate_borrow_only_capture"); failed = failed + 1; }
+	if lambda_immediate_unused_copy_capture() != 0 { console.println("FAILED lambda_immediate_unused_copy_capture"); failed = failed + 1; }
+	if lambda_boxed_borrow_only_capture() != 0 { console.println("FAILED lambda_boxed_borrow_only_capture"); failed = failed + 1; }
+	if lambda_boxed_unused_copy_capture() != 0 { console.println("FAILED lambda_boxed_unused_copy_capture"); failed = failed + 1; }
+	if lambda_boxed_string_copy_capture() != 0 { console.println("FAILED lambda_boxed_string_copy_capture"); failed = failed + 1; }
+	if lambda_boxed_move_capture() != 0 { console.println("FAILED lambda_boxed_move_capture"); failed = failed + 1; }
+	if lambda_boxed_return_capture() != 0 { console.println("FAILED lambda_boxed_return_capture"); failed = failed + 1; }
+	if lambda_boxed_return_field() != 0 { console.println("FAILED lambda_boxed_return_field"); failed = failed + 1; }
+	if lambda_boxed_tail_field() != 0 { console.println("FAILED lambda_boxed_tail_field"); failed = failed + 1; }
+	if lambda_boxed_ternary() != 0 { console.println("FAILED lambda_boxed_ternary"); failed = failed + 1; }
+	if lambda_boxed_ternary_local() != 0 { console.println("FAILED lambda_boxed_ternary_local"); failed = failed + 1; }
+	if lambda_boxed_argument_twice() != 0 { console.println("FAILED lambda_boxed_argument_twice"); failed = failed + 1; }
+	if argument_lambda_field() != 0 { console.println("FAILED argument_lambda_field"); failed = failed + 1; }
+	if lambda_boxed_optional_copy_capture() != 0 { console.println("FAILED lambda_boxed_optional_copy_capture"); failed = failed + 1; }
+	return failed;
+}

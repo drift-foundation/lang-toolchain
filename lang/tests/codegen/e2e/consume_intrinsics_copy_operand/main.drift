@@ -1,0 +1,291 @@
+module main;
+
+// The consuming intrinsics take a duplicate of a Copy operand, not the operand's own storage:
+// `mem.replace`, `core.drop_value`, `mem.write`, `mem.ptr_write` and `mem.maybe_write`, given a
+// bare name or a field of a Copy struct that holds a String (Tag), an Optional<String> or a plain
+// String.  The source is read again afterwards.  A non-Copy name is still moved in.
+// Every function returns 0; main prints the name of each function that did not.
+
+import std.core as core;
+import std.mem as mem;
+import std.console as console;
+
+pub struct Tag {
+	pub text: String,
+}
+implement core.Copy for Tag {}
+
+pub variant Name {
+	Plain(text: String),
+	Anon,
+}
+implement core.Copy for Name {}
+
+pub struct H {
+	pub tag: Tag,
+	pub opt: Optional<String>,
+	pub name: Name,
+	pub s: String,
+}
+
+pub struct Res {
+	pub n: Int,
+	pub s: String,
+}
+implement core.Destructible for Res {
+	pub fn destroy(self: Res) nothrow -> Void {
+		console.println(f"destroy {self.s}");
+	}
+}
+
+fn mk(s: String) nothrow -> Tag {
+	return Tag(text = s + "-heap");
+}
+
+fn some(s: String) nothrow -> Optional<String> {
+	return Optional::Some(s + "-heap");
+}
+
+fn plain(s: String) nothrow -> Name {
+	return Name::Plain(s + "-heap");
+}
+
+fn mkh(s: String) nothrow -> H {
+	return H(tag = mk(s), opt = some(s), name = plain(s), s = s + "-heap");
+}
+
+fn res(s: String) nothrow -> Res {
+	return Res(n = 1, s = s + "-heap");
+}
+
+fn tis(t: &Tag, s: String) nothrow -> Bool {
+	return t.text == s + "-heap";
+}
+
+fn iss(t: String, s: String) nothrow -> Bool {
+	return t == s + "-heap";
+}
+
+fn iso(o: &Optional<String>, s: String) nothrow -> Bool {
+	return match o {
+		Some(v) => { *v == s + "-heap" },
+		None => { false }
+	};
+}
+
+fn rc(ok: Bool) nothrow -> Int {
+	return ok ? 0 : 1;
+}
+
+fn replace_local() nothrow -> Int {
+	val t = mk("t");
+	var g = mk("g");
+	val old = mem.replace(g, t);
+	return rc(tis(old, "g") and tis(g, "t") and tis(t, "t"));
+}
+
+fn replace_local_twice() nothrow -> Int {
+	val t = mk("t");
+	var g = mk("g");
+	val a = mem.replace(g, t);
+	val b = mem.replace(g, t);
+	return rc(tis(a, "g") and tis(b, "t") and tis(g, "t") and tis(t, "t"));
+}
+
+fn replace_field() nothrow -> Int {
+	val h = mkh("h");
+	var g = mk("g");
+	val old = mem.replace(g, h.tag);
+	return rc(tis(old, "g") and tis(g, "h") and tis(h.tag, "h"));
+}
+
+fn replace_field_optional() nothrow -> Int {
+	val h = mkh("h");
+	var g = some("g");
+	val old = mem.replace(g, h.opt);
+	return rc(iso(old, "g") and iso(g, "h") and iso(h.opt, "h"));
+}
+
+fn replace_ref_field() nothrow -> Int {
+	val h = mkh("h");
+	val r = &h;
+	var g = mk("g");
+	val old = mem.replace(g, r.tag);
+	return rc(tis(old, "g") and tis(g, "h") and tis(h.tag, "h"));
+}
+
+fn replace_deref() nothrow -> Int {
+	val t = mk("t");
+	val r = &t;
+	var g = mk("g");
+	val old = mem.replace(g, *r);
+	return rc(tis(old, "g") and tis(g, "t") and tis(t, "t"));
+}
+
+fn replace_string() nothrow -> Int {
+	val h = mkh("h");
+	val s = "s" + "-heap";
+	var g = "g" + "-heap";
+	val a = mem.replace(g, s);
+	val b = mem.replace(g, h.s);
+	return rc(iss(a, "g") and iss(b, "s") and iss(g, "h") and iss(s, "s") and iss(h.s, "h"));
+}
+
+fn replace_noncopy_local() nothrow -> Int {
+	val a = res("new");
+	var g = res("g");
+	val old = mem.replace(g, a);
+	return old.n + g.n - 2;
+}
+
+fn drop_value_local() nothrow -> Int {
+	val t = mk("t");
+	core.drop_value(t);
+	return rc(tis(t, "t"));
+}
+
+fn drop_value_field() nothrow -> Int {
+	val h = mkh("h");
+	core.drop_value(h.tag);
+	return rc(tis(h.tag, "h"));
+}
+
+fn drop_value_string_local() nothrow -> Int {
+	val s = "s" + "-heap";
+	core.drop_value(s);
+	return rc(iss(s, "s"));
+}
+
+fn drop_value_string_field() nothrow -> Int {
+	val h = mkh("h");
+	core.drop_value(h.s);
+	return rc(iss(h.s, "h"));
+}
+
+fn drop_value_string_ref_field() nothrow -> Int {
+	val h = mkh("h");
+	val r = &h;
+	core.drop_value(r.s);
+	return rc(iss(h.s, "h"));
+}
+
+fn drop_value_noncopy_local() nothrow -> Int {
+	val a = res("dropped");
+	core.drop_value(a);
+	return 0;
+}
+
+fn raw_write_temporary() nothrow -> Int {
+	unsafe { var b = mem.alloc_uninit<type Tag>(1); mem.write(b, 0, mk("t")); val g = mem.read(b, 0); mem.dealloc(move b); return rc(tis(g, "t")); }
+}
+
+fn raw_write_moved() nothrow -> Int {
+	val t = mk("t");
+	unsafe { var b = mem.alloc_uninit<type Tag>(1); mem.write(b, 0, move t); val g = mem.read(b, 0); mem.dealloc(move b); return rc(tis(g, "t")); }
+}
+
+fn raw_write_string_temporary() nothrow -> Int {
+	unsafe { var b = mem.alloc_uninit<type String>(1); mem.write(b, 0, "s" + "-heap"); val g = mem.read(b, 0); mem.dealloc(move b); return rc(iss(g, "s")); }
+}
+
+fn raw_write_local() nothrow -> Int {
+	val t = mk("t");
+	unsafe { var b = mem.alloc_uninit<type Tag>(1); mem.write(b, 0, t); val g = mem.read(b, 0); mem.dealloc(move b); return rc(tis(g, "t") and tis(t, "t")); }
+}
+
+fn raw_write_field() nothrow -> Int {
+	val h = mkh("h");
+	unsafe { var b = mem.alloc_uninit<type Tag>(1); mem.write(b, 0, h.tag); val g = mem.read(b, 0); mem.dealloc(move b); return rc(tis(g, "h") and tis(h.tag, "h")); }
+}
+
+fn raw_write_string_local() nothrow -> Int {
+	val s = "s" + "-heap";
+	unsafe { var b = mem.alloc_uninit<type String>(1); mem.write(b, 0, s); val g = mem.read(b, 0); mem.dealloc(move b); return rc(iss(g, "s") and iss(s, "s")); }
+}
+
+fn raw_write_string_field() nothrow -> Int {
+	val h = mkh("h");
+	unsafe { var b = mem.alloc_uninit<type String>(1); mem.write(b, 0, h.s); val g = mem.read(b, 0); mem.dealloc(move b); return rc(iss(g, "h") and iss(h.s, "h")); }
+}
+
+fn ptr_write_local() nothrow -> Int {
+	val t = mk("t");
+	unsafe { var b = mem.alloc_uninit<type Tag>(1); mem.ptr_write(mem.ptr_from_ref_mut(mem.ptr_at_mut(b, 0)), t); val g = mem.read(b, 0); mem.dealloc(move b); return rc(tis(g, "t") and tis(t, "t")); }
+}
+
+fn ptr_write_field() nothrow -> Int {
+	val h = mkh("h");
+	unsafe { var b = mem.alloc_uninit<type Tag>(1); mem.ptr_write(mem.ptr_from_ref_mut(mem.ptr_at_mut(b, 0)), h.tag); val g = mem.read(b, 0); mem.dealloc(move b); return rc(tis(g, "h") and tis(h.tag, "h")); }
+}
+
+fn ptr_write_string_field() nothrow -> Int {
+	val h = mkh("h");
+	unsafe { var b = mem.alloc_uninit<type String>(1); mem.ptr_write(mem.ptr_from_ref_mut(mem.ptr_at_mut(b, 0)), h.s); val g = mem.read(b, 0); mem.dealloc(move b); return rc(iss(g, "h") and iss(h.s, "h")); }
+}
+
+fn maybe_write_temporary() nothrow -> Int {
+	unsafe { var m = mem.maybe_uninit<type Tag>(); mem.maybe_write(m, mk("t")); val g = mem.maybe_assume_init_read(m); return rc(tis(g, "t")); }
+}
+
+fn maybe_write_local() nothrow -> Int {
+	val t = mk("t");
+	unsafe { var m = mem.maybe_uninit<type Tag>(); mem.maybe_write(m, t); val g = mem.maybe_assume_init_read(m); return rc(tis(g, "t") and tis(t, "t")); }
+}
+
+fn maybe_write_field() nothrow -> Int {
+	val h = mkh("h");
+	unsafe { var m = mem.maybe_uninit<type Tag>(); mem.maybe_write(m, h.tag); val g = mem.maybe_assume_init_read(m); return rc(tis(g, "h") and tis(h.tag, "h")); }
+}
+
+fn maybe_write_string_field() nothrow -> Int {
+	val h = mkh("h");
+	unsafe { var m = mem.maybe_uninit<type String>(); mem.maybe_write(m, h.s); val g = mem.maybe_assume_init_read(m); return rc(iss(g, "h") and iss(h.s, "h")); }
+}
+
+fn replace_local_optional() nothrow -> Int {
+	val o = some("o");
+	var g = some("g");
+	val old = mem.replace(g, o);
+	return rc(iso(old, "g") and iso(g, "o") and iso(o, "o"));
+}
+
+fn drop_value_local_optional() nothrow -> Int {
+	val o = some("o");
+	core.drop_value(o);
+	return rc(iso(o, "o"));
+}
+
+pub fn main() nothrow -> Int {
+	var failed = 0;
+	if replace_local() != 0 { console.println("FAILED replace_local"); failed = failed + 1; }
+	if replace_local_twice() != 0 { console.println("FAILED replace_local_twice"); failed = failed + 1; }
+	if replace_field() != 0 { console.println("FAILED replace_field"); failed = failed + 1; }
+	if replace_field_optional() != 0 { console.println("FAILED replace_field_optional"); failed = failed + 1; }
+	if replace_ref_field() != 0 { console.println("FAILED replace_ref_field"); failed = failed + 1; }
+	if replace_deref() != 0 { console.println("FAILED replace_deref"); failed = failed + 1; }
+	if replace_string() != 0 { console.println("FAILED replace_string"); failed = failed + 1; }
+	if replace_noncopy_local() != 0 { console.println("FAILED replace_noncopy_local"); failed = failed + 1; }
+	if drop_value_local() != 0 { console.println("FAILED drop_value_local"); failed = failed + 1; }
+	if drop_value_field() != 0 { console.println("FAILED drop_value_field"); failed = failed + 1; }
+	if drop_value_string_local() != 0 { console.println("FAILED drop_value_string_local"); failed = failed + 1; }
+	if drop_value_string_field() != 0 { console.println("FAILED drop_value_string_field"); failed = failed + 1; }
+	if drop_value_string_ref_field() != 0 { console.println("FAILED drop_value_string_ref_field"); failed = failed + 1; }
+	if drop_value_noncopy_local() != 0 { console.println("FAILED drop_value_noncopy_local"); failed = failed + 1; }
+	if raw_write_temporary() != 0 { console.println("FAILED raw_write_temporary"); failed = failed + 1; }
+	if raw_write_moved() != 0 { console.println("FAILED raw_write_moved"); failed = failed + 1; }
+	if raw_write_string_temporary() != 0 { console.println("FAILED raw_write_string_temporary"); failed = failed + 1; }
+	if raw_write_local() != 0 { console.println("FAILED raw_write_local"); failed = failed + 1; }
+	if raw_write_field() != 0 { console.println("FAILED raw_write_field"); failed = failed + 1; }
+	if raw_write_string_local() != 0 { console.println("FAILED raw_write_string_local"); failed = failed + 1; }
+	if raw_write_string_field() != 0 { console.println("FAILED raw_write_string_field"); failed = failed + 1; }
+	if ptr_write_local() != 0 { console.println("FAILED ptr_write_local"); failed = failed + 1; }
+	if ptr_write_field() != 0 { console.println("FAILED ptr_write_field"); failed = failed + 1; }
+	if ptr_write_string_field() != 0 { console.println("FAILED ptr_write_string_field"); failed = failed + 1; }
+	if maybe_write_temporary() != 0 { console.println("FAILED maybe_write_temporary"); failed = failed + 1; }
+	if maybe_write_local() != 0 { console.println("FAILED maybe_write_local"); failed = failed + 1; }
+	if maybe_write_field() != 0 { console.println("FAILED maybe_write_field"); failed = failed + 1; }
+	if maybe_write_string_field() != 0 { console.println("FAILED maybe_write_string_field"); failed = failed + 1; }
+	if replace_local_optional() != 0 { console.println("FAILED replace_local_optional"); failed = failed + 1; }
+	if drop_value_local_optional() != 0 { console.println("FAILED drop_value_local_optional"); failed = failed + 1; }
+	return failed;
+}

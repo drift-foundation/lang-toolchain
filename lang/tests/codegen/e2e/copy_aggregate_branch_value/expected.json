@@ -1,0 +1,6 @@
+{
+  "description": "A Copy struct/variant holding a String read as a branch value (ternary branch, integer/Bool/variant match-arm result, catch arm, try attempt; nested, generic, as argument/scrutinee/field base/f-string hole/statement) from a local, an owned field, a field through a reference and a dereference. The branch stores its own copy; the result and the source both stay valid. These reads used to leave two owners of one String (double free) or move the source out.",
+  "exit_code": 0,
+  "stderr": "",
+  "stdout": ""
+}

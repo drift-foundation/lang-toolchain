@@ -1,0 +1,6 @@
+{
+  "description": "A discarded read statement (`t;`, `h.tag;`, `r.tag;`, `xs[0];`, `unsafe { t };`, inside a match arm and inside immediate and boxed lambdas) does not drop the value its owner still holds, for a Copy struct/variant holding a String and for a bare name of a non-Copy type (destructor type: exactly one `destroy` line per value; struct without destructor, Array, Arc, ConstArc, callback). Discarded call results and the field of a temporary are still released. The statement used to drop the storage and the owner dropped it again (double free, destructor run twice).",
+  "exit_code": 0,
+  "stderr": "",
+  "stdout": "destroy call-heap\ndestroy statement-heap\ndestroy then_use-heap\ndestroy arc-heap\ndestroy param-heap\ndestroy ref_field-heap\n"
+}

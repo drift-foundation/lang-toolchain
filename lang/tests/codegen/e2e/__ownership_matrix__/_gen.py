@@ -135,6 +135,30 @@ TYPE_INFO = {
     # with the DV/DiagnosticEntry public surface; the parameterization
     # remains illustrated in the comment block below for cross-reference
     # but no `om_*_diag_entry` test is generated.
+    #
+    # `copy_struct`: a Copy struct that holds a heap String.  Copy, but
+    # a copy is a per-field retain and the value has drop work, so a
+    # bare read must be an explicit duplicate with its own owner (spec
+    # 4.1).  `reads_source_again`: every scenario with a named source
+    # (HVar local, projected field) reads that source again after the
+    # transfer, so a transfer that moved the source out, or left the
+    # source and the destination sharing one String, is observed.
+    # A transfer-only scenario does not catch either: `diag_entry` had
+    # this shape and missed the bare-read defect for that reason.
+    "copy_struct": {
+        "decl_ty": "Label",
+        "build_heap": lambda _f: 'Label(text = "x" + "AAAA")',
+        "replacement": lambda _f: 'Label(text = "y" + "BBBBB")',
+        "assert_eq_heap": lambda expr: f'if ({expr}).text.byte_length() != 5 {{ return 1; }}',
+        "extract_int": lambda expr: f"({expr}).text.byte_length()",
+        "expected_int": 5,
+        "replacement_expected_int": 6,
+        "flavors": [None],
+        "is_bitcopy": False,
+        "needs_import_core": True,
+        "preamble": "\npub struct Label {\n\tpub text: String,\n}\nimplement core.Copy for Label {}\n",
+        "reads_source_again": True,
+    },
     "int": {
         "decl_ty": "Int",
         "build_heap": lambda _f: "42",
@@ -142,6 +166,7 @@ TYPE_INFO = {
         "assert_eq_heap": lambda expr: f'if ({expr}) != 42 {{ return 1; }}',
         "extract_int": lambda expr: f"({expr})",
         "expected_int": 42,
+        "replacement_expected_int": 99,
         "flavors": [None],
         "is_bitcopy": True,
         "needs_import_core": False,
@@ -467,6 +492,80 @@ def site_local_assign(shape_name: str, ty_info: dict, flavor: str | None) -> str
 """
 
 
+def _replacement_expected(ty_info: dict) -> int:
+    return ty_info["replacement_expected_int"]
+
+
+def site_ternary_branch(shape_name: str, ty_info: dict, flavor: str | None) -> str:
+    # Ternary branch value: `cond ? source : other`.  The branch stores
+    # its value into the hidden result local, which owns it; a branch
+    # that reads a named source must store a duplicate.  Both the
+    # then-branch and the else-branch read the source; `truth()` keeps
+    # the condition a runtime value.
+    decls, access = SHAPES[shape_name](ty_info, flavor)
+    decl_ty = ty_info["decl_ty"]
+    other = ty_info["replacement"](flavor)
+    expected = ty_info["expected_int"]
+    extract_g = ty_info["extract_int"]("g")
+    extract_k = ty_info["extract_int"]("k")
+    return f"""
+{decls}	val g: {decl_ty} = truth() ? {access} : {other};
+	if {extract_g} != {expected} {{ return 1; }}
+	val k: {decl_ty} = !truth() ? {other} : {access};
+	if {extract_k} != {expected} {{ return 2; }}
+"""
+
+
+def site_catch_arm(shape_name: str, ty_info: dict, flavor: str | None) -> str:
+    # Catch-arm value of a try expression: `try f() catch {{ source }}`.
+    # Same ownership rule as a ternary branch.  The second try does not
+    # throw, so its catch arm (and the read in it) does not run.
+    decls, access = SHAPES[shape_name](ty_info, flavor)
+    decl_ty = ty_info["decl_ty"]
+    expected = ty_info["expected_int"]
+    other_expected = _replacement_expected(ty_info)
+    extract_g = ty_info["extract_int"]("g")
+    extract_k = ty_info["extract_int"]("k")
+    return f"""
+{decls}	val g: {decl_ty} = try other_or_throw(true) catch {{ {access} }};
+	if {extract_g} != {expected} {{ return 1; }}
+	val k: {decl_ty} = try other_or_throw(false) catch {{ {access} }};
+	if {extract_k} != {other_expected} {{ return 2; }}
+"""
+
+
+def site_statement(shape_name: str, ty_info: dict, flavor: str | None) -> str:
+    # Discarded read statement: `source;`.  It reads storage its owner
+    # still holds, so it produces nothing and must drop nothing.  Only
+    # the two place shapes apply (see SITE_SHAPES): a discarded rvalue
+    # is an owned temporary, not a read of a named source.
+    decls, access = SHAPES[shape_name](ty_info, flavor)
+    assert_snippet = ty_info["assert_eq_heap"](access)
+    return f"""
+{decls}	{access};
+	{assert_snippet}
+"""
+
+
+def site_mem_replace(shape_name: str, ty_info: dict, flavor: str | None) -> str:
+    # `mem.replace(dst, source)`: the new value is consumed into `dst`
+    # and the old value is returned.  A named Copy source is duplicated
+    # into the slot, not moved out of its local.
+    decls, access = SHAPES[shape_name](ty_info, flavor)
+    decl_ty = ty_info["decl_ty"]
+    placeholder = ty_info["replacement"](flavor)
+    expected = ty_info["expected_int"]
+    old_expected = _replacement_expected(ty_info)
+    extract_dst = ty_info["extract_int"]("dst")
+    extract_old = ty_info["extract_int"]("old")
+    return f"""
+	var dst: {decl_ty} = {placeholder};
+{decls}	val old: {decl_ty} = mem.replace(dst, {access});
+	if {extract_dst} != {expected} {{ return 1; }}
+	if {extract_old} != {old_expected} {{ return 2; }}
+"""
+
+
 SITES = {
     "array_push": site_array_push,
     "array_insert": site_array_insert,
@@ -482,6 +581,10 @@ SITES = {
     "local_assign": site_local_assign,
     "for_loop_bind": site_for_loop_bind,
     "extend_source": site_extend_source,
+    "ternary_branch": site_ternary_branch,
+    "catch_arm": site_catch_arm,
+    "statement": site_statement,
+    "mem_replace": site_mem_replace,
     # match_bind is a meta-site: its emitter is not called through the
     # per-shape scenario loop in `render_fixture`.  Instead,
     # `_render_fixture_match_bind` (Copy types) and the Token-path
@@ -490,6 +593,45 @@ SITES = {
     # `--check` covers this site like any other.
     "match_bind": None,
 }
+
+
+# SITE_SHAPES — the value shapes a site applies to, when not all of
+# SHAPES.  Sites absent from this dict run every shape.
+SITE_SHAPES: dict[str, list[str]] = {
+    "statement": ["hvar_local", "projection"],
+}
+
+# Sites whose scenario body leaves the named source of the HVar-local
+# and projection shapes in scope at its end, so a `reads_source_again`
+# type can read it once more after the transfer.  The other sites build
+# their source inside a helper fn (return_value) or use their own
+# source-array shapes (extend_source).
+SOURCE_IN_SCOPE_SITES = {
+    "array_push", "array_insert", "array_set", "array_extend", "array_literal",
+    "struct_ctor", "variant_ctor", "result_ok", "result_err", "fn_arg",
+    "local_assign", "for_loop_bind", "ternary_branch", "catch_arm",
+    "statement", "mem_replace",
+}
+
+# Extra imports a site needs at module scope.
+SITE_IMPORTS: dict[str, str] = {
+    "mem_replace": "import std.mem as mem;\n",
+}
+
+
+def _source_reread(site: str, shape_name: str, ty_info: dict, flavor: str | None) -> str:
+    """For a `reads_source_again` type: a final read of the scenario's
+    named source, proving the transfer left it intact (return code 9)."""
+    if not ty_info.get("reads_source_again") or site not in SOURCE_IN_SCOPE_SITES:
+        return ""
+    if shape_name not in ("hvar_local", "projection"):
+        return ""
+    _decls, access = SHAPES[shape_name](ty_info, flavor)
+    extract = ty_info["extract_int"](access)
+    return (
+        "\t// The source is read again after the transfer.\n"
+        f"\tif {extract} != {ty_info['expected_int']} {{ return 9; }}\n"
+    )
 
 
 # SITE_HELPERS — per-site helpers emitted at module scope (above the
@@ -560,6 +702,31 @@ fn arr_lit_factory() nothrow -> Array<{decl_ty}> {{
 """
 
 
+def helpers_ternary_branch(ty_info: dict, flavor: str | None) -> str:
+    return """
+fn truth() nothrow -> Bool {
+	return true;
+}
+"""
+
+
+def helpers_catch_arm(ty_info: dict, flavor: str | None) -> str:
+    # Throws when asked to; otherwise returns the replacement value, so
+    # the scenario can tell the attempt's value from the catch arm's.
+    decl_ty = ty_info["decl_ty"]
+    other = ty_info["replacement"](flavor)
+    return f"""
+pub error MatrixFailure {{ code: Int }}
+
+fn other_or_throw(fail: Bool) -> {decl_ty} {{
+	if fail {{ throw MatrixFailure(code = 1); }}
+	return {other};
+}}
+"""
+
+
+SITE_HELPERS["ternary_branch"] = helpers_ternary_branch
+SITE_HELPERS["catch_arm"] = helpers_catch_arm
 SITE_HELPERS["fn_arg"] = helpers_fn_arg
 SITE_HELPERS["return_value"] = helpers_return_value
 SITE_HELPERS["extend_source"] = helpers_extend_source
@@ -780,6 +947,60 @@ fn scenario_value_producing_match() nothrow -> Int {{
 """
 
 
+def _match_bind_pattern_rematch_source(ty_info: dict, flavor: str | None) -> str:
+    # A by-value match on a Copy variant matches a duplicate: the named
+    # scrutinee is not consumed and can be matched again.  `Optional<T>`
+    # is Copy when `T` is (`Msg<T>` above is not declared Copy, so a
+    # match on it moves).  Statement match with a binder, twice; a
+    # value-producing match; a match whose arms bind nothing; and a last
+    # read of the source through a borrow.
+    decl_ty = ty_info["decl_ty"]
+    heap = _match_bind_build_heap(ty_info, flavor)
+    assert_v = ty_info["assert_eq_heap"]("v")
+    extract_v = ty_info["extract_int"]("v")
+    extract_ref = ty_info["extract_int"]("(*v)")
+    expected = ty_info["expected_int"]
+    return f"""fn scenario_rematch_source() nothrow -> Int {{
+	val r: Optional<{decl_ty}> = Optional::Some({heap});
+	match r {{
+		Some(v) => {{ {assert_v} }},
+		None => {{ return 2; }}
+	}}
+	match r {{
+		Some(v) => {{ {assert_v} }},
+		None => {{ return 3; }}
+	}}
+	val n = match r {{
+		Some(v) => {{ {extract_v} }},
+		None => {{ 0 }}
+	}};
+	if n != {expected} {{ return 4; }}
+	val seen = match r {{
+		None => {{ 0 }},
+		default => {{ 1 }}
+	}};
+	if seen != 1 {{ return 5; }}
+	match &r {{
+		Some(v) => {{ if {extract_ref} != {expected} {{ return 6; }} }},
+		None => {{ return 7; }}
+	}}
+	return 0;
+}}
+"""
+
+
+# Patterns emitted only for a `reads_source_again` type.
+MATCH_BIND_SOURCE_PATTERNS = {
+    "rematch_source": _match_bind_pattern_rematch_source,
+}
+
+
+def _match_bind_patterns_for(ty_info: dict) -> dict:
+    if ty_info.get("reads_source_again"):
+        return {**MATCH_BIND_PATTERNS, **MATCH_BIND_SOURCE_PATTERNS}
+    return MATCH_BIND_PATTERNS
+
+
 MATCH_BIND_PATTERNS = {
     "named_bind": _match_bind_pattern_named_bind,
     "wildcard_ignore": _match_bind_pattern_wildcard_ignore,
@@ -830,17 +1051,19 @@ def _render_fixture_match_bind(ty_name: str, ty_info: dict, flavor: str | None) 
     )
     if ty_info.get("needs_import_core") or ty_name == "string":
         lines.append("import std.core as core;\n")
+    lines.append(ty_info.get("preamble", ""))
     lines.append("\n")
     lines.append(_MSG_DECL)
     lines.append(_PAIR_DECL)
     lines.append(_NEST_DECL)
     lines.append("\n")
-    for pattern_name, pattern_emit in MATCH_BIND_PATTERNS.items():
+    patterns = _match_bind_patterns_for(ty_info)
+    for pattern_name, pattern_emit in patterns.items():
         lines.append(pattern_emit(ty_info, flavor))
         lines.append("\n")
     # Main dispatcher — one call per pattern, offset 100 * idx.
     main_body = []
-    for idx, pattern_name in enumerate(MATCH_BIND_PATTERNS.keys(), start=1):
+    for idx, pattern_name in enumerate(patterns.keys(), start=1):
         offset = idx * 100
         main_body.append(
             f"\tval r{idx} = scenario_{pattern_name}();\n"
@@ -1474,6 +1697,8 @@ def render_fixture(site: str, ty_name: str, ty_info: dict, flavor: str | None) -
     )
     if ty_info.get("needs_import_core") or site in ("result_ok", "result_err") or ty_name == "string":
         lines.append("import std.core as core;\n")
+    lines.append(SITE_IMPORTS.get(site, ""))
+    lines.append(ty_info.get("preamble", ""))
     # Struct/variant decls.  Conditional on sites that need them.
     lines.append(_HOLDER_DECL)
     if site in ("struct_ctor",):
@@ -1490,10 +1715,11 @@ def render_fixture(site: str, ty_name: str, ty_info: dict, flavor: str | None) -
         lines.append(helpers_emit(ty_info, flavor))
 
     emit_body = SITES[site]
+    shape_names = SITE_SHAPES.get(site, list(SHAPES.keys()))
     scenarios: list[str] = []
-    for shape_name in SHAPES.keys():
+    for shape_name in shape_names:
         fn_name = f"scenario_{shape_name}"
-        body = emit_body(shape_name, ty_info, flavor)
+        body = emit_body(shape_name, ty_info, flavor) + _source_reread(site, shape_name, ty_info, flavor)
         scenarios.append(
             f"fn {fn_name}() nothrow -> Int {{{body}\treturn 0;\n}}\n"
         )
@@ -1501,7 +1727,7 @@ def render_fixture(site: str, ty_name: str, ty_info: dict, flavor: str | None) -
 
     # Main dispatcher.
     main_body = []
-    for idx, shape_name in enumerate(SHAPES.keys(), start=1):
+    for idx, shape_name in enumerate(shape_names, start=1):
         offset = idx * 100
         main_body.append(
             f"\tval r{idx} = scenario_{shape_name}();\n"
@@ -1617,11 +1843,36 @@ def render_expected(site: str, ty_name: str, flavor: str | None) -> str:
             "actual call-site borrow shape; HVar and HCall rvalue "
             "differ only in their upstream populate path."
         )
+    elif site in SITE_SHAPES:
+        shape_note = (
+            "Exercises the HVar local and projected-place value shapes "
+            "through the named site (a discarded rvalue is an owned "
+            "temporary, not a read of a named source)."
+        )
     else:
         shape_note = (
             "Exercises HVar local, HCall rvalue, and projected-place value "
             "shapes through the named transfer site."
         )
+    if TYPE_INFO[ty_name].get("reads_source_again"):
+        if site == "match_bind":
+            shape_note = (
+                "Match-arm bind patterns, plus a rematch_source pattern that "
+                "matches one named Copy scrutinee by value several times."
+            )
+        elif site in SOURCE_IN_SCOPE_SITES:
+            shape_note += (
+                " Each scenario with a named source reads the source again "
+                "after the transfer: it must be neither moved out nor share "
+                "its String with the destination."
+            )
+        desc = (
+            f"Auto-generated ownership-transfer regression: site={site}, "
+            f"type={ty_name} (a Copy struct holding a heap String; a bare "
+            f"read duplicates it). {shape_note} "
+            f"Must pass plain + ASAN + memcheck."
+        )
+        return json.dumps({"description": desc, "exit_code": 0}, indent=2) + "\n"
     desc = (
         f"Auto-generated ownership-transfer regression: site={site}, "
         f"type={ty_name}{flavor_suffix}. {shape_note} "

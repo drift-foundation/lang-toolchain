@@ -1,0 +1,270 @@
+module main;
+
+// Matching a Copy variant that holds a String by value does not consume the name it reads:
+// the same local, parameter, capture or field is matched twice (value and statement matches, in a
+// loop, with binding, `Some(_)` and `default` arms) and still has its text afterwards.
+// Every function returns 0; main prints the name of each function that did not.
+
+import std.core as core;
+import std.console as console;
+
+pub struct Tag {
+	pub text: String,
+}
+implement core.Copy for Tag {}
+
+pub variant Name {
+	Plain(text: String),
+	Anon,
+}
+implement core.Copy for Name {}
+
+pub struct H {
+	pub tag: Tag,
+	pub opt: Optional<String>,
+	pub name: Name,
+	pub s: String,
+}
+
+fn mk(s: String) nothrow -> Tag {
+	return Tag(text = s + "-heap");
+}
+
+fn some(s: String) nothrow -> Optional<String> {
+	return Optional::Some(s + "-heap");
+}
+
+fn plain(s: String) nothrow -> Name {
+	return Name::Plain(s + "-heap");
+}
+
+fn mkh(s: String) nothrow -> H {
+	return H(tag = mk(s), opt = some(s), name = plain(s), s = s + "-heap");
+}
+
+fn tis(t: &Tag, s: String) nothrow -> Bool {
+	return t.text == s + "-heap";
+}
+
+fn iso(o: &Optional<String>, s: String) nothrow -> Bool {
+	return match o {
+		Some(v) => { *v == s + "-heap" },
+		None => { false }
+	};
+}
+
+fn rc(ok: Bool) nothrow -> Int {
+	return ok ? 0 : 1;
+}
+
+fn scrutinee_local_value_twice() nothrow -> Int {
+	val o = some("o");
+	val a = match o { Some(v) => { v.byte_length() }, None => { 0 } };
+	val b = match o { Some(v) => { v.byte_length() }, None => { 0 } };
+	return rc(a == 6 and b == 6 and iso(o, "o"));
+}
+
+fn scrutinee_local_value_then_use() nothrow -> Int {
+	val o = some("o");
+	val a = match o { Some(v) => { v.byte_length() }, None => { 0 } };
+	return rc(a == 6 and iso(o, "o"));
+}
+
+fn scrutinee_local_statement_twice() nothrow -> Int {
+	val o = some("o");
+	var n = 0;
+	match o { Some(v) => { n = n + v.byte_length(); }, None => { } }
+	match o { Some(v) => { n = n + v.byte_length(); }, None => { } }
+	return rc(n == 12);
+}
+
+fn scrutinee_local_statement_then_use() nothrow -> Int {
+	val o = some("o");
+	var n = 0;
+	match o { Some(v) => { n = n + v.byte_length(); }, None => { } }
+	return rc(n == 6 and iso(o, "o"));
+}
+
+fn scrutinee_local_loop() nothrow -> Int {
+	val o = some("o");
+	var n = 0;
+	var i = 0;
+	while i < 3 { n = n + (match o { Some(v) => { v.byte_length() }, None => { 0 } }); i = i + 1; }
+	return rc(n == 18);
+}
+
+fn scrutinee_local_no_binder_twice() nothrow -> Int {
+	val o = some("o");
+	val a = match o { Some(_) => { 1 }, None => { 0 } };
+	val b = match o { Some(_) => { 1 }, None => { 0 } };
+	return rc(a + b == 2 and iso(o, "o"));
+}
+
+fn scrutinee_local_name_twice() nothrow -> Int {
+	val o = Name::Plain("o" + "-heap");
+	val a = match o { Plain(v) => { v.byte_length() }, Anon => { 0 } };
+	val b = match o { Plain(v) => { v.byte_length() }, Anon => { 0 } };
+	return rc(a == 6 and b == 6);
+}
+
+fn scrutinee_local_tag_payload_twice() nothrow -> Int {
+	val o: Optional<Tag> = Optional::Some(mk("t"));
+	val a = match o { Some(v) => { tis(v, "t") }, None => { false } };
+	val b = match o { Some(v) => { tis(v, "t") }, None => { false } };
+	return rc(a and b);
+}
+
+fn scrutinee_param_value_twice_f(o: Optional<String>) nothrow -> Int {
+	val a = match o { Some(v) => { v.byte_length() }, None => { 0 } };
+	val b = match o { Some(v) => { v.byte_length() }, None => { 0 } };
+	return rc(a == 6 and b == 6);
+}
+
+fn scrutinee_param_value_twice() nothrow -> Int {
+	val o = some("o");
+	return scrutinee_param_value_twice_f(o);
+}
+
+fn scrutinee_capture_value_twice() nothrow -> Int {
+	val o = some("o");
+	val cb = core.callback0(| | captures(copy o) nothrow => { return match o { Some(v) => { v.byte_length() }, None => { 0 } }; });
+	return rc(cb.call() == 6 and cb.call() == 6 and iso(o, "o"));
+}
+
+fn scrutinee_field_value_twice() nothrow -> Int {
+	val h = mkh("h");
+	val a = match h.opt { Some(v) => { v.byte_length() }, None => { 0 } };
+	val b = match h.opt { Some(v) => { v.byte_length() }, None => { 0 } };
+	return rc(a == 6 and b == 6 and iso(h.opt, "h"));
+}
+
+fn scrutinee_ref_field_value_twice() nothrow -> Int {
+	val h = mkh("h");
+	val r = &h;
+	val a = match r.opt { Some(v) => { v.byte_length() }, None => { 0 } };
+	val b = match r.opt { Some(v) => { v.byte_length() }, None => { 0 } };
+	return rc(a == 6 and b == 6 and iso(h.opt, "h"));
+}
+
+fn scrutinee_deref_value_twice() nothrow -> Int {
+	val o = some("o");
+	val r = &o;
+	val a = match *r { Some(v) => { v.byte_length() }, None => { 0 } };
+	val b = match *r { Some(v) => { v.byte_length() }, None => { 0 } };
+	return rc(a == 6 and b == 6 and iso(o, "o"));
+}
+
+fn scrutinee_copy_value_twice() nothrow -> Int {
+	val o = some("o");
+	val a = match copy o { Some(v) => { v.byte_length() }, None => { 0 } };
+	val b = match copy o { Some(v) => { v.byte_length() }, None => { 0 } };
+	return rc(a == 6 and b == 6 and iso(o, "o"));
+}
+
+fn scrutinee_borrow_value_twice() nothrow -> Int {
+	val o = some("o");
+	val a = match &o { Some(v) => { v.byte_length() }, None => { 0 } };
+	val b = match &o { Some(v) => { v.byte_length() }, None => { 0 } };
+	return rc(a == 6 and b == 6 and iso(o, "o"));
+}
+
+fn scrutinee_index_value_twice() nothrow -> Int {
+	var xs: Array<Optional<String>> = [];
+	xs.push(some("o"));
+	val a = match xs[0] { Some(v) => { v.byte_length() }, None => { 0 } };
+	val b = match xs[0] { Some(v) => { v.byte_length() }, None => { 0 } };
+	return rc(a == 6 and b == 6);
+}
+
+fn scrutinee_bitcopy_value_twice() nothrow -> Int {
+	val o: Optional<Int> = Optional::Some(6);
+	val a = match o { Some(v) => { v }, None => { 0 } };
+	val b = match o { Some(v) => { v }, None => { 0 } };
+	return rc(a == 6 and b == 6);
+}
+
+fn scrutinee_field_no_binder_twice() nothrow -> Int {
+	val h = mkh("h");
+	val a = match h.opt { Some(_) => { 1 }, None => { 0 } };
+	val b = match h.opt { Some(_) => { 1 }, None => { 0 } };
+	return rc(a + b == 2 and iso(h.opt, "h"));
+}
+
+fn scrutinee_field_default_arm() nothrow -> Int {
+	val h = mkh("h");
+	val a = match h.opt { None => { 0 }, default => { 1 } };
+	return rc(a == 1 and iso(h.opt, "h"));
+}
+
+fn scrutinee_copy_no_binder() nothrow -> Int {
+	val o = some("o");
+	val a = match copy o { Some(_) => { 1 }, None => { 0 } };
+	return rc(a == 1 and iso(o, "o"));
+}
+
+fn scrutinee_temporary_no_binder() nothrow -> Int {
+	val a = match some("o") { Some(_) => { 1 }, None => { 0 } };
+	return rc(a == 1);
+}
+
+fn scrutinee_temporary_value() nothrow -> Int {
+	val a = match some("o") { Some(v) => { v.byte_length() }, None => { 0 } };
+	return rc(a == 6);
+}
+
+fn scrutinee_local_default_arm_twice() nothrow -> Int {
+	val o = some("o");
+	val a = match o { None => { 0 }, default => { 1 } };
+	val b = match o { None => { 0 }, default => { 1 } };
+	return rc(a + b == 2 and iso(o, "o"));
+}
+
+fn scrutinee_local_statement_loop() nothrow -> Int {
+	val o = some("o");
+	var n = 0;
+	var i = 0;
+	while i < 3 { match o { Some(v) => { n = n + v.byte_length(); }, None => { } } i = i + 1; }
+	return rc(n == 18 and iso(o, "o"));
+}
+
+fn scrutinee_param_statement_twice_f(o: Optional<String>) nothrow -> Int {
+	var n = 0;
+	match o { Some(v) => { n = n + v.byte_length(); }, None => { } }
+	match o { Some(_) => { n = n + 1; }, None => { } }
+	return rc(n == 7 and iso(o, "o"));
+}
+
+fn scrutinee_param_statement_twice() nothrow -> Int {
+	val o = some("o");
+	return scrutinee_param_statement_twice_f(o);
+}
+
+pub fn main() nothrow -> Int {
+	var failed = 0;
+	if scrutinee_local_value_twice() != 0 { console.println("FAILED scrutinee_local_value_twice"); failed = failed + 1; }
+	if scrutinee_local_value_then_use() != 0 { console.println("FAILED scrutinee_local_value_then_use"); failed = failed + 1; }
+	if scrutinee_local_statement_twice() != 0 { console.println("FAILED scrutinee_local_statement_twice"); failed = failed + 1; }
+	if scrutinee_local_statement_then_use() != 0 { console.println("FAILED scrutinee_local_statement_then_use"); failed = failed + 1; }
+	if scrutinee_local_loop() != 0 { console.println("FAILED scrutinee_local_loop"); failed = failed + 1; }
+	if scrutinee_local_no_binder_twice() != 0 { console.println("FAILED scrutinee_local_no_binder_twice"); failed = failed + 1; }
+	if scrutinee_local_name_twice() != 0 { console.println("FAILED scrutinee_local_name_twice"); failed = failed + 1; }
+	if scrutinee_local_tag_payload_twice() != 0 { console.println("FAILED scrutinee_local_tag_payload_twice"); failed = failed + 1; }
+	if scrutinee_param_value_twice() != 0 { console.println("FAILED scrutinee_param_value_twice"); failed = failed + 1; }
+	if scrutinee_capture_value_twice() != 0 { console.println("FAILED scrutinee_capture_value_twice"); failed = failed + 1; }
+	if scrutinee_field_value_twice() != 0 { console.println("FAILED scrutinee_field_value_twice"); failed = failed + 1; }
+	if scrutinee_ref_field_value_twice() != 0 { console.println("FAILED scrutinee_ref_field_value_twice"); failed = failed + 1; }
+	if scrutinee_deref_value_twice() != 0 { console.println("FAILED scrutinee_deref_value_twice"); failed = failed + 1; }
+	if scrutinee_copy_value_twice() != 0 { console.println("FAILED scrutinee_copy_value_twice"); failed = failed + 1; }
+	if scrutinee_borrow_value_twice() != 0 { console.println("FAILED scrutinee_borrow_value_twice"); failed = failed + 1; }
+	if scrutinee_index_value_twice() != 0 { console.println("FAILED scrutinee_index_value_twice"); failed = failed + 1; }
+	if scrutinee_bitcopy_value_twice() != 0 { console.println("FAILED scrutinee_bitcopy_value_twice"); failed = failed + 1; }
+	if scrutinee_field_no_binder_twice() != 0 { console.println("FAILED scrutinee_field_no_binder_twice"); failed = failed + 1; }
+	if scrutinee_field_default_arm() != 0 { console.println("FAILED scrutinee_field_default_arm"); failed = failed + 1; }
+	if scrutinee_copy_no_binder() != 0 { console.println("FAILED scrutinee_copy_no_binder"); failed = failed + 1; }
+	if scrutinee_temporary_no_binder() != 0 { console.println("FAILED scrutinee_temporary_no_binder"); failed = failed + 1; }
+	if scrutinee_temporary_value() != 0 { console.println("FAILED scrutinee_temporary_value"); failed = failed + 1; }
+	if scrutinee_local_default_arm_twice() != 0 { console.println("FAILED scrutinee_local_default_arm_twice"); failed = failed + 1; }
+	if scrutinee_local_statement_loop() != 0 { console.println("FAILED scrutinee_local_statement_loop"); failed = failed + 1; }
+	if scrutinee_param_statement_twice() != 0 { console.println("FAILED scrutinee_param_statement_twice"); failed = failed + 1; }
+	return failed;
+}

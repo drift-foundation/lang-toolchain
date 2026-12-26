@@ -1,0 +1,326 @@
+module main;
+
+// An expression statement that only reads a value (`t;`, `h.tag;`, `r.tag;`, `unsafe { t };`)
+// produces nothing and drops nothing: its owner still holds the value and drops it once.  This
+// holds for a name of any type, Copy or not: a destructor type, a struct without one, an Array,
+// an Arc and a callback.  A discarded call result or field of a temporary is still dropped.
+// Every function returns 0; main prints the name of each function that did not.  Each `destroy`
+// line in the expected output is one Res value destroyed exactly once.
+
+import std.core as core;
+import std.console as console;
+
+pub struct Tag {
+	pub text: String,
+}
+implement core.Copy for Tag {}
+
+pub variant Name {
+	Plain(text: String),
+	Anon,
+}
+implement core.Copy for Name {}
+
+pub struct H {
+	pub tag: Tag,
+	pub opt: Optional<String>,
+	pub name: Name,
+	pub s: String,
+}
+
+pub struct Res {
+	pub n: Int,
+	pub s: String,
+}
+implement core.Destructible for Res {
+	pub fn destroy(self: Res) nothrow -> Void {
+		console.println(f"destroy {self.s}");
+	}
+}
+
+pub struct Plain {
+	pub s: String,
+	pub xs: Array<Int>,
+}
+
+pub error Failed { note: String }
+
+fn mk(s: String) nothrow -> Tag {
+	return Tag(text = s + "-heap");
+}
+
+fn some(s: String) nothrow -> Optional<String> {
+	return Optional::Some(s + "-heap");
+}
+
+fn plain(s: String) nothrow -> Name {
+	return Name::Plain(s + "-heap");
+}
+
+fn mkh(s: String) nothrow -> H {
+	return H(tag = mk(s), opt = some(s), name = plain(s), s = s + "-heap");
+}
+
+fn res(s: String) nothrow -> Res {
+	return Res(n = 1, s = s + "-heap");
+}
+
+fn tis(t: &Tag, s: String) nothrow -> Bool {
+	return t.text == s + "-heap";
+}
+
+fn iss(t: String, s: String) nothrow -> Bool {
+	return t == s + "-heap";
+}
+
+fn iso(o: &Optional<String>, s: String) nothrow -> Bool {
+	return match o {
+		Some(v) => { *v == s + "-heap" },
+		None => { false }
+	};
+}
+
+fn isn(o: &Name, s: String) nothrow -> Bool {
+	return match o {
+		Plain(v) => { *v == s + "-heap" },
+		Anon => { false }
+	};
+}
+
+fn boom(b: Bool) -> Tag {
+	if b { throw Failed(note = "x"); }
+	return mk("made");
+}
+
+fn booms(b: Bool) -> String {
+	if b { throw Failed(note = "x"); }
+	return "made";
+}
+
+fn rc(ok: Bool) nothrow -> Int {
+	return ok ? 0 : 1;
+}
+
+fn statement_local() nothrow -> Int {
+	val t = mk("t");
+	t;
+	return rc(tis(t, "t"));
+}
+
+fn statement_local_optional() nothrow -> Int {
+	val o = some("o");
+	o;
+	return rc(iso(o, "o"));
+}
+
+fn statement_local_string() nothrow -> Int {
+	val s = "s" + "-heap";
+	s;
+	return rc(iss(s, "s"));
+}
+
+fn statement_param_f(t: Tag) nothrow -> Int {
+	t;
+	return rc(tis(t, "t"));
+}
+
+fn statement_param() nothrow -> Int {
+	val t = mk("t");
+	return statement_param_f(t);
+}
+
+fn statement_field() nothrow -> Int {
+	val h = mkh("h");
+	h.tag;
+	return rc(tis(h.tag, "h"));
+}
+
+fn statement_field_optional() nothrow -> Int {
+	val h = mkh("h");
+	h.opt;
+	return rc(iso(h.opt, "h"));
+}
+
+fn statement_field_string() nothrow -> Int {
+	val h = mkh("h");
+	h.s;
+	return rc(iss(h.s, "h"));
+}
+
+fn statement_ref_field() nothrow -> Int {
+	val h = mkh("h");
+	val r = &h;
+	r.tag;
+	return rc(tis(h.tag, "h"));
+}
+
+fn statement_index() nothrow -> Int {
+	var xs: Array<Tag> = [];
+	xs.push(mk("t"));
+	xs[0];
+	return rc(tis(xs[0], "t"));
+}
+
+fn statement_temporary_field() nothrow -> Int {
+	mkh("h").tag;
+	return 0;
+}
+
+fn statement_call() nothrow -> Int {
+	mk("t");
+	return 0;
+}
+
+fn statement_call_throwing() nothrow -> Int {
+	try { boom(false); } catch { return 1; }
+	return 0;
+}
+
+fn statement_call_throwing_string() nothrow -> Int {
+	try { booms(false); } catch { return 1; }
+	return 0;
+}
+
+fn statement_call_noncopy() nothrow -> Int {
+	res("call");
+	return 0;
+}
+
+fn statement_unsafe_result() nothrow -> Int {
+	val t = mk("t");
+	unsafe { t };
+	return rc(tis(t, "t"));
+}
+
+fn match_arm_statement_local() nothrow -> Int {
+	val t = mk("t");
+	val k = 1;
+	match k { 1 => { t; }, default => { } }
+	return rc(tis(t, "t"));
+}
+
+fn match_arm_statement_field() nothrow -> Int {
+	val h = mkh("h");
+	val k = 1;
+	match k { 1 => { h.tag; }, default => { } }
+	return rc(tis(h.tag, "h"));
+}
+
+fn lambda_immediate_statement() nothrow -> Int {
+	val t = mk("t");
+	val g = (| | nothrow => { t; return 0; })();
+	return rc(tis(t, "t"));
+}
+
+fn lambda_boxed_statement() nothrow -> Int {
+	val t = mk("t");
+	val cb = core.callback0(| | captures(copy t) nothrow => { t; return rc(tis(t, "t")); });
+	return cb.call() + cb.call();
+}
+
+fn statement_noncopy_destructor() nothrow -> Int {
+	val a = res("statement");
+	a;
+	return 0;
+}
+
+fn statement_noncopy_destructor_then_use() nothrow -> Int {
+	val a = res("then_use");
+	a;
+	return a.n - 1;
+}
+
+fn statement_noncopy_no_destructor() nothrow -> Int {
+	val a = Plain(s = "a" + "-heap", xs = [1, 2]);
+	a;
+	return 0;
+}
+
+fn statement_noncopy_array() nothrow -> Int {
+	var a: Array<String> = [];
+	a.push("a" + "-heap");
+	a;
+	return 0;
+}
+
+fn statement_noncopy_array_then_use() nothrow -> Int {
+	var a: Array<String> = [];
+	a.push("a" + "-heap");
+	a;
+	return rc(a.len == 1);
+}
+
+fn statement_noncopy_arc() nothrow -> Int {
+	val a = core.arc(res("arc"));
+	a;
+	return 0;
+}
+
+fn statement_noncopy_const_arc_then_use() nothrow -> Int {
+	val a = core.const_arc("a" + "-heap");
+	a;
+	return rc(*a.get() == "a-heap");
+}
+
+fn statement_noncopy_callback() nothrow -> Int {
+	val h = mkh("h");
+	val cb = core.callback0(| | captures(move h) nothrow => { return h.s.byte_length(); });
+	cb;
+	return 0;
+}
+
+fn statement_noncopy_param_f(a: Res) nothrow -> Int {
+	a;
+	return 0;
+}
+
+fn statement_noncopy_param() nothrow -> Int {
+	return statement_noncopy_param_f(res("param"));
+}
+
+fn statement_noncopy_ref_field() nothrow -> Int {
+	val o: Optional<Res> = Optional::Some(res("ref_field"));
+	match &o { Some(v) => { v.s; }, None => { } }
+	return 0;
+}
+
+fn statement_local_variant() nothrow -> Int {
+	val n = plain("n");
+	n;
+	return rc(isn(n, "n"));
+}
+
+pub fn main() nothrow -> Int {
+	var failed = 0;
+	if statement_local() != 0 { console.println("FAILED statement_local"); failed = failed + 1; }
+	if statement_local_optional() != 0 { console.println("FAILED statement_local_optional"); failed = failed + 1; }
+	if statement_local_string() != 0 { console.println("FAILED statement_local_string"); failed = failed + 1; }
+	if statement_param() != 0 { console.println("FAILED statement_param"); failed = failed + 1; }
+	if statement_field() != 0 { console.println("FAILED statement_field"); failed = failed + 1; }
+	if statement_field_optional() != 0 { console.println("FAILED statement_field_optional"); failed = failed + 1; }
+	if statement_field_string() != 0 { console.println("FAILED statement_field_string"); failed = failed + 1; }
+	if statement_ref_field() != 0 { console.println("FAILED statement_ref_field"); failed = failed + 1; }
+	if statement_index() != 0 { console.println("FAILED statement_index"); failed = failed + 1; }
+	if statement_temporary_field() != 0 { console.println("FAILED statement_temporary_field"); failed = failed + 1; }
+	if statement_call() != 0 { console.println("FAILED statement_call"); failed = failed + 1; }
+	if statement_call_throwing() != 0 { console.println("FAILED statement_call_throwing"); failed = failed + 1; }
+	if statement_call_throwing_string() != 0 { console.println("FAILED statement_call_throwing_string"); failed = failed + 1; }
+	if statement_call_noncopy() != 0 { console.println("FAILED statement_call_noncopy"); failed = failed + 1; }
+	if statement_unsafe_result() != 0 { console.println("FAILED statement_unsafe_result"); failed = failed + 1; }
+	if match_arm_statement_local() != 0 { console.println("FAILED match_arm_statement_local"); failed = failed + 1; }
+	if match_arm_statement_field() != 0 { console.println("FAILED match_arm_statement_field"); failed = failed + 1; }
+	if lambda_immediate_statement() != 0 { console.println("FAILED lambda_immediate_statement"); failed = failed + 1; }
+	if lambda_boxed_statement() != 0 { console.println("FAILED lambda_boxed_statement"); failed = failed + 1; }
+	if statement_noncopy_destructor() != 0 { console.println("FAILED statement_noncopy_destructor"); failed = failed + 1; }
+	if statement_noncopy_destructor_then_use() != 0 { console.println("FAILED statement_noncopy_destructor_then_use"); failed = failed + 1; }
+	if statement_noncopy_no_destructor() != 0 { console.println("FAILED statement_noncopy_no_destructor"); failed = failed + 1; }
+	if statement_noncopy_array() != 0 { console.println("FAILED statement_noncopy_array"); failed = failed + 1; }
+	if statement_noncopy_array_then_use() != 0 { console.println("FAILED statement_noncopy_array_then_use"); failed = failed + 1; }
+	if statement_noncopy_arc() != 0 { console.println("FAILED statement_noncopy_arc"); failed = failed + 1; }
+	if statement_noncopy_const_arc_then_use() != 0 { console.println("FAILED statement_noncopy_const_arc_then_use"); failed = failed + 1; }
+	if statement_noncopy_callback() != 0 { console.println("FAILED statement_noncopy_callback"); failed = failed + 1; }
+	if statement_noncopy_param() != 0 { console.println("FAILED statement_noncopy_param"); failed = failed + 1; }
+	if statement_noncopy_ref_field() != 0 { console.println("FAILED statement_noncopy_ref_field"); failed = failed + 1; }
+	if statement_local_variant() != 0 { console.println("FAILED statement_local_variant"); failed = failed + 1; }
+	return failed;
+}

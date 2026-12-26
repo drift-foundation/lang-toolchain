@@ -67,7 +67,7 @@ class PlaceCanonicalizeRewriter:
 			return pfx_c + pfx_m + [H.HAssert(cond=cond, msg=msg, loc=stmt.loc)]
 		if isinstance(stmt, H.HThrow):
 			pfx, expr = self._rewrite_expr(stmt.value)
-			return pfx + [H.HThrow(value=expr)]
+			return pfx + [H.HThrow(value=expr, bare_name=stmt.bare_name)]
 		if isinstance(stmt, H.HLet):
 			pfx, expr = self._rewrite_expr(stmt.value)
 			return pfx + [

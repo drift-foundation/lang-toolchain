@@ -1,0 +1,6 @@
+{
+  "description": "A by-value match on a Copy variant holding a String (Optional<String>, a user variant, Optional<Tag>) matches a copy and leaves its source intact: value and statement matches twice, in a loop, with binding / Some(_) / default arms, on a local, a parameter, a boxed-lambda capture, a field, a field through a reference, a dereference, an array element and a temporary. The second match used to read a moved-out value (SIGSEGV / SIGILL / None), and a default arm on a field leaked the copy.",
+  "exit_code": 0,
+  "stderr": "",
+  "stdout": ""
+}

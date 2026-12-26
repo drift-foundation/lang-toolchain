@@ -1,0 +1,4 @@
+{
+  "description": "Auto-generated ownership-transfer regression: site=return_value, type=copy_struct (a Copy struct holding a heap String; a bare read duplicates it). Exercises HVar local, HCall rvalue, and projected-place value shapes through the named transfer site. Must pass plain + ASAN + memcheck.",
+  "exit_code": 0
+}

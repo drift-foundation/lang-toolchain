@@ -1,0 +1,6 @@
+{
+  "description": "mem.replace, core.drop_value, mem.write, mem.ptr_write and mem.maybe_write with a Copy operand (a Copy struct holding a String, Optional<String>, a plain String) given as a bare local, a field of an owned value, a field through a reference or a dereference: the intrinsic consumes a copy and the source stays valid. A temporary, an explicit move and a non-Copy name are still transferred. These used to empty the local (tombstone abort on the next read) or free the String twice.",
+  "exit_code": 0,
+  "stderr": "",
+  "stdout": "destroy g-heap\ndestroy new-heap\ndestroy dropped-heap\n"
+}

@@ -1,0 +1,509 @@
+module main;
+
+// A Copy struct or variant that holds a String, read as the value of a branch: a ternary branch,
+// a match-arm result (integer, Bool and variant match), a catch arm and a try attempt.  The branch
+// reads a local, a field of an owned value, a field through a reference or `*r`; the result and
+// the source must both keep their text.  The String and Point functions are controls.
+// Every function returns 0; main prints the name of each function that did not.
+
+import std.core as core;
+import std.console as console;
+
+pub struct Tag {
+	pub text: String,
+}
+implement core.Copy for Tag {}
+
+implement Tag {
+	pub fn eat(self: Tag) nothrow -> Int {
+		return self.text.byte_length();
+	}
+}
+
+pub variant Name {
+	Plain(text: String),
+	Anon,
+}
+implement core.Copy for Name {}
+
+pub struct H {
+	pub tag: Tag,
+	pub opt: Optional<String>,
+	pub name: Name,
+	pub s: String,
+}
+
+pub struct Outer {
+	pub h: H,
+}
+
+pub struct Two {
+	pub a: Tag,
+	pub b: Tag,
+}
+implement core.Copy for Two {}
+
+pub struct Point {
+	pub x: Int,
+	pub y: Int,
+}
+implement core.Copy for Point {}
+
+pub error Failed { note: String }
+
+pub interface Show {
+	fn show(self: &Self) nothrow -> String;
+}
+implement Show for Tag {
+	pub fn show(self: &Tag) nothrow -> String {
+		return self.text;
+	}
+}
+
+fn mk(s: String) nothrow -> Tag {
+	return Tag(text = s + "-heap");
+}
+
+fn some(s: String) nothrow -> Optional<String> {
+	return Optional::Some(s + "-heap");
+}
+
+fn plain(s: String) nothrow -> Name {
+	return Name::Plain(s + "-heap");
+}
+
+fn mkh(s: String) nothrow -> H {
+	return H(tag = mk(s), opt = some(s), name = plain(s), s = s + "-heap");
+}
+
+fn tis(t: &Tag, s: String) nothrow -> Bool {
+	return t.text == s + "-heap";
+}
+
+fn iss(t: String, s: String) nothrow -> Bool {
+	return t == s + "-heap";
+}
+
+fn iso(o: &Optional<String>, s: String) nothrow -> Bool {
+	return match o {
+		Some(v) => { *v == s + "-heap" },
+		None => { false }
+	};
+}
+
+fn isn(o: &Name, s: String) nothrow -> Bool {
+	return match o {
+		Plain(v) => { *v == s + "-heap" },
+		Anon => { false }
+	};
+}
+
+fn eat(t: Tag) nothrow -> Int {
+	return t.text.byte_length();
+}
+
+fn boom(b: Bool) -> Tag {
+	if b { throw Failed(note = "x"); }
+	return mk("made");
+}
+
+fn booms(b: Bool) -> String {
+	if b { throw Failed(note = "x"); }
+	return "made";
+}
+
+fn pick<T>(b: Bool, x: T, y: T) nothrow -> T require T is core.Copy {
+	return b ? x : y;
+}
+
+fn rc(ok: Bool) nothrow -> Int {
+	return ok ? 0 : 1;
+}
+
+fn ternary_local_then() nothrow -> Int {
+	val yes = rc(true) == 0;
+	val t = mk("t");
+	val g = yes ? t : mk("u");
+	return rc(tis(g, "t") and tis(t, "t"));
+}
+
+fn ternary_local_else() nothrow -> Int {
+	val yes = rc(true) == 0;
+	val t = mk("t");
+	val g = !yes ? mk("u") : t;
+	return rc(tis(g, "t") and tis(t, "t"));
+}
+
+fn ternary_local_var() nothrow -> Int {
+	val yes = rc(true) == 0;
+	var t = mk("t");
+	val g = yes ? t : mk("u");
+	return rc(tis(g, "t") and tis(t, "t"));
+}
+
+fn ternary_param_f(yes: Bool, t: Tag) nothrow -> Int {
+	val g = yes ? t : mk("u");
+	return rc(tis(g, "t") and tis(t, "t"));
+}
+
+fn ternary_param() nothrow -> Int {
+	val yes = rc(true) == 0;
+	val t = mk("t");
+	return ternary_param_f(yes, t);
+}
+
+fn ternary_field() nothrow -> Int {
+	val yes = rc(true) == 0;
+	val h = mkh("h");
+	val g = yes ? h.tag : mk("u");
+	return rc(tis(g, "h") and tis(h.tag, "h"));
+}
+
+fn ternary_field_optional() nothrow -> Int {
+	val yes = rc(true) == 0;
+	val h = mkh("h");
+	val g = yes ? h.opt : some("u");
+	return rc(iso(g, "h") and iso(h.opt, "h"));
+}
+
+fn ternary_field_variant() nothrow -> Int {
+	val yes = rc(true) == 0;
+	val h = mkh("h");
+	val g = yes ? h.name : Name::Anon();
+	return rc(isn(g, "h") and isn(h.name, "h"));
+}
+
+fn ternary_field_nested() nothrow -> Int {
+	val yes = rc(true) == 0;
+	val o = Outer(h = mkh("h"));
+	val g = yes ? o.h.tag : mk("u");
+	return rc(tis(g, "h") and tis(o.h.tag, "h"));
+}
+
+fn ternary_ref_field() nothrow -> Int {
+	val yes = rc(true) == 0;
+	val h = mkh("h");
+	val r = &h;
+	val g = yes ? r.tag : mk("u");
+	return rc(tis(g, "h") and tis(h.tag, "h"));
+}
+
+fn ternary_deref() nothrow -> Int {
+	val yes = rc(true) == 0;
+	val t = mk("t");
+	val r = &t;
+	val g = yes ? *r : mk("u");
+	return rc(tis(g, "t") and tis(t, "t"));
+}
+
+fn ternary_nested() nothrow -> Int {
+	val yes = rc(true) == 0;
+	val t = mk("t");
+	val g = yes ? (yes ? t : mk("u")) : mk("w");
+	return rc(tis(g, "t") and tis(t, "t"));
+}
+
+fn ternary_as_argument() nothrow -> Int {
+	val yes = rc(true) == 0;
+	val t = mk("t");
+	val n = eat(yes ? t : mk("u"));
+	return rc(n == 6 and tis(t, "t"));
+}
+
+fn ternary_as_scrutinee() nothrow -> Int {
+	val yes = rc(true) == 0;
+	val o = some("o");
+	val n = match (yes ? o : some("u")) { Some(v) => { v.byte_length() }, None => { 0 } };
+	return rc(n == 6 and iso(o, "o"));
+}
+
+fn ternary_as_field_base() nothrow -> Int {
+	val yes = rc(true) == 0;
+	val t = mk("t");
+	val n = (yes ? t : mk("u")).text;
+	return rc(iss(n, "t") and tis(t, "t"));
+}
+
+fn ternary_as_return_f(yes: Bool, t: &Tag) nothrow -> Tag {
+	val u = mk("t");
+	return yes ? u : t.eat() > 0 ? mk("v") : mk("w");
+}
+
+fn ternary_as_return() nothrow -> Int {
+	val yes = rc(true) == 0;
+	val t = mk("t");
+	val g = ternary_as_return_f(yes, t);
+	return rc(tis(g, "t") and tis(t, "t"));
+}
+
+fn ternary_as_statement() nothrow -> Int {
+	val yes = rc(true) == 0;
+	val t = mk("t");
+	(yes ? t : mk("u"));
+	return rc(tis(t, "t"));
+}
+
+fn ternary_as_fstring_hole() nothrow -> Int {
+	val yes = rc(true) == 0;
+	val t = mk("t");
+	val u = mk("u");
+	val s = f"{(yes ? t : u).text}";
+	return rc(iss(s, "t") and tis(t, "t"));
+}
+
+fn ternary_generic() nothrow -> Int {
+	val yes = rc(true) == 0;
+	val t = mk("t");
+	val g = pick<type Tag>(yes, t, t);
+	return rc(tis(g, "t") and tis(t, "t"));
+}
+
+fn ternary_two_strings() nothrow -> Int {
+	val yes = rc(true) == 0;
+	val a = Two(a = mk("a"), b = mk("b"));
+	val g = yes ? a : Two(a = mk("c"), b = mk("d"));
+	return rc(tis(g.b, "b") and tis(a.a, "a"));
+}
+
+fn ternary_string() nothrow -> Int {
+	val yes = rc(true) == 0;
+	val h = mkh("h");
+	val s = "s" + "-heap";
+	val g = yes ? s : "u";
+	val k = yes ? h.s : "u";
+	return rc(iss(g, "s") and iss(s, "s") and iss(k, "h") and iss(h.s, "h"));
+}
+
+fn ternary_bitcopy() nothrow -> Int {
+	val yes = rc(true) == 0;
+	val a = Point(x = 1, y = 2);
+	val g = yes ? a : Point(x = 3, y = 4);
+	return rc(g.x + a.y == 3);
+}
+
+fn match_arm_int_local() nothrow -> Int {
+	val t = mk("t");
+	val k = 1;
+	val g = match k { 1 => { t }, default => { mk("u") } };
+	return rc(tis(g, "t") and tis(t, "t"));
+}
+
+fn match_arm_int_field() nothrow -> Int {
+	val h = mkh("h");
+	val k = 1;
+	val g = match k { 1 => { h.tag }, default => { mk("u") } };
+	return rc(tis(g, "h") and tis(h.tag, "h"));
+}
+
+fn match_arm_int_field_optional() nothrow -> Int {
+	val h = mkh("h");
+	val k = 1;
+	val g = match k { 1 => { h.opt }, default => { some("u") } };
+	return rc(iso(g, "h") and iso(h.opt, "h"));
+}
+
+fn match_arm_int_ref_field() nothrow -> Int {
+	val h = mkh("h");
+	val r = &h;
+	val k = 1;
+	val g = match k { 1 => { r.tag }, default => { mk("u") } };
+	return rc(tis(g, "h") and tis(h.tag, "h"));
+}
+
+fn match_arm_default_field() nothrow -> Int {
+	val h = mkh("h");
+	val k = 2;
+	val g = match k { 1 => { mk("u") }, default => { h.tag } };
+	return rc(tis(g, "h") and tis(h.tag, "h"));
+}
+
+fn match_arm_bool_local() nothrow -> Int {
+	val yes = rc(true) == 0;
+	val t = mk("t");
+	val g = match yes { true => { t }, false => { mk("u") } };
+	return rc(tis(g, "t") and tis(t, "t"));
+}
+
+fn match_arm_bool_field() nothrow -> Int {
+	val yes = rc(true) == 0;
+	val h = mkh("h");
+	val g = match yes { true => { h.tag }, false => { mk("u") } };
+	return rc(tis(g, "h") and tis(h.tag, "h"));
+}
+
+fn match_arm_variant_local() nothrow -> Int {
+	val t = mk("t");
+	val o = some("o");
+	val g = match &o { Some(v) => { t }, None => { mk("u") } };
+	return rc(tis(g, "t") and tis(t, "t"));
+}
+
+fn match_arm_variant_field() nothrow -> Int {
+	val h = mkh("h");
+	val o = some("o");
+	val g = match &o { Some(v) => { h.tag }, None => { mk("u") } };
+	return rc(tis(g, "h") and tis(h.tag, "h"));
+}
+
+fn match_arm_variant_ref_binder_field() nothrow -> Int {
+	val o: Optional<Tag> = Optional::Some(mk("t"));
+	val g = match &o { Some(v) => { *v }, None => { mk("u") } };
+	val k = match &o { Some(v) => { *v }, None => { mk("u") } };
+	return rc(tis(g, "t") and tis(k, "t"));
+}
+
+fn match_arm_variant_owned_binder() nothrow -> Int {
+	val g = match Optional::Some(mk("t")) { Some(v) => { v }, None => { mk("u") } };
+	return rc(tis(g, "t"));
+}
+
+fn match_arm_variant_binder_field() nothrow -> Int {
+	val g = match Optional::Some(mkh("h")) { Some(v) => { v.tag }, None => { mk("u") } };
+	return rc(tis(g, "h"));
+}
+
+fn match_arm_block_local() nothrow -> Int {
+	val k = 1;
+	val g = match k { 1 => { val a = mk("a"); a }, default => { mk("u") } };
+	return rc(tis(g, "a"));
+}
+
+fn match_arm_block_local_field() nothrow -> Int {
+	val k = 1;
+	val g = match k { 1 => { val a = mkh("a"); a.tag }, default => { mk("u") } };
+	return rc(tis(g, "a"));
+}
+
+fn match_arm_string() nothrow -> Int {
+	val h = mkh("h");
+	val k = 1;
+	val g = match k { 1 => { h.s }, default => { "u" } };
+	return rc(iss(g, "h") and iss(h.s, "h"));
+}
+
+fn try_catch_arm_local() nothrow -> Int {
+	val yes = rc(true) == 0;
+	val t = mk("t");
+	val g = try boom(yes) catch { t };
+	return rc(tis(g, "t") and tis(t, "t"));
+}
+
+fn try_catch_arm_field() nothrow -> Int {
+	val yes = rc(true) == 0;
+	val h = mkh("h");
+	val g = try boom(yes) catch { h.tag };
+	return rc(tis(g, "h") and tis(h.tag, "h"));
+}
+
+fn try_catch_arm_ref_field() nothrow -> Int {
+	val yes = rc(true) == 0;
+	val h = mkh("h");
+	val r = &h;
+	val g = try boom(yes) catch { r.tag };
+	return rc(tis(g, "h") and tis(h.tag, "h"));
+}
+
+fn try_catch_arm_string() nothrow -> Int {
+	val yes = rc(true) == 0;
+	val h = mkh("h");
+	val g = try booms(yes) catch { h.s };
+	return rc(iss(g, "h") and iss(h.s, "h"));
+}
+
+fn try_attempt_ternary() nothrow -> Int {
+	val yes = rc(true) == 0;
+	val t = mk("t");
+	val g = try (yes ? t : boom(false)) catch { mk("u") };
+	return rc(tis(g, "t") and tis(t, "t"));
+}
+
+fn interface_ternary() nothrow -> Int {
+	val yes = rc(true) == 0;
+	val t = mk("t");
+	val i: Show = yes ? t : mk("u");
+	return rc(iss(i.show(), "t") and tis(t, "t"));
+}
+
+fn ternary_local_variant() nothrow -> Int {
+	val yes = rc(true) == 0;
+	val n = plain("n");
+	val g = yes ? n : Name::Anon();
+	return rc(isn(g, "n") and isn(n, "n"));
+}
+
+fn ternary_local_optional() nothrow -> Int {
+	val yes = rc(true) == 0;
+	val o = some("o");
+	val g = yes ? o : some("u");
+	return rc(iso(g, "o") and iso(o, "o"));
+}
+
+fn match_arm_int_local_optional() nothrow -> Int {
+	val o = some("o");
+	val k = 1;
+	val g = match k { 1 => { o }, default => { some("u") } };
+	return rc(iso(g, "o") and iso(o, "o"));
+}
+
+fn try_catch_arm_local_optional_f(b: Bool) -> Optional<String> {
+	if b { throw Failed(note = "x"); }
+	return some("made");
+}
+
+fn try_catch_arm_local_optional() nothrow -> Int {
+	val yes = rc(true) == 0;
+	val o = some("o");
+	val g = try try_catch_arm_local_optional_f(yes) catch { o };
+	return rc(iso(g, "o") and iso(o, "o"));
+}
+
+pub fn main() nothrow -> Int {
+	var failed = 0;
+	if ternary_local_then() != 0 { console.println("FAILED ternary_local_then"); failed = failed + 1; }
+	if ternary_local_else() != 0 { console.println("FAILED ternary_local_else"); failed = failed + 1; }
+	if ternary_local_var() != 0 { console.println("FAILED ternary_local_var"); failed = failed + 1; }
+	if ternary_param() != 0 { console.println("FAILED ternary_param"); failed = failed + 1; }
+	if ternary_field() != 0 { console.println("FAILED ternary_field"); failed = failed + 1; }
+	if ternary_field_optional() != 0 { console.println("FAILED ternary_field_optional"); failed = failed + 1; }
+	if ternary_field_variant() != 0 { console.println("FAILED ternary_field_variant"); failed = failed + 1; }
+	if ternary_field_nested() != 0 { console.println("FAILED ternary_field_nested"); failed = failed + 1; }
+	if ternary_ref_field() != 0 { console.println("FAILED ternary_ref_field"); failed = failed + 1; }
+	if ternary_deref() != 0 { console.println("FAILED ternary_deref"); failed = failed + 1; }
+	if ternary_nested() != 0 { console.println("FAILED ternary_nested"); failed = failed + 1; }
+	if ternary_as_argument() != 0 { console.println("FAILED ternary_as_argument"); failed = failed + 1; }
+	if ternary_as_scrutinee() != 0 { console.println("FAILED ternary_as_scrutinee"); failed = failed + 1; }
+	if ternary_as_field_base() != 0 { console.println("FAILED ternary_as_field_base"); failed = failed + 1; }
+	if ternary_as_return() != 0 { console.println("FAILED ternary_as_return"); failed = failed + 1; }
+	if ternary_as_statement() != 0 { console.println("FAILED ternary_as_statement"); failed = failed + 1; }
+	if ternary_as_fstring_hole() != 0 { console.println("FAILED ternary_as_fstring_hole"); failed = failed + 1; }
+	if ternary_generic() != 0 { console.println("FAILED ternary_generic"); failed = failed + 1; }
+	if ternary_two_strings() != 0 { console.println("FAILED ternary_two_strings"); failed = failed + 1; }
+	if ternary_string() != 0 { console.println("FAILED ternary_string"); failed = failed + 1; }
+	if ternary_bitcopy() != 0 { console.println("FAILED ternary_bitcopy"); failed = failed + 1; }
+	if match_arm_int_local() != 0 { console.println("FAILED match_arm_int_local"); failed = failed + 1; }
+	if match_arm_int_field() != 0 { console.println("FAILED match_arm_int_field"); failed = failed + 1; }
+	if match_arm_int_field_optional() != 0 { console.println("FAILED match_arm_int_field_optional"); failed = failed + 1; }
+	if match_arm_int_ref_field() != 0 { console.println("FAILED match_arm_int_ref_field"); failed = failed + 1; }
+	if match_arm_default_field() != 0 { console.println("FAILED match_arm_default_field"); failed = failed + 1; }
+	if match_arm_bool_local() != 0 { console.println("FAILED match_arm_bool_local"); failed = failed + 1; }
+	if match_arm_bool_field() != 0 { console.println("FAILED match_arm_bool_field"); failed = failed + 1; }
+	if match_arm_variant_local() != 0 { console.println("FAILED match_arm_variant_local"); failed = failed + 1; }
+	if match_arm_variant_field() != 0 { console.println("FAILED match_arm_variant_field"); failed = failed + 1; }
+	if match_arm_variant_ref_binder_field() != 0 { console.println("FAILED match_arm_variant_ref_binder_field"); failed = failed + 1; }
+	if match_arm_variant_owned_binder() != 0 { console.println("FAILED match_arm_variant_owned_binder"); failed = failed + 1; }
+	if match_arm_variant_binder_field() != 0 { console.println("FAILED match_arm_variant_binder_field"); failed = failed + 1; }
+	if match_arm_block_local() != 0 { console.println("FAILED match_arm_block_local"); failed = failed + 1; }
+	if match_arm_block_local_field() != 0 { console.println("FAILED match_arm_block_local_field"); failed = failed + 1; }
+	if match_arm_string() != 0 { console.println("FAILED match_arm_string"); failed = failed + 1; }
+	if try_catch_arm_local() != 0 { console.println("FAILED try_catch_arm_local"); failed = failed + 1; }
+	if try_catch_arm_field() != 0 { console.println("FAILED try_catch_arm_field"); failed = failed + 1; }
+	if try_catch_arm_ref_field() != 0 { console.println("FAILED try_catch_arm_ref_field"); failed = failed + 1; }
+	if try_catch_arm_string() != 0 { console.println("FAILED try_catch_arm_string"); failed = failed + 1; }
+	if try_attempt_ternary() != 0 { console.println("FAILED try_attempt_ternary"); failed = failed + 1; }
+	if interface_ternary() != 0 { console.println("FAILED interface_ternary"); failed = failed + 1; }
+	if ternary_local_variant() != 0 { console.println("FAILED ternary_local_variant"); failed = failed + 1; }
+	if ternary_local_optional() != 0 { console.println("FAILED ternary_local_optional"); failed = failed + 1; }
+	if match_arm_int_local_optional() != 0 { console.println("FAILED match_arm_int_local_optional"); failed = failed + 1; }
+	if try_catch_arm_local_optional() != 0 { console.println("FAILED try_catch_arm_local_optional"); failed = failed + 1; }
+	return failed;
+}

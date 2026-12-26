@@ -1,0 +1,4 @@
+{
+  "description": "Auto-generated ownership-transfer regression: site=extend_source, type=copy_struct (a Copy struct holding a heap String; a bare read duplicates it). Shape axis varies the source-array expression at the extend call site: HVar local (`&src_arr`), HCall rvalue BOUND TO A LOCAL first then `&src_arr` (because direct borrow-of-rvalue is rejected by the borrow checker today), and projected field (`&bag.items`).  The projection case is the only scenario that varies the actual call-site borrow shape; HVar and HCall rvalue differ only in their upstream populate path. Must pass plain + ASAN + memcheck.",
+  "exit_code": 0
+}

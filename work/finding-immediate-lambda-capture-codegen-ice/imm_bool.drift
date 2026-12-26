@@ -1,0 +1,19 @@
+module main;
+import std.core as core;
+import std.mem as mem;
+import std.console as console;
+pub struct Tag { pub text: String }
+implement core.Copy for Tag {}
+pub struct H { pub tag: Tag, pub s: String }
+pub struct Res { pub n: Int, pub s: String }
+implement core.Destructible for Res { pub fn destroy(self: Res) nothrow -> Void { console.println(f"destroy {self.s}"); } }
+pub error Failed { note: String }
+fn mk(s: String) nothrow -> Tag { return Tag(text = s + "-heap"); }
+fn mkh(s: String) nothrow -> H { return H(tag = mk(s), s = s + "-heap"); }
+fn res(s: String) nothrow -> Res { return Res(n = 1, s = s + "-heap"); }
+fn take(r: Res) nothrow -> Int { return r.n; }
+fn f(b: Bool) -> Int { if b { throw Failed(note = "x"); } return 0; }
+fn boomh(b: Bool) -> H { if b { throw Failed(note = "x"); } return mkh("h"); }
+fn fst() nothrow -> String { return "made" + "-heap"; }
+pub error ResErr { code: Int }
+pub fn main() nothrow -> Int { val yes = fst().byte_length() == 9; val g = (| | nothrow => { return yes ? 0 : 1; })(); return g; }

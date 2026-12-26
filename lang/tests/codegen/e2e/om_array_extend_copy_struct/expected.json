@@ -1,0 +1,4 @@
+{
+  "description": "Auto-generated ownership-transfer regression: site=array_extend, type=copy_struct (a Copy struct holding a heap String; a bare read duplicates it). Value shapes vary the upstream setup (single push into src_arr) only \u2014 extend's transfer site is always `dest.extend(src_arr)` with src_arr a borrowed local. Each scenario with a named source reads the source again after the transfer: it must be neither moved out nor share its String with the destination. Must pass plain + ASAN + memcheck.",
+  "exit_code": 0
+}

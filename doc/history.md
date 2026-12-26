@@ -1,6 +1,6 @@
 # Drift development history
 
-## 2026-12-24 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends)
+## 2026-12-24 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`
 and `JsonNode.clone_deep` / `JsonHandle.clone_deep` recursed once per nesting
@@ -388,6 +388,81 @@ program, so accepting them was right.
   result is unused: see above.
 
 Other code needs no change.  No runtime boundary or package format changed, so
+`DRIFT_RT_ABI_VERSION` stays 23.
+
+### A bare read of a Copy struct or variant that holds a `String` duplicates it
+
+**LANGUAGE_BUG: a Copy value with drop work was moved, or shared, instead of copied.**  A struct declared `Copy` that
+holds a `String` (`pub struct Tag { pub text: String }`, `implement core.Copy for Tag {}`), an `Optional<String>`, a user
+Copy variant with a `String` payload and the stdlib `ErrorParamsView` (`e.params`) are Copy, so a bare read duplicates
+them (spec §4.1, and the `process(j); process(j);` example of §4.6).  Lowering did something else at almost every
+by-value position:
+
+```drift
+val t = Tag(text = "a" + "b");
+val g = t;              // the String was freed twice at scope end
+eat(t); eat(t);         // the first call emptied t; the second aborted, "String tombstone observed"
+val k = yes ? t : u;    // freed twice
+```
+
+- Moved out of its local, so the next read saw an emptied value: a call argument, a by-value receiver, a constructor
+  field, `push` / `insert` / `set`, a map literal value, an assignment (to a local, a field, `xs[i]`, `*r`), a match-arm
+  result, the new value of `mem.replace`, the operand of `core.drop_value` / `mem.write` / `mem.ptr_write` /
+  `mem.maybe_write`, and the scrutinee of `match o { ... }` (a second match crashed or read `None`).
+- Stored without a copy, so two owners freed one `String`: `val g = t`, a ternary branch, a `catch` arm or `try` attempt
+  value, a match-arm result that reads a field, a conversion to an interface value, an exception field
+  (`throw E(tag = t)`), the argument of an immediately called lambda, a `captures(copy t)` capture, and a lambda body
+  that returns or passes its capture.
+- A plain `String` was affected only as the operand of `core.drop_value`, `mem.write`, `mem.ptr_write` and
+  `mem.maybe_write` (freed twice).
+- The statement `t;` or `h.tag;` dropped the value while its owner still held it.  The same happened for a bare name
+  of **any** type that is not Copy: `h;` for a local with a destructor ran `destroy` twice.  A statement that only
+  reads a value now produces nothing and drops nothing; `a; return a.n;` keeps working.
+
+Root cause (`lang/driftc/stage2/hir_to_mir.py`), three parts of one ownership question:
+
+- "Is this type moved by a bare consume?" was answered with `DropPolicy.is_cheap_copy`, which is False both for a type
+  that is not Copy and for a Copy type whose copy is a per-field retain.  It is now answered by whether the type is
+  Copy.  `is_cheap_copy` and the drop policy are unchanged.
+- A bare local read was not marked as a view of storage its local still owns, so the consumers that do copy a view
+  (`val`, array literal) did not copy it.  It is marked now, like a field read, when the type is Copy with drop work.
+- Several consumers stored a view as if it were owned.  `_lower_owning_consume` is now the one entry point that turns
+  a consumed expression into an owned value (move a bare name that is not Copy, copy a view, pass an owned rvalue
+  through); call, constructor and receiver operands go through it too, and the branch stores of ternary / `try`, the
+  interface conversion, the lambda capture prologue and the match scrutinee copy a view the same way.
+- A by-value `match` on such a value matches a copy held by a scope-owned temporary.  This also closes a leak: `match
+  h.opt { None => { 0 }, default => { 1 } }` lost its copy when no arm consumed it.
+- `throw e` with a bare name of a Copy error duplicates `e`, like every other bare read of a Copy value (spec §4.1); it
+  used to move it, and a later read of `e` aborted.  A bare name of an error that is not Copy is still moved.
+
+Types that are cheap to copy lower as before: no extra copy for numbers, `Point { x: Int, y: Int }`, `Optional<Int>`,
+and a `String` outside the four intrinsics above.  A bare name that is not Copy is still rejected (`cannot copy 'a':
+type 'Res' is not Copy (use move a)`) or moved where it was; a by-value `match` on a non-Copy local twice is still a use
+after move.
+
+- Pinned by `lang/tests/driver/test_copy_aggregate_reads.py`, `lang/tests/stage2/test_copy_aggregate_lowering.py`,
+  `lang/tests/memcheck/test_copy_aggregate_no_leak.py`, and the e2e cases `copy_aggregate_bare_read`,
+  `copy_aggregate_branch_value`, `copy_aggregate_match_twice`, `discarded_statement_not_dropped`,
+  `copy_aggregate_captures` and `consume_intrinsics_copy_operand`.
+- Ownership matrix (`lang/tests/codegen/e2e/__ownership_matrix__/_gen.py`): a `copy_struct` type row whose scenarios
+  read the source again after the transfer, the new sites `ternary_branch`, `catch_arm`, `statement` and `mem_replace`
+  for every type row, and a `rematch_source` pattern in `om_match_bind_copy_struct` (31 new `om_*` fixtures; the
+  existing ones are unchanged).  `just ownership-matrix-memcheck` selects fixtures by name and does not pick up the
+  `copy_struct` row; run it for `om_*_copy_struct` explicitly until the recipe's pattern includes it.
+- Changed expectation: `test_match_scrut_copy_store_emits_copyvalue.py::
+  test_match_scrut_copy_store_branch_emits_copyvalue_for_refcounted_variant` asserted that a Copy `V<String>` scrutinee is
+  moved and not copied.  It now asserts the `CopyValue`.
+
+**Migration.**  No source change is needed: programs that were accepted keep their meaning, and those that aborted or
+corrupted the heap now run.  Two things to know:
+
+- Each bare by-value read of such a value now costs a copy: one retain per `String` it holds, and a release when the
+  copy is dropped.  This includes `return t` and the last use of `t`, where the old move was free.  In a hot loop, pass
+  `&Tag`, or write `move t` where the source is not used again.
+- Code that worked around the defect with `copy t` or by re-creating the value can drop the workaround.  Code that
+  relied on a bare read emptying its source (a second `match o` seeing `None`) was relying on the defect.
+
+Rebuild packages with 0.40.0: one built earlier carries the old reads.  No runtime boundary changed, so
 `DRIFT_RT_ABI_VERSION` stays 23.
 
 ## 2026-12-23 (0.39.0: the toolchain moves to CPython 3.15; Python floor 3.15 enforced by `just venv`, `just deps-check` and the deploy)

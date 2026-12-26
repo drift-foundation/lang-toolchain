@@ -13721,13 +13721,27 @@ class TypeChecker:
 					# `throw h.err` gets its own diagnostic below, so it is not also
 					# reported as a by-value field read.
 					val_ty = type_expr(stmt.value, allow_exception_init=True, used_as_value=not isinstance(stmt.value, H.HField))
+					# `throw e` with a bare name of a Copy type duplicates `e`
+					# (spec §4.1: a bare read of a Copy value is an implicit
+					# copy), it does not move it.  Stage1 wrapped the name in
+					# `HMove` before the type was known: unwrap it here, in the
+					# HIR, so the borrow checker keeps `e` usable and lowering
+					# copies the value into the error.
+					if stmt.bare_name and isinstance(stmt.value, H.HMove) and val_ty is not None and self.type_table.copy_status(val_ty) is True:
+						_bare = stmt.value.subject
+						if isinstance(_bare, getattr(H, "HPlaceExpr", ())) and not _bare.projections:
+							_bare = _bare.base
+						if isinstance(_bare, H.HVar):
+							stmt.value = _bare
+							val_ty = type_expr(stmt.value)
 					# Accepted throw payloads:
 					#   - an inline constructor `throw E(...)` (HExceptionInit);
 					#   - an existing Error-envelope value (e.g. unwrap_err sugar);
 					#   - a previously-constructed `pub error` value held by a
 					#     BARE LOCAL, e.g. `val e = E(...); throw e;` — stage1
 					#     wraps the local read in `HMove`, and the borrow checker
-					#     enforces the consume.
+					#     enforces the consume; for a Copy error the read was
+					#     just unwrapped to the bare name and duplicates.
 					if not isinstance(stmt.value, H.HExceptionInit) and val_ty != self._error:
 						if self._is_pub_error_struct_type(val_ty):
 							# Bare-value throw of a declared error value.  Only a
@@ -13744,7 +13758,7 @@ class TypeChecker:
 							# Anything with projections (`obj.field`, `arr[i]`) is a
 							# projected place and is rejected.
 							_mv_subject = getattr(stmt.value, "subject", None) if isinstance(stmt.value, H.HMove) else None
-							is_bare_local_move = False
+							is_bare_local_move = stmt.bare_name and isinstance(stmt.value, H.HVar)
 							if isinstance(_mv_subject, H.HVar):
 								is_bare_local_move = True
 							elif isinstance(_mv_subject, getattr(H, "HPlaceExpr", ())):

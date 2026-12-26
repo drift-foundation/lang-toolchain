@@ -272,13 +272,16 @@ def test_match_scrut_copy_store_branch_emits_copyvalue_for_refcounted_variant() 
 		"<move_dest>)`.  The arm temp is left holding garbage; the "
 		"arm-end drop will fire on uninitialised storage."
 	)
-	assert not saw_copy_of_scrut_ty, (
-		"Policy-fix regression: V<String> scrutinee emitted a "
-		"`CopyValue` at the scrut level.  Post-fix, structural-with-"
-		"drop variants must take the MOVE branch — `CopyValue` would "
-		"retain an extra refcount that has no symmetric drop, "
-		"leaking one refcount per match.  This is the inverse of the "
-		"Phase 2a leak (rvalue+CopyValue) and equally bad."
+	# Changed from `assert not saw_copy_of_scrut_ty` (0.40.0).  `V<String>` is
+	# Copy here, and a bare read of a Copy value duplicates it (spec §4.1): the
+	# named scrutinee `m` is matched through a `CopyValue` and stays usable for
+	# a second match.  Asserting the opposite pinned the defect (`m` was moved
+	# out, and the next read of it saw an emptied value).  The copy does not
+	# leak: its owner is a scope-registered temp, which is what the MoveOut
+	# asserted above now drains into the arm temp.
+	assert saw_copy_of_scrut_ty, (
+		"V<String> is Copy: its named scrutinee must be matched through a "
+		"`CopyValue(ty=V<String>)`, not moved out of its local (spec §4.1)."
 	)
 
 
