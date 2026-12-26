@@ -306,6 +306,28 @@ Lambda bodies are not checked on the inside.  A move in a `try` body is not seen
 No in-tree Drift source needed a change.  No runtime boundary or package format
 changed, so `DRIFT_RT_ABI_VERSION` stays 23.
 
+### Two tests follow the non-Copy field rule
+
+Both had failed since the non-Copy field rule above.  No language, stdlib or
+`driftc` output change.
+
+- `test_driftc_codegen_callback_arc_mutex_stub`: the test's own mock `Arc`
+  copied its non-Copy `value` to change the refcount, and its `on_x` copied the
+  `Arc` out of the event.  The mock now updates the refcount in place through
+  `mem.ptr_at_mut` and destroys the value with the last reference; `on_x` clones
+  the `Arc`.  The assertions are unchanged.
+- `test_declared_exception_enables_catch`: the cause is the single-file parse
+  entry point, `parse_drift_to_hir`, not the test.  It runs without stdlib, so it
+  leaves out the synthesized `core.Diagnostic` impl (`to_json_text`) of an
+  `error`.  It still emitted the synthesized `core.Throw` impl, whose body became
+  `throw self;` with that rule, and lowering `throw self;` calls `to_json_text`.
+  The earlier body, `throw E(field = self.field, ...)`, lowered only because the
+  constructor path attaches no params when it finds no struct for the error.
+  A parse without stdlib now synthesizes neither impl
+  (`_synthesize_auto_throw_impls`, `lang/driftc/parser/__init__.py`).  `driftc` always parses through the
+  workspace loader, which emits both impls as before.  Pinned by
+  `test_parse_without_stdlib_synthesizes_neither_diagnostic_nor_throw`.
+
 ## 2026-12-23 (0.39.0: the toolchain moves to CPython 3.15; Python floor 3.15 enforced by `just venv`, `just deps-check` and the deploy)
 
 **Python.**  The toolchain is built, tested and deployed on CPython 3.15

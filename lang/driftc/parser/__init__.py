@@ -1329,6 +1329,7 @@ def _synthesize_auto_throw_impls(
 	prog: parser_ast.Program,
 	*,
 	module_id: str,
+	type_table: object | None = None,
 	module_aliases: dict[str, str] | None = None,
 	blocked_error_names: set[str] | None = None,
 ) -> None:
@@ -1342,7 +1343,10 @@ def _synthesize_auto_throw_impls(
 
 	The synthesized body is `throw self;`, so envelope construction
 	(event_code, params JSON) stays in the existing throw lowering — no
-	special HIR rewrite of `or_throw`.
+	special HIR rewrite of `or_throw`.  That lowering calls E's
+	`core.Diagnostic.to_json_text`, so a parse without stdlib, which emits no
+	synthesized Diagnostic impl (`_diagnostic_body_emission_enabled`), gets no
+	synthesized Throw impl either.
 
 	Skip-when-manual is gated on the trait resolving to `std.core.Throw`
 	specifically — a user-defined trait that happens to be named `Throw`
@@ -1354,6 +1358,8 @@ def _synthesize_auto_throw_impls(
 		if getattr(e, "kind", "exception") == "error"
 	]
 	if not exceptions:
+		return
+	if not _diagnostic_body_emission_enabled(type_table=type_table, module_id=module_id):
 		return
 	impls = list(getattr(prog, "implements", []) or [])
 	aliases = module_aliases or {}
@@ -5798,7 +5804,7 @@ def _lower_parsed_program_to_hir(
 	# construction and `Result<T, E>.or_throw()` resolves the `require E is Throw`
 	# clause cleanly without forcing users to hand-write boilerplate.
 	_synthesize_auto_throw_impls(
-		prog, module_id=module_id, module_aliases=module_aliases,
+		prog, module_id=module_id, type_table=type_table, module_aliases=module_aliases,
 		blocked_error_names=_blocked_error_names,
 	)
 	# Slice 7a: reject legacy `Diagnostic.to_diag` / `Debuggable.to_debug`

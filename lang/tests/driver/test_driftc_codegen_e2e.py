@@ -397,8 +397,8 @@ implement<T> Arc<T> {
 	pub fn clone(self: &Arc<T>) nothrow -> Arc<T> {
 		unsafe {
 			var buf = self.buf;
-			val inner = mem.read<type ArcInner<T>>(buf, 0);
-			mem.write<type ArcInner<T>>(buf, 0, ArcInner(refcnt = inner.refcnt + 1, value = inner.value));
+			val inner = mem.ptr_at_mut<type ArcInner<T>>(buf, 0);
+			inner.refcnt = inner.refcnt + 1;
 			return Arc(buf = buf);
 		}
 	}
@@ -442,12 +442,13 @@ implement core.Destructible for Arc<Mutex<StateMachine>> {
 	pub fn destroy(self: Arc<Mutex<StateMachine>>) nothrow -> Void {
 		unsafe {
 			var buf = self.buf;
-			val inner = mem.read<type ArcInner<Mutex<StateMachine>>>(buf, 0);
-			val rc = inner.refcnt - 1;
-			if rc == 0 {
+			val inner = mem.ptr_at_mut<type ArcInner<Mutex<StateMachine>>>(buf, 0);
+			inner.refcnt = inner.refcnt - 1;
+			if inner.refcnt == 0 {
+				{
+					val last = mem.read<type ArcInner<Mutex<StateMachine>>>(buf, 0);
+				}
 				mem.dealloc<type ArcInner<Mutex<StateMachine>>>(buf);
-			} else {
-				mem.write<type ArcInner<Mutex<StateMachine>>>(buf, 0, ArcInner(refcnt = rc, value = inner.value));
 			}
 		}
 	}
@@ -469,7 +470,7 @@ struct Event {
 
 fn on_x(e: Event) nothrow -> Void {
 	try {
-		var s = e.state;
+		var s = e.state.clone();
 		var sm_ref = s.as_mut();
 		var g = sm_ref.lock();
 		var m = g.get_mut();

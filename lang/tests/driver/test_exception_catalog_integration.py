@@ -4,7 +4,7 @@ from pathlib import Path
 
 from lang.driftc.driftc import compile_stubbed_funcs
 from lang.driftc.core.function_id import function_symbol
-from lang.driftc.parser import parse_drift_to_hir
+from lang.driftc.parser import parse_drift_to_hir, parse_drift_workspace_to_hir, stdlib_root
 
 
 def _compile_source(src: str, tmp_path: Path):
@@ -76,3 +76,18 @@ pub fn main() -> Int {
 			main_ids = fn_ids_by_name.get(qualified[0]) or []
 	assert len(main_ids) == 1
 	assert any(function_symbol(fn_id) == function_symbol(main_ids[0]) for fn_id in mir_funcs)
+
+
+def test_parse_without_stdlib_synthesizes_neither_diagnostic_nor_throw(tmp_path: Path) -> None:
+	"""The synthesized `throw_self` body is `throw self;`, whose lowering calls the
+	error's `to_json_text`.  A single-file parse has no stdlib and synthesizes no
+	`to_json_text`, so a `throw_self` there could not be lowered; the workspace
+	parse synthesizes both."""
+	path = tmp_path / "main.drift"
+	path.write_text("module main;\n\nerror Boom { msg: String }\n")
+	module, _type_table, _exc_catalog, diagnostics = parse_drift_to_hir(path)
+	assert diagnostics == []
+	assert [sig.method_name for sig in module.signatures_by_id.values() if sig.is_method] == []
+	modules, _type_table, _exc_catalog, _exports, _deps, diagnostics = parse_drift_workspace_to_hir([path], module_paths=[tmp_path], stdlib_root=stdlib_root())
+	assert diagnostics == []
+	assert {sig.method_name for sig in modules["main"].signatures_by_id.values() if sig.is_method} == {"to_json_text", "throw_self"}
