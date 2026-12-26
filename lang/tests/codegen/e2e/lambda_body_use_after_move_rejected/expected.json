@@ -1,0 +1,10 @@
+{
+  "description": "Negative: use after move inside the body of a boxed callback is rejected; it used to compile and run the destructor twice.",
+  "diagnostics": [
+    {
+      "message_contains": "use after move of 'd'",
+      "phase": "borrowcheck"
+    }
+  ],
+  "exit_code": 1
+}

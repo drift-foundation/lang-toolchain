@@ -1,0 +1,5 @@
+{
+  "description": "A value that the body of an immediately invoked lambda matches by value moves into the lambda and is destroyed exactly once (it used to be captured by borrow and destroyed by the lambda and again by its owner).",
+  "exit_code": 0,
+  "stdout": "matched\ndestroy\nborrowed then matched\ndestroy\npath taken\ndestroy\npath not taken\ndestroy\ngeneric\ndestroy\ndone\n"
+}

@@ -1,0 +1,10 @@
+{
+  "description": "Negative: overwriting an array while an element is borrowed, inside the body of an immediately invoked lambda, is rejected; it used to compile and read freed memory.",
+  "diagnostics": [
+    {
+      "message_contains": "cannot write to 'xs' while it is borrowed",
+      "phase": "borrowcheck"
+    }
+  ],
+  "exit_code": 1
+}

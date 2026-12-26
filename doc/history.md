@@ -1,6 +1,6 @@
 # Drift development history
 
-## 2026-12-24 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it)
+## 2026-12-24 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`
 and `JsonNode.clone_deep` / `JsonHandle.clone_deep` recursed once per nesting
@@ -288,8 +288,8 @@ function `f(p: &Int) -> &Int`, an iterator's `next()` called by hand) takes no l
 argument such a result borrows from is not settled.  Neither does a reference inside a
 value that is stored: a struct holding one, a list of `xs.get(..)` results, a callback that
 captured one, `xs.range()`, or a loop variable that is a struct with reference fields.
-Lambda bodies are not checked on the inside.  A move in a `try` body is not seen in its
-`catch`.
+A move in a `try` body is not seen in its `catch`.  (Lambda bodies were not checked on the
+inside when this landed; the section "Lambda bodies are borrow-checked" below closes that.)
 
 **Migration.**  Per site:
 - the element is Copy: read it before the change, `val first = xs[0]; xs.push(9);`
@@ -464,6 +464,85 @@ corrupted the heap now run.  Two things to know:
 
 Rebuild packages with 0.40.0: one built earlier carries the old reads.  No runtime boundary changed, so
 `DRIFT_RT_ABI_VERSION` stays 23.
+
+### Lambda bodies are borrow-checked
+
+**LANGUAGE_BUG: use after move and write-while-borrowed inside a lambda body compiled.**
+`core.callback0(| | nothrow => { val d = mk(); val x = eat(move d); return x + d.n; })`
+compiled and ran `d`'s destructor twice; `{ val r = &xs[0]; xs = [7]; return *r; }` in a
+body read freed memory.  The same code in a named function was rejected.  The borrow
+checker treats a lambda as opaque in the function that builds it (it applies the capture
+moves and loans), on the assumption that the body is checked as a function of its own;
+that check did not exist.  Every lambda body is now checked, with the diagnostics of a
+named function: boxed callbacks (`core.callbackN`, `callback_throwN`, `conc.spawn`), a
+lambda passed to an `Fn`-bounded parameter, an immediately invoked lambda, a lambda
+nested in any of these, and a lambda without captures stored as a function pointer.
+
+- Where: the body is checked when it is type-checked as a function of its own, right
+  before it is lowered (`_borrow_check_lambda_body` in `compile_stubbed_funcs`, called
+  from both lambda worklists).  The checked body is the lowered one.
+- What the lambda captured is a place of the kind it was captured with
+  (`BorrowChecker.lambda_captures`).  Every capture is initialised on entry.  A capture
+  by `move`, `copy` or `share` is the body's own value.  A place captured `&` is
+  borrowed by the enclosing function for the whole body: it can be read and borrowed
+  `&`, not written, moved or borrowed `&mut`.  A place captured `&` or `&mut` cannot be
+  moved out of: `cannot move 'o': the closure captures it by reference`
+  (`E_MOVE_OF_BORROWED_CAPTURE`).
+- **A by-value `match` in a body captures its scrutinee by move.**  `match o { .. }`
+  consumes `o` unless it is a reference or Copy (§10.4, §11.5), and a consuming use is
+  captured by value (§22.2.1).  Capture inference took it for a read, so an immediately
+  invoked lambda captured `o` by `&`, the arm destroyed the payload, and the owner
+  destroyed it again: one value, two `destroy` calls, for this valid program:
+  `val o = mk(); return (| | -> Int => { match o { Some(d) => { return d.n; }, None => { return 0; } } })();`.
+  It now moves into the lambda and is destroyed once, also when only one path of the
+  body matches it.  A later use of `o` by its owner is `use after move of 'o'`.  A
+  boxed callback already captured by move.  An explicit `captures(..)` list is not
+  changed.
+- An error in the body of a lambda inside a generic function is reported once, not once
+  per instantiation.
+- A `captures(share d)` body that moved `d` twice crashed the compiler
+  (`SSA: load before store for local 'd'`); it is a use after move now.
+- A build that loads the stdlib as a package did not pass the escape levels of callback
+  parameters to the checks that run during lowering.  A valid nested callback, passed
+  inside another callback's body to a parameter that only calls it, was rejected there
+  (`E_ESCAPE_REF_CAPTURE`) and accepted when the stdlib was compiled from source.  Both
+  builds accept it now.
+- Pinned by `lang/tests/driver/test_borrowcheck_lambda_bodies.py` (rejected shapes,
+  compile-and-run of the accepted ones, the package build),
+  `lang/tests/borrow_checker/test_lambda_body_captures.py`,
+  `lang/tests/memcheck/test_lambda_body_moves.py` and the e2e cases
+  `lambda_body_use_after_move_rejected`, `lambda_body_write_while_borrowed_rejected` and
+  `lambda_match_by_value_capture_destroyed_once`.
+
+**Not covered yet.**
+- A boxed callback whose body moves out of its own capture can be called twice; the second
+  call sees the emptied value.  §22.4 makes such a closure `FnOnce` only; `core.callbackN`
+  does not check it.
+- A lambda in a generic function that is never instantiated is not checked; the error
+  appears where the function is first instantiated, which may be a dependent package.
+- The checks run when the body is lowered, so a build that stops after checking and emits
+  nothing (`--test-build-only` without an output) does not report them.
+- An immediately invoked lambda still destroys a value with a destructor that it only
+  borrows, and the owner destroys it again; a callback that holds a copy of a reference
+  takes no loan.  Both predate this change.
+
+**Migration.**  Code that is now rejected was reading a moved or freed value, or destroying
+a value twice.  Per site:
+- use after move in a body: take what is needed before the move (`val n = d.n; eat(move d);`),
+  or pass a borrow (`peek(&d)`) instead of moving;
+- write or `xs.push(..)` while a reference into the value is live in the body: finish with
+  the reference first, as in a named function (see the array-mutator notes above);
+- `match o { .. }` in an immediately invoked lambda and `o` used afterwards: when the owner
+  keeps the value, pass it to the lambda as a reference parameter and match that,
+  `(|p: &Optional<D>| -> Int => { match p { .. } })(o)`, or match outside the lambda;
+  otherwise leave the match as it is and drop the later use.  (`match &o` on a captured
+  `o` inside the lambda stops the compiler in code generation, a separate defect.);
+- `captures(&o)` or `captures(&mut o)` with `match o { .. }` in the body (it did not build
+  before either: clang rejected the generated code): `captures(move o)` when the lambda
+  consumes the value, a reference parameter as above when it only looks.
+
+No in-tree Drift source needed a change.  No runtime boundary or package format changed,
+so `DRIFT_RT_ABI_VERSION` stays 23.
 
 ## 2026-12-23 (0.39.0: the toolchain moves to CPython 3.15; Python floor 3.15 enforced by `just venv`, `just deps-check` and the deploy)
 

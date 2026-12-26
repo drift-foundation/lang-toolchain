@@ -1,0 +1,49 @@
+module main;
+
+// A by-value `match` in the body of an immediately invoked lambda consumes the captured value, so the lambda captures
+// it by move and it is destroyed exactly once: in the arm that takes the payload, or when the lambda returns without
+// matching it.
+import std.core as core;
+import std.console as console;
+
+struct D { pub n: Int, pub s: String }
+implement core.Destructible for D { fn destroy(self: D) nothrow -> Void { console.println("destroy"); } }
+
+fn mko(n: Int) nothrow -> Optional<D> { return Optional::Some(D(n = n, s = "aa" + "bb")); }
+fn peek(o: &Optional<D>) nothrow -> Int { match o { Some(d) => { return d.n; }, None => { return 0; } } }
+
+fn matched() nothrow -> Int {
+	val o = mko(3);
+	return (| | nothrow -> Int => { match o { Some(d) => { return d.n; }, None => { return 9; } } })();
+}
+
+fn borrowed_then_matched() nothrow -> Int {
+	val o = mko(4);
+	return (| | nothrow -> Int => { val k = peek(o); match o { Some(d) => { return k * 10 + d.n; }, None => { return 9; } } })();
+}
+
+fn matched_on_one_path(j: Int) nothrow -> Int {
+	val o = mko(5);
+	return (|k: Int| nothrow -> Int => { if k > 0 { match o { Some(d) => { return d.n; }, None => { return 9; } } } return 7; })(j);
+}
+
+fn matched_in_generic<T>(t: T) nothrow -> Int {
+	val o = mko(6);
+	return (| | nothrow -> Int => { match o { Some(d) => { return d.n; }, None => { return 9; } } })();
+}
+
+pub fn main() nothrow -> Int {
+	console.println("matched");
+	val a = matched();
+	console.println("borrowed then matched");
+	val b = borrowed_then_matched();
+	console.println("path taken");
+	val c = matched_on_one_path(1);
+	console.println("path not taken");
+	val d = matched_on_one_path(0);
+	console.println("generic");
+	val e = matched_in_generic(true);
+	console.println("done");
+	if a == 3 and b == 44 and c == 5 and d == 7 and e == 6 { return 0; }
+	return 1;
+}

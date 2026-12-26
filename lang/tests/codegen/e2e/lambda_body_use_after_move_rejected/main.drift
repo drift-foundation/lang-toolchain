@@ -1,0 +1,17 @@
+module main;
+
+// A lambda body is borrow-checked like the body of a named function: `d` is moved into `eat` and read afterwards.
+import std.core as core;
+
+struct D { pub n: Int, pub s: String }
+
+fn eat(d: D) nothrow -> Int { return d.s.byte_length(); }
+
+pub fn main() nothrow -> Int {
+	val cb = core.callback0(| | nothrow => {
+		val d = D(n = 1, s = "aa" + "bb");
+		val x = eat(move d);
+		return x * 10 + d.n;
+	});
+	return cb.call();
+}

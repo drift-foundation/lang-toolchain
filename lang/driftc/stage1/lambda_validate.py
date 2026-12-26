@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from lang.driftc.stage1.capture_discovery import discover_captures, resolve_projected_capture_type
+from lang.driftc.stage1.capture_discovery import discover_captures, match_consumes_capture, resolve_projected_capture_type
 from lang.driftc.stage1 import hir_nodes as H
 
 
@@ -73,6 +73,8 @@ def validate_lambdas_non_retaining(
 			ty = resolve_projected_capture_type(key, binding_types, type_table)
 			return ty is not None and bool(type_table.copy_status(ty))
 
+	match_consumes = match_consumes_capture(binding_types, type_table) if binding_types is not None and type_table is not None else None
+
 	def _is_ref_valued_type(ty) -> bool:
 		"""True for `&T` / `&mut T` and `Optional<&T>` / `Optional<&mut T>`."""
 		if ty is None or type_table is None:
@@ -108,7 +110,7 @@ def validate_lambdas_non_retaining(
 		if not getattr(lam, "capture_as_move", False):
 			return None
 		from lang.driftc.stage1 import closures as _C
-		caps = lam.captures or discover_captures(lam, is_copy_projected_field=is_copy_projected_field).captures
+		caps = lam.captures or discover_captures(lam, is_copy_projected_field=is_copy_projected_field, match_consumes=match_consumes).captures
 		# EXPLICIT `captures(&x)` / `captures(ref_mut x)` clauses already have
 		# owners with better diagnostics: the wrap resolver rejects them on
 		# plain boxed wraps ("closures with borrowed captures are non-escaping
@@ -273,7 +275,7 @@ def validate_lambdas_non_retaining(
 				# validation pass is the earliest (and in `--test-build-only`
 				# mode the ONLY) point where nested wraps are visible, so the
 				# scan must see wraps at every nesting depth.
-				caps = node.captures or discover_captures(node, is_copy_projected_field=is_copy_projected_field).captures
+				caps = node.captures or discover_captures(node, is_copy_projected_field=is_copy_projected_field, match_consumes=match_consumes).captures
 				for cap in caps or []:
 					binding_uses.setdefault(int(cap.key.root_local), []).append("other")
 				if node.body_expr is not None:
@@ -368,7 +370,7 @@ def validate_lambdas_non_retaining(
 
 	def _walk_expr(e: H.HExpr) -> None:
 		if isinstance(e, H.HLambda):
-			res = discover_captures(e, is_copy_projected_field=is_copy_projected_field)
+			res = discover_captures(e, is_copy_projected_field=is_copy_projected_field, match_consumes=match_consumes)
 			diags.extend(res.diagnostics)
 			if e.body_expr is not None:
 				_walk_expr(e.body_expr)

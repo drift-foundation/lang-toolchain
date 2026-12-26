@@ -28,7 +28,7 @@ from lang.driftc import debug as drift_debug
 from lang.driftc.stage1.call_info import CallInfo, CallSig, CallTarget, CallTargetKind, IntrinsicKind
 from lang.driftc.stage1 import hir_flow
 from lang.driftc.stage1.node_ids import assign_node_ids, assign_missing_callsite_ids, default_should_descend, iter_hir_walk
-from lang.driftc.stage1.capture_discovery import discover_captures
+from lang.driftc.stage1.capture_discovery import discover_captures, match_consumes_capture
 from lang.driftc.stage1.closures import HCaptureKind as _HCaptureKind
 
 
@@ -2840,7 +2840,7 @@ class TypeChecker:
 			"""
 			caps = list(getattr(lam, "captures", []) or [])
 			if not caps and lam.explicit_captures is None:
-				res = discover_captures(lam)
+				res = discover_captures(lam, match_consumes=match_consumes_capture(binding_types, self.type_table))
 				diagnostics.extend(res.diagnostics)
 				caps = res.captures
 				lam.captures = res.captures
@@ -7887,7 +7887,7 @@ class TypeChecker:
 					for outer_scope in scope_bindings[:-1]:
 						for name, bid in outer_scope.items():
 							scope_bindings[-1].setdefault(name, bid)
-					res = discover_captures(expr)
+					res = discover_captures(expr, match_consumes=match_consumes_capture(binding_types, self.type_table))
 					if res.captures:
 						outer_by_id: dict[int, str] = {}
 						for outer_scope in scope_bindings[:-1]:
@@ -8401,7 +8401,7 @@ class TypeChecker:
 						)
 						return record_expr(expr, self._unknown)
 					if not captures:
-						res = discover_captures(expr)
+						res = discover_captures(expr, match_consumes=match_consumes_capture(binding_types, self.type_table))
 						diagnostics.extend(res.diagnostics)
 						captures = res.captures
 						expr.captures = res.captures
@@ -8460,7 +8460,7 @@ class TypeChecker:
 					return record_expr(expr, fn_ty)
 				captures = list(getattr(expr, "captures", []) or [])
 				if not captures and expr.explicit_captures is None:
-					res = discover_captures(expr)
+					res = discover_captures(expr, match_consumes=match_consumes_capture(binding_types, self.type_table))
 					diagnostics.extend(res.diagnostics)
 					captures = res.captures
 					expr.captures = res.captures

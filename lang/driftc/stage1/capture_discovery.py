@@ -13,6 +13,7 @@ def _cap_diag(*args, **kwargs):
 	return Diagnostic(*args, **kwargs)
 
 from lang.driftc.core.span import Span
+from lang.driftc.core.types_core import TypeKind
 from lang.driftc.stage1 import closures as C
 from lang.driftc.stage1 import hir_nodes as H
 
@@ -33,6 +34,8 @@ class _CaptureUsage:
 	# Receiver of a built-in mutating method (`xs.push(..)`): captured `&mut` like a write, but the body may also borrow
 	# the value elsewhere.
 	mutated: bool = False
+	# The whole root is the scrutinee of a by-value `match`, which consumes a value that is not Copy.
+	matched: bool = False
 	span: Span = Span()
 
 
@@ -55,13 +58,33 @@ def resolve_projected_capture_type(key: "C.HCaptureKey", binding_types, type_tab
 	return ty
 
 
+def match_consumes_capture(binding_types, type_table) -> "Callable[[C.HCaptureKey], bool]":
+	"""The `match_consumes` test of `discover_captures` for a caller that knows the types of the enclosing bindings.
+
+	A by-value `match` consumes its scrutinee unless that is a reference or Copy (spec §10.4, §11.5), which is the
+	borrow checker's rule for a named function.  A type that is not known yet consumes nothing."""
+	def consumes(key: "C.HCaptureKey") -> bool:
+		ty = binding_types.get(int(key.root_local)) if binding_types is not None else None
+		if ty is None or key.proj:
+			return False
+		if type_table.get(ty).kind in (TypeKind.REF, TypeKind.UNKNOWN):
+			return False
+		return type_table.copy_status(ty) is not True
+	return consumes
+
+
 def discover_captures(
 	lambda_expr: H.HLambda,
 	*,
 	is_copy_projected_field: "Callable[[C.HCaptureKey], bool] | None" = None,
+	match_consumes: "Callable[[C.HCaptureKey], bool] | None" = None,
 ) -> CaptureDiscoveryResult:
 	"""
 	Discover captures for a lambda (v0: locals/params + field projections only).
+
+	`match_consumes`, when given, says whether a by-value `match` on a captured root consumes it; an implicit capture
+	is then by move (spec §22.2.1), as it is for `move x`.  It needs the root's type, so every caller that has types
+	passes `match_consumes_capture(..)`: the first discovery of a lambda decides its captures.
 
 	`is_copy_projected_field`, when given, is consulted only for a MOVE-kind
 	capture of a PROJECTED place (see below): this stage runs before type
@@ -118,6 +141,7 @@ def discover_captures(
 		move: bool = False,
 		write: bool = False,
 		mutated: bool = False,
+		matched: bool = False,
 	) -> None:
 		if root is None or root in lambda_local_ids:
 			return
@@ -136,6 +160,7 @@ def discover_captures(
 		entry.move = entry.move or move
 		entry.write = entry.write or write
 		entry.mutated = entry.mutated or mutated
+		entry.matched = entry.matched or matched
 
 	def _flatten_field_chain(expr: H.HExpr) -> tuple[H.BindingId | None, list[str], str | None] | None:
 		# HPlaceExpr (canonical place)
@@ -211,6 +236,10 @@ def discover_captures(
 			for arg in e.args:
 				_walk_expr(arg)
 			return
+		if isinstance(e, H.HMatchExpr):
+			scrutinee = e.scrutinee.base if isinstance(e.scrutinee, H.HPlaceExpr) and not e.scrutinee.projections else e.scrutinee
+			if isinstance(scrutinee, H.HVar):
+				_add_usage(scrutinee.binding_id, [], getattr(e.scrutinee, "loc", Span()), root_name=scrutinee.name, read=True, matched=True)
 		if isinstance(e, H.HVar):
 			_add_usage(e.binding_id, [], getattr(e, "span", Span()), root_name=e.name, read=True)
 			return
@@ -500,7 +529,7 @@ def discover_captures(
 					span=use.span,
 				)
 			)
-		if use.move:
+		if use.move or (use.matched and match_consumes is not None and match_consumes(key)):
 			kind = C.HCaptureKind.MOVE
 		elif use.borrow_mut or use.write:
 			kind = C.HCaptureKind.REF_MUT

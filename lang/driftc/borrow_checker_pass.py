@@ -17,17 +17,21 @@ Scope:
 - A block nested in an expression (match arm, `try` expression arm, unsafe
   expression) is checked as a flow of its own (`_run_flow`) whose exits join the
   state of the enclosing block.
+- A lambda is opaque in the function that builds it: only its capture moves and
+  loans apply there. Its body is checked by a checker of its own, built with
+  `lambda_captures`, in which the captures are initialised places of the kind
+  they were captured with.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
-from typing import Callable, Dict, List, Mapping, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from lang.driftc import stage1 as H
 from lang.driftc.stage1 import closures as C
-from lang.driftc.stage1.capture_discovery import discover_captures
+from lang.driftc.stage1.capture_discovery import discover_captures, match_consumes_capture
 from lang.driftc.stage1.node_ids import default_should_descend, iter_hir_walk
 from lang.driftc.borrow_checker import (
 	EscapeLevel,
@@ -226,6 +230,8 @@ class BorrowChecker:
 	_catch_binders_by_block: Dict[int, Tuple[str, Optional[int]]] = field(init=False, default_factory=dict, repr=False)
 	local_const_binding_ids: Set[int] = field(default_factory=set)
 	copy_type_params: frozenset[TypeId] = frozenset()  # Type parameters that the function requires to be Copy.
+	# When the checked block is the body of a lambda: its captures, with the binding ids the body uses for their roots.
+	lambda_captures: Tuple[C.HCapture, ...] = ()
 	_may_hold_ref_cache: Dict[TypeId, bool] = field(init=False, default_factory=dict, repr=False)
 
 	def __post_init__(self) -> None:
@@ -642,7 +648,7 @@ class BorrowChecker:
 		"""Conservative syntactic check: is place provably alive across a call at stmt_index?
 
 		Returns True if:
-		- place is a function parameter (always live for the function's duration), OR
+		- place is a function parameter, or in a lambda body a capture (always live for the function's duration), OR
 		- place was let-bound or assigned to before stmt_index in block_stmts.
 
 		HAssign to a local (no projections) counts as a definition: if the local is assigned
@@ -654,7 +660,7 @@ class BorrowChecker:
 		this check but provably safe at a deeper analysis level are documented as known false
 		positives; do not relax without a design change.
 		"""
-		if place.base.kind is PlaceKind.PARAM:
+		if place.base.kind in (PlaceKind.PARAM, PlaceKind.CAPTURE):
 			return True
 		local_id = place.base.local_id
 		for i, stmt in enumerate(block_stmts):
@@ -768,7 +774,8 @@ class BorrowChecker:
 	def _check_lambda_captures(self, lam: H.HLambda) -> None:
 		if not lam.captures:
 			resolver = self._is_copy_projected_field if self.binding_types is not None else None
-			result = discover_captures(lam, is_copy_projected_field=resolver)
+			match_consumes = match_consumes_capture(self.binding_types, self.type_table) if self.binding_types is not None else None
+			result = discover_captures(lam, is_copy_projected_field=resolver, match_consumes=match_consumes)
 			lam.captures = result.captures
 			for d in result.diagnostics:
 				self.diagnostics.append(d)
@@ -799,6 +806,7 @@ class BorrowChecker:
 		signatures_by_id: Optional[Mapping[FunctionId, FnSignature]] = None,
 		enable_auto_borrow: bool = True,
 		semantic_world: Optional[Any] = None,
+		lambda_captures: Sequence[C.HCapture] = (),
 	) -> "BorrowChecker":
 		"""
 		Build a BorrowChecker from a TypedFn (binding-aware).
@@ -806,6 +814,9 @@ class BorrowChecker:
 		TypedFn is expected to expose:
 		  - binding_types: mapping binding_id -> TypeId
 		  - binding_names: mapping binding_id -> name
+
+		`lambda_captures` is given when the function is the body of a lambda that was type-checked as a function of its
+		own: the captures of that lambda, whose roots are the `PlaceKind.CAPTURE` bindings of the body.
 		"""
 		# Preserve binding identity kind (param vs local). This matters for:
 		# - future ABI/calling convention decisions,
@@ -860,6 +871,7 @@ class BorrowChecker:
 			enable_auto_borrow=enable_auto_borrow,
 			local_const_binding_ids=local_const_bids,
 			copy_type_params=getattr(typed_fn, "copy_type_params", frozenset()),
+			lambda_captures=tuple(lambda_captures),
 		)
 
 	def _is_copy(self, ty: Optional[TypeId]) -> bool:
@@ -1115,6 +1127,8 @@ class BorrowChecker:
 		if curr is PlaceState.MOVED:
 			self._diagnostic(f"use after move of '{place.base.name}'", span, code="E_USE_AFTER_MOVE")
 			return
+		if self._reject_move_of_borrowed_capture(place, span):
+			return
 		for loan in self._conflicting_loans(state, place):
 			self._diagnostic(f"cannot move '{place.base.name}' while borrowed", span)
 			self._emit_loan_notes(loan, self._current_block_id)
@@ -1128,11 +1142,26 @@ class BorrowChecker:
 		if curr is PlaceState.MOVED:
 			self._diagnostic(f"use after move of '{place.base.name}'", span, code="E_USE_AFTER_MOVE")
 			return
+		if self._reject_move_of_borrowed_capture(place, span):
+			return
 		for loan in self._conflicting_loans(state, place):
 			self._diagnostic(f"cannot move '{place.base.name}' while borrowed", span)
 			self._emit_loan_notes(loan, self._current_block_id)
 			return
 		self._set_state(state, place, PlaceState.MOVED)
+
+	def _reject_move_of_borrowed_capture(self, place: Place, span: Span | None) -> bool:
+		"""In a lambda body: report a move out of a place that the lambda captured `&` or `&mut`.  True when reported."""
+		for cap in self.lambda_captures:
+			if cap.kind not in (C.HCaptureKind.REF, C.HCaptureKind.REF_MUT):
+				continue
+			captured = self._place_from_capture_key(cap.key)
+			if captured is None or not self._places_overlap(place, captured):
+				continue
+			self._diagnostic(f"cannot move '{place.base.name}': the closure captures it by reference", span, code="E_MOVE_OF_BORROWED_CAPTURE")
+			self._note("captured here", cap.span)
+			return True
+		return False
 
 	def _conflicting_loans(self, state: _FlowState, place: Place) -> List[Loan]:
 		"""The active loans that a use of `place` can conflict with."""
@@ -2172,6 +2201,8 @@ class BorrowChecker:
 				self._consume_place_value(state, place, consuming=consume, span=getattr(expr, "loc", Span()))
 			return
 		if isinstance(expr, H.HLambda):
+			# Only what building the lambda does to this function: the body is type-checked as a function of its own
+			# when it is lowered, and checked there (`from_typed_fn(.., lambda_captures=..)`).
 			self._apply_lambda_capture_moves(state, expr)
 			return
 		if isinstance(expr, H.HBorrow):
@@ -3004,11 +3035,17 @@ class BorrowChecker:
 		self._result_loans.clear()
 		self._capture_diagnostics.clear()
 		self._next_block_id = 0
-		# Parameters are initialized at function entry.
+		# Parameters are initialized at function entry, and so is what a lambda body captured.
 		entry_state = _FlowState()
 		for base in self.fn_types.keys():
-			if base.kind is PlaceKind.PARAM or base.name == "self":
+			if base.kind in (PlaceKind.PARAM, PlaceKind.CAPTURE) or base.name == "self":
 				entry_state.place_states[Place(base)] = PlaceState.VALID
+		for cap in self.lambda_captures:
+			# A place captured `&` stays borrowed by the enclosing function for the whole body: the body may read and
+			# borrow it `&`, not write, move or borrow it `&mut`.
+			place = self._place_from_capture_key(cap.key) if cap.kind is C.HCaptureKind.REF else None
+			if place is not None:
+				entry_state.loans.add(Loan(place=place, kind=LoanKind.SHARED, origin_span=cap.span))
 		self._run_flow(block, entry_state, {_EXIT_NEXT: set()}, nested=False)
 		return self.diagnostics
 

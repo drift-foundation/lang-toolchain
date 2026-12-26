@@ -75,7 +75,7 @@ from lang.driftc.core.types_core import (
 )
 from lang.driftc.core.type_resolve_common import resolve_opaque_type
 from lang.driftc.core.generic_type_expr import GenericTypeExpr
-from lang.driftc.stage1.capture_discovery import discover_captures
+from lang.driftc.stage1.capture_discovery import discover_captures, match_consumes_capture
 from lang.driftc.stage1.closures import sort_captures
 from lang.driftc.call_contract import call_contract_issues, repair_named_hcall_callinfo
 from . import mir_nodes as M
@@ -5494,7 +5494,7 @@ class HIRToMIR:
 				explicit_list.append(C.HCapture(kind=kind, key=C.HCaptureKey(root_local=cap.binding_id, proj=()), span=cap.span))
 			lam.captures = explicit_list
 		elif not lam.captures:
-			discover_captures(lam)
+			discover_captures(lam, match_consumes=match_consumes_capture(self._binding_types, self._type_table))
 		if lam.captures:
 			# Ensure deterministic capture ordering for env layout and slots.
 			lam.captures = sort_captures(lam.captures)
@@ -5773,7 +5773,7 @@ class HIRToMIR:
 				explicit_list.append(C.HCapture(kind=kind, key=C.HCaptureKey(root_local=cap.binding_id, proj=()), span=cap.span))
 			lam.captures = explicit_list
 		elif not lam.captures:
-			discover_captures(lam)
+			discover_captures(lam, match_consumes=match_consumes_capture(self._binding_types, self._type_table))
 		if lam.captures:
 			lam.captures = sort_captures(lam.captures)
 		# B4: borrowed captures in callback env are allowed — the borrow checker

@@ -1,0 +1,11 @@
+module main;
+
+// A lambda body is borrow-checked like the body of a named function: `xs` is overwritten while `r` points into it.
+pub fn main() nothrow -> Int {
+	return (| | nothrow => {
+		var xs: Array<Int> = [41, 2, 3];
+		val r = &xs[0];
+		xs = [7];
+		return *r + 1;
+	})();
+}

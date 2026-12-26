@@ -128,7 +128,7 @@ from lang.driftc import stage1 as H
 from lang.driftc.stage1 import assign_callsite_ids, assign_node_ids
 from lang.driftc.stage1 import normalize_hir
 from lang.driftc.stage1 import closures as C
-from lang.driftc.stage1.capture_discovery import discover_captures
+from lang.driftc.stage1.capture_discovery import discover_captures, match_consumes_capture
 from lang.driftc.stage1.closures import sort_captures
 from lang.driftc.stage1.call_info import CallInfo, CallSig, CallTarget, CallTargetKind, IntrinsicKind
 from lang.driftc.call_contract import intrinsic_call_issues
@@ -6497,6 +6497,37 @@ def compile_stubbed_funcs(
 	if _timing_enabled:
 		import time as _timing_time
 		hidden_lambda_start = _timing_time.perf_counter()
+	_lambda_borrow_diags_seen: set[tuple] = set()
+	def _borrow_check_lambda_body(typed_fn, captures) -> bool:
+		"""Borrow-check a lambda body that was type-checked as a function of its own; False when it has errors.
+
+		The enclosing function's check treats the lambda as opaque (it applies the capture moves and loans only), so this
+		is the one check of the body.  It runs on the body that is lowered next.  `captures` are the lambda's captures
+		with the binding ids the body uses for their roots."""
+		bc = BorrowChecker.from_typed_fn(
+			typed_fn,
+			type_table=shared_type_table,
+			signatures_by_id=(_nonretaining_sigs if _nonretaining_sigs is not None else signatures_by_id),
+			enable_auto_borrow=True,
+			semantic_world=semantic_world,
+			lambda_captures=captures,
+		)
+		found = bc.check_block(typed_fn.body)
+		_assert_all_phased(found, context="borrowcheck")
+		# A lambda in a generic function is checked once per instantiation: report an error, with its notes, once.
+		groups: list[list[Diagnostic]] = []
+		for d in found:
+			if d.severity == "note" and groups:
+				groups[-1].append(d)
+			else:
+				groups.append([d])
+		for group in groups:
+			key = tuple((d.severity, d.code, d.message, d.span.file, d.span.line, d.span.column) for d in group)
+			if key not in _lambda_borrow_diags_seen:
+				_lambda_borrow_diags_seen.add(key)
+				type_diags.extend(group)
+		return not any(d.severity == "error" for d in found)
+
 	def _drain_hidden_lambda_specs():
 		# Re-enterable: the captureless-lambda drain's quiescence step calls
 		# this again for hidden specs harvested from ITS lowering (an IIFE
@@ -6512,7 +6543,7 @@ def compile_stubbed_funcs(
 			lam = copy.deepcopy(spec.lambda_expr)
 			capture_name_to_id: dict[str, int] = {}
 			if not getattr(lam, "captures", None):
-				discovery = discover_captures(lam)
+				discovery = discover_captures(lam, match_consumes=match_consumes_capture(origin_typed.binding_types, shared_type_table) if origin_typed is not None else None)
 				lam.captures = discovery.captures
 			if not lam.captures and getattr(lam, "explicit_captures", None):
 				# Capture-mode keywords map 1-to-1 onto HCaptureKind.  No
@@ -7401,6 +7432,11 @@ def compile_stubbed_funcs(
 				if any(d.severity == "error" for d in _nested_lam_res.diagnostics):
 					type_diags.extend(_nested_lam_res.diagnostics)
 					continue
+			# An implicit capture has the span of its first use, which a bare name does not carry: point at the lambda then.
+			_lam_loc = getattr(spec.lambda_expr, "loc", None)
+			_body_captures = [cap if cap.span.line is not None or not isinstance(_lam_loc, Span) else C.HCapture(kind=cap.kind, key=cap.key, span=_lam_loc) for cap in lam.captures or []]
+			if not _borrow_check_lambda_body(hidden_typed_fn, _body_captures):
+				continue
 			hidden_ret_type = spec.return_type_id
 			if shared_type_table is not None:
 				try:
@@ -7957,6 +7993,8 @@ def compile_stubbed_funcs(
 			_queue_instantiations(spec.fn_id, lambda_typed_fn)
 			_rewrite_call_targets(lambda_typed_fn, lambda_body)
 			type_diags.extend(_typevar_callinfo_diags(lambda_typed_fn, shared_type_table))
+			if not _borrow_check_lambda_body(lambda_typed_fn, []):
+				continue
 			call_info_map = getattr(lambda_typed_fn, "call_info_by_callsite_id", None)
 			lambda_call_info: dict[int, CallInfo] | None = dict(call_info_map) if isinstance(call_info_map, dict) else None
 			# The checked spec return type is authoritative (parity with the
@@ -14154,6 +14192,9 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 			entry_name=entry_name,
 			allow_unsafe=bool(getattr(args, "allow_unsafe", False)),
 			pass1_state=_p1_state,
+			# The escape levels of parameters are recorded in the world only; without it the checks of lambda bodies
+			# during lowering would take every callback parameter for one that keeps its argument.
+			semantic_world=semantic_world,
 		)
 		_assert_all_phased(checked_src.diagnostics, context="typecheck")
 		ssa_src = ssa_src or {}

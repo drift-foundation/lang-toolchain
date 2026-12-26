@@ -11,7 +11,7 @@ from lang.driftc.core.types_core import TypeKind, TypeTable
 from lang.driftc.method_registry import CallableDecl
 from lang.driftc.method_resolver import MethodResolution
 from lang.driftc.stage1 import hir_nodes as H
-from lang.driftc.stage1.capture_discovery import discover_captures
+from lang.driftc.stage1.capture_discovery import discover_captures, match_consumes_capture
 
 
 @dataclass
@@ -174,6 +174,8 @@ def analyze_non_retaining_params(
 		binding_to_index = {bid: idx for idx, bid in enumerate(param_bindings)}
 		usages = [_ParamUsage() for _ in range(param_count)]
 		call_resolutions = getattr(typed_fn, "call_resolutions", None) or {}
+		_fn_binding_types = getattr(typed_fn, "binding_types", None)
+		match_consumes = match_consumes_capture(_fn_binding_types, type_table) if _fn_binding_types is not None and type_table is not None else None
 
 		eligible: set[int] = set()
 		for idx in range(param_count):
@@ -236,7 +238,7 @@ def analyze_non_retaining_params(
 				# corrupt the already-extracted hidden-lambda env contract
 				# (surfaced as an SSA return-type contract failure on the
 				# hidden fn). Discover only when captures were never set.
-				caps = expr.captures or discover_captures(expr).captures
+				caps = expr.captures or discover_captures(expr, match_consumes=match_consumes).captures
 				for cap in caps or []:
 					idx = binding_to_index.get(int(cap.key.root_local))
 					if idx is not None:
