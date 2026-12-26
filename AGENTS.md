@@ -183,6 +183,7 @@ Review findings are tracked as dedicated subfolders under `work/`, one per findi
 - Baton workers run only the declared gate and the specific test files or ids they need. They do not run the full suite, whole-directory sweeps, or the memcheck/valgrind and ASAN/UBSAN lanes; they write such tests when the brief asks and list the exact commands in the handoff, and Slawomir runs them.
 - Baton workers build test artifacts and e2e fixtures under `$TMPDIR`, never inside the checkout: Baton counts every file in the checkout, git-ignored ones included, against its size ceiling. `tools/baton/verify.sh` sets `DRIFT_TMP_ROOT="$TMPDIR/drift-tmp"` for the gate; any other test run sets it the same way.
 - The `work/` rules above still apply: nothing in the tree references the folder, and it is deleted once the work is closed.
+- A Job's `doc/history.md` entry is its own `###` section in the current release's entry. Do not edit the release heading line (`## <date> (<version>: ...)`): Jobs built in parallel would all change that one line, and Baton cannot prove the merge. Slawomir updates the heading at release.
 
 ## Refactor triggers (registry of opportunistic uplifts)
 
