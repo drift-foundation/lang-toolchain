@@ -63,9 +63,11 @@ BUILD_ROOT = ROOT / "build" / "tests" / "ownership_matrix_pkgb"
 # binaries inheriting os.environ (std.env.drift_tmp_path) never fall
 # back to bare /tmp. An explicit $DRIFT_TMP_ROOT wins. Same fix shape
 # as runner.py; review finding 2026-07-08.
-from lang.test_support.drift_tmp import session_root as _drift_session_root
+from lang.test_support.drift_tmp import begin_session as _drift_begin_session
 from tools.pytest_jobs import recommended_workers
-_drift_root = _drift_session_root(base=ROOT / "build" / "tmp")
+# main() starts the session and reports its outcome (drift_tmp.TmpSession).
+_drift_session = _drift_begin_session(base=ROOT / "build" / "tmp")
+_drift_root = _drift_session.root
 # TMPDIR too: DRIFT_TMP_ROOT covers std.env.drift_tmp_path() in compiled
 # Drift binaries, but clang and child-Python tempfile users honor TMPDIR
 # (conftest sets both; direct justfile invocations bypass conftest).
@@ -465,6 +467,7 @@ def main(argv: list[str] | None = None) -> int:
 	ap.add_argument("-j", "--jobs", type=str, default="auto",
 		help="Parallel workers (N or 'auto'; auto honors DRIFT_TEST_JOBS)")
 	args = ap.parse_args(argv)
+	_drift_session.start()
 
 	selected = [CASE_ROOT / name for name in args.cases] if args.cases else sorted(
 		d for d in CASE_ROOT.iterdir()
@@ -473,6 +476,7 @@ def main(argv: list[str] | None = None) -> int:
 	selected = [d for d in selected if d.exists() and (d / "main.drift").exists()]
 	if not selected:
 		print("[pkgb] no cases found", file=sys.stderr)
+		_drift_session.finish(clean=True)
 		return 0
 
 	from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -600,6 +604,7 @@ def main(argv: list[str] | None = None) -> int:
 		elapsed = time.monotonic() - start
 		print(f"\n[pkgb] {len(results)} cases ({len(results) - len(failed)} ok, {len(failed)} failed) in {elapsed:.1f}s (stdlib: {fixture_elapsed:.1f}s)", file=sys.stderr)
 
+	_drift_session.finish(clean=not failed)
 	return 1 if failed else 0
 
 

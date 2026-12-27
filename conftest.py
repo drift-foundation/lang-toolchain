@@ -28,7 +28,9 @@ import sys
 import tempfile
 from pathlib import Path
 
-from lang.test_support.drift_tmp import session_root as _drift_session_root
+import pytest
+
+from lang.test_support.drift_tmp import begin_session as _drift_begin_session
 
 # ── Janitor-safe scratch root ─────────────────────────────────────────
 #
@@ -50,7 +52,14 @@ from lang.test_support.drift_tmp import session_root as _drift_session_root
 # mid-`ir_path.write_text`. When $DRIFT_TMP_ROOT is unset, default the
 # session dir under repo-local `build/tmp/` (gitignored, same janitor
 # `session-*` layout). An explicit $DRIFT_TMP_ROOT still wins.
-_DRIFT_TMP_ROOT = _drift_session_root(base=Path(__file__).resolve().parent / "build" / "tmp")
+#
+# LIFECYCLE (rules in drift_tmp.TmpSession): the root is deleted at exit
+# after a clean run, kept and named otherwise. The process that owns the
+# outcome (plain pytest, or the xdist controller) starts the session in
+# pytest_configure and records the outcome in pytest_cmdline_main;
+# xdist workers inherit the root and decide nothing.
+_DRIFT_SESSION = _drift_begin_session(base=Path(__file__).resolve().parent / "build" / "tmp")
+_DRIFT_TMP_ROOT = _DRIFT_SESSION.root
 _PYTEST_TMP = _DRIFT_TMP_ROOT / "pytest"
 _PYTEST_TMP.mkdir(parents=True, exist_ok=True)
 os.environ.setdefault("PYTEST_DEBUG_TEMPROOT", str(_PYTEST_TMP))
@@ -203,6 +212,7 @@ def pytest_configure(config):
 	if hasattr(config, "workerinput"):
 		# xdist worker — controller already printed the banner.
 		return
+	_DRIFT_SESSION.start()
 	lane = _active_lane()
 	drift_debug = "1" if _env_true("DRIFT_DEBUG") else "(unset)"
 	cdbg = os.environ.get("DRIFT_COMPILER_DEBUG", "(unset)")
@@ -243,6 +253,12 @@ def pytest_sessionfinish(session, exitstatus):
 	"""
 	if hasattr(session.config, "workerinput"):
 		return
+	if session.config.option.basetemp is None:
+		# In a caller-supplied root, pytest's numbered dir is this session's.
+		# Registered here because pytest drops the factory at unconfigure.
+		basetemp = getattr(getattr(session.config, "_tmp_path_factory", None), "_basetemp", None)
+		if basetemp is not None:
+			_DRIFT_SESSION.own(basetemp)
 	if os.environ.get("DRIFT_LANE_AUDIT", "1") == "0":
 		print("[drift-lane-audit] skipped (DRIFT_LANE_AUDIT=0)", file=sys.stderr, flush=True)
 		return
@@ -290,3 +306,18 @@ def pytest_sessionfinish(session, exitstatus):
 		# test path bypassed the active lane selector — exactly the kind of
 		# bug the dual-runtime workstream needs to catch.
 		session.exitstatus = max(session.exitstatus, 1)
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_cmdline_main(config):
+	"""Record the final outcome for the session temp root.
+
+	Wraps the whole command, so the run is clean only if nothing failed up
+	to and including pytest_unconfigure and the config.add_cleanup
+	callbacks, which pytest runs after pytest_sessionfinish.  If anything
+	raises, no outcome is recorded and the root is kept.
+	"""
+	result = yield
+	if not hasattr(config, "workerinput"):
+		_DRIFT_SESSION.finish(clean=result == 0)
+	return result

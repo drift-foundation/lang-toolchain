@@ -54,6 +54,43 @@ this should drop the export, so that every caller uses the same default.  One th
 Tests: `tools/test_flocker_default_dir.py` (the default ignores `TMPDIR`; a `-j 1`
 slot held by a caller with one `TMPDIR` blocks a caller with another).
 
+### A test session deletes its temp root after a clean run
+
+**Test tooling.**  Every pytest run and every run of the standalone e2e
+runners (`runner.py`, `pkg_consumer_runner.py`, `pex_e2e_runner.py`,
+`pkgb_runner.py`) creates `build/tmp/session-<pid>-<stamp>`, and nothing
+deleted it: 457 of them held 167 GiB on one host.
+
+Now a session whose tests all passed deletes the root it created when the
+process exits.  A session with a failure, an error or an interruption
+(Ctrl-C, SIGTERM or SIGHUP, a crash) keeps it and prints
+`[drift-tmp] session temp root kept: <path>` to stderr last; only SIGKILL
+and a crash of the interpreter itself leave no message.  A pytest run that
+exits non-zero for any reason, "no tests collected" included, keeps it.
+`DRIFT_KEEP_TMP=1` keeps it after a clean run.  Under xdist the
+controller's final exit status decides; a runner decides from its failed
+cases, also where it exits 0 without `--blocking`.
+
+A session that creates its root first deletes the `session-<pid>-<stamp>`
+directories in the same `build/tmp` that are older than 7 days, counted
+from the later of the start time in the name and the directory's mtime,
+unless a process with that pid exists.  This applies to every leftover,
+including roots kept with `DRIFT_KEEP_TMP=1` and those from before this
+change: copy out anything worth keeping longer.
+
+A session's root is always a newly made directory: if the name is taken,
+the next free stamp is used, so a run never deletes a directory it did not
+create.
+
+A root given through `DRIFT_TMP_ROOT` belongs to the caller and is never
+deleted.  After a clean pytest run only that run's own
+`pytest/pytest-of-<user>/pytest-<n>` tree inside it is, and old sessions
+are not looked at.
+
+One implementation, `TmpSession` in `lang/test_support/drift_tmp.py`; none
+of that code ships in the deployed toolchain.  Tests:
+`lang/test_support/tests/test_tmp_session_cleanup.py`.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

@@ -38,9 +38,11 @@ STDLIB_DIR = ROOT / "stdlib"
 # binaries inheriting os.environ (std.env.drift_tmp_path) never fall
 # back to bare /tmp. An explicit $DRIFT_TMP_ROOT wins. Same fix shape
 # as runner.py; review finding 2026-07-08.
-from lang.test_support.drift_tmp import session_root as _drift_session_root
+from lang.test_support.drift_tmp import begin_session as _drift_begin_session
 from tools.pytest_jobs import recommended_workers
-_drift_root = _drift_session_root(base=ROOT / "build" / "tmp")
+# main() starts the session and reports its outcome (drift_tmp.TmpSession).
+_drift_session = _drift_begin_session(base=ROOT / "build" / "tmp")
+_drift_root = _drift_session.root
 # TMPDIR too: DRIFT_TMP_ROOT covers std.env.drift_tmp_path() in compiled
 # Drift binaries, but clang and child-Python tempfile users honor TMPDIR
 # (conftest sets both; direct justfile invocations bypass conftest).
@@ -538,6 +540,7 @@ def main(argv: Iterable[str] | None = None) -> int:
 	ap.add_argument("--summarize", action="store_true", help="Print summary at end")
 	ap.add_argument("--blocking", action="store_true", help="Exit non-zero on any failure")
 	args = ap.parse_args(argv)
+	_drift_session.start()
 	jobs = _resolve_jobs(str(args.jobs))
 
 	driftc_bin = str(Path(args.driftc).resolve())
@@ -648,6 +651,8 @@ def main(argv: Iterable[str] | None = None) -> int:
 		print(f"Tests: {total} ({passed} passed, {skipped} skipped, {len(failures)} failed)", file=sys.stderr)
 		print(f"Elapsed: {elapsed:.2f} seconds", file=sys.stderr)
 
+	# From the failures, not the exit code: without --blocking it is 0 anyway.
+	_drift_session.finish(clean=not failures)
 	if args.blocking and failures:
 		return 1
 	return 0

@@ -45,9 +45,11 @@ BUILD_ROOT_DEFAULT = ROOT / "build" / "tests" / "pkg_consumer"
 # binaries inheriting os.environ (std.env.drift_tmp_path) never fall
 # back to bare /tmp. An explicit $DRIFT_TMP_ROOT wins. Same fix shape
 # as runner.py; review finding 2026-07-08.
-from lang.test_support.drift_tmp import session_root as _drift_session_root
+from lang.test_support.drift_tmp import begin_session as _drift_begin_session
 from tools.pytest_jobs import recommended_workers
-_drift_root = _drift_session_root(base=ROOT / "build" / "tmp")
+# main() starts the session and reports its outcome (drift_tmp.TmpSession).
+_drift_session = _drift_begin_session(base=ROOT / "build" / "tmp")
+_drift_root = _drift_session.root
 # TMPDIR too: DRIFT_TMP_ROOT covers std.env.drift_tmp_path() in compiled
 # Drift binaries, but clang and child-Python tempfile users honor TMPDIR
 # (conftest sets both; direct justfile invocations bypass conftest).
@@ -587,6 +589,7 @@ def main(argv: Iterable[str] | None = None) -> int:
 	ap.add_argument("--summarize", action="store_true", help="Print summary with counts and timing")
 	ap.add_argument("--debug", action="store_true", help="Verbose failure output")
 	args = ap.parse_args(argv)
+	_drift_session.start()
 
 	start_time = time.monotonic() if args.summarize else None
 
@@ -635,6 +638,7 @@ def main(argv: Iterable[str] | None = None) -> int:
 
 	if not case_dirs:
 		print("[pkg-consumer] no matching cases found", file=sys.stderr)
+		_drift_session.finish(clean=True)
 		return 0
 
 	print(f"[pkg-consumer] {len(case_dirs)} cases selected", file=sys.stderr)
@@ -740,6 +744,8 @@ def main(argv: Iterable[str] | None = None) -> int:
 		print(f"Tests: {len(results)} ({len(passed)} passed, {len(skipped)} skipped, {len(failures)} failed)", file=sys.stderr)
 		print(f"Elapsed: {elapsed:.2f}s (fixture: {fixture_elapsed:.1f}s)", file=sys.stderr)
 
+	# From the failures, not the exit code: without --blocking it is 0 anyway.
+	_drift_session.finish(clean=not failures)
 	if args.blocking and failures:
 		return 1
 	return 0

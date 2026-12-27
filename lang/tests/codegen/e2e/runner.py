@@ -39,7 +39,7 @@ from lang.driftc.parser import (
 	stdlib_root,
 )
 from lang.codegen.llvm.test_utils import sanitizer_timeout, valgrind_cmd
-from lang.test_support.drift_tmp import session_root as _drift_session_root
+from lang.test_support.drift_tmp import begin_session as _drift_begin_session
 from tools.pytest_jobs import recommended_workers
 
 # Bootstrap DRIFT_TMP_ROOT for direct-invocation runs.  When this runner
@@ -49,13 +49,15 @@ from tools.pytest_jobs import recommended_workers
 # conftest, so the env var is unset — and the compiled Drift binary's
 # `env.drift_tmp_path()` falls back to bare `/tmp/<name>`, polluting  ## drift-tmp-root-audit: allow docs repro-path reference
 # the tmpfs root outside the janitor-sweepable namespace.  Calling
-# session_root() here writes the session dir into os.environ, so every
+# begin_session() here writes the session dir into os.environ, so every
 # subprocess.run(..., env=os.environ.copy()) below inherits it and the
 # test binary takes the proper-namespace branch in env.drift_tmp_path.
 # As a repo gate entrypoint, this runner roots the session under
 # disk-backed `<repo>/build/tmp/` (tmpfs-exhaustion guard), same
 # janitor-safe `session-*` layout; an explicit $DRIFT_TMP_ROOT wins.
-_drift_root = _drift_session_root(base=Path(__file__).resolve().parents[4] / "build" / "tmp")
+# main() starts the session and reports its outcome (drift_tmp.TmpSession).
+_drift_session = _drift_begin_session(base=Path(__file__).resolve().parents[4] / "build" / "tmp")
+_drift_root = _drift_session.root
 # TMPDIR too: DRIFT_TMP_ROOT covers std.env.drift_tmp_path() in compiled
 # Drift binaries, but clang and child-Python tempfile users honor TMPDIR
 # (conftest sets both; direct justfile invocations bypass conftest).
@@ -1045,6 +1047,7 @@ def main(argv: Iterable[str] | None = None) -> int:
 		help="Remove the effective build root directory at the end of the run",
 	)
 	args = ap.parse_args(argv)
+	_drift_session.start()
 	preflight_err = _preflight_runtime_mode_error()
 	if preflight_err is not None:
 		print(f"[codegen e2e] preflight: {preflight_err}", file=sys.stderr)
@@ -1189,6 +1192,7 @@ def main(argv: Iterable[str] | None = None) -> int:
 			shutil.rmtree(BUILD_ROOT)
 		except FileNotFoundError:
 			pass
+	_drift_session.finish(clean=not failures)
 	return exit_code
 
 
