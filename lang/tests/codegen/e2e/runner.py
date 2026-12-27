@@ -40,6 +40,7 @@ from lang.driftc.parser import (
 )
 from lang.codegen.llvm.test_utils import sanitizer_timeout, valgrind_cmd
 from lang.test_support.drift_tmp import session_root as _drift_session_root
+from tools.pytest_jobs import recommended_workers
 
 # Bootstrap DRIFT_TMP_ROOT for direct-invocation runs.  When this runner
 # is launched via pytest, the root `conftest.py` already initialized
@@ -157,32 +158,6 @@ def _drift_debug_diags_enabled() -> bool:
 	if isinstance(cfg, dict):
 		return bool(cfg.get("diags") or cfg.get("e2e_diags"))
 	return False
-
-
-def _physical_cpu_count_linux() -> int | None:
-	cpuinfo = Path("/proc/cpuinfo")
-	if not cpuinfo.exists():
-		return None
-	blocks = [b for b in cpuinfo.read_text(encoding="utf-8", errors="ignore").split("\n\n") if b.strip()]
-	cores: set[tuple[str, str]] = set()
-	for block in blocks:
-		physical_id: str | None = None
-		core_id: str | None = None
-		for line in block.splitlines():
-			if ":" not in line:
-				continue
-			k, v = line.split(":", 1)
-			key = k.strip().lower()
-			val = v.strip()
-			if key == "physical id":
-				physical_id = val
-			elif key == "core id":
-				core_id = val
-		if physical_id is not None and core_id is not None:
-			cores.add((physical_id, core_id))
-	if cores:
-		return len(cores)
-	return None
 
 
 def _preflight_runtime_mode_error() -> str | None:
@@ -1127,32 +1102,7 @@ def main(argv: Iterable[str] | None = None) -> int:
 	failures: list[tuple[Path, str]] = []
 	skipped: set[str] = set()
 	if args.jobs == "auto":
-		# Override order: DRIFT_TEST_JOBS env var first (the unified
-		# test-parallelism knob), then physical CPU count, then
-		# os.cpu_count // 2 fallback. The CLI flag, when not "auto",
-		# always wins below.
-		env_jobs = os.environ.get("DRIFT_TEST_JOBS", "").strip()
-		if env_jobs:
-			try:
-				_n = int(env_jobs)
-				if _n > 0:
-					jobs = _n
-				else:
-					raise ValueError
-			except ValueError:
-				physical = _physical_cpu_count_linux()
-				if physical is not None and physical > 0:
-					jobs = max(1, physical)
-				else:
-					cpu_count = os.cpu_count() or 1
-					jobs = max(1, cpu_count // 2)
-		else:
-			physical = _physical_cpu_count_linux()
-			if physical is not None and physical > 0:
-				jobs = max(1, physical)
-			else:
-				cpu_count = os.cpu_count() or 1
-				jobs = max(1, cpu_count // 2)
+		jobs = recommended_workers()
 	else:
 		try:
 			jobs = int(args.jobs)

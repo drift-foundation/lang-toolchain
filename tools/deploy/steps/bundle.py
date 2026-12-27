@@ -51,9 +51,10 @@ def install_flocker(repo_root: Path, dist: Path) -> None:
 DEV_TOOLS = (
 	("tools/drift_test_run.py", "drift_test_run.py"),
 	# Budget protocol that drift_test_run.py sibling-imports
-	# (DRIFT_TEST_JOBS / full physical cores).  Renamed with the drift_ prefix in the
-	# bundle; the runner imports `drift_pytest_jobs` first, falling back to the
-	# source-tree name `pytest_jobs`.  Both land in lib/tools/ together.
+	# (DRIFT_TEST_JOBS / physical cores capped by affinity mask and cgroup
+	# quota).  Renamed with the drift_ prefix in the bundle; the runner imports
+	# `drift_pytest_jobs` first, falling back to the source-tree name
+	# `pytest_jobs`.  Both land in lib/tools/ together.
 	("tools/pytest_jobs.py", "drift_pytest_jobs.py"),
 )
 

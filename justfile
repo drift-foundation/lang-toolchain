@@ -398,10 +398,9 @@ lang-codegen-test-pex:
 		> "${STAGING}/lib/compiler/lang/driftc/packages/core_trust_v1.json"
 	echo "[pex-e2e] running e2e suite through PEX artifact..."
 	rm -rf build/tests/pex_e2e
-	PEX_E2E_JOBS="${PEX_E2E_JOBS:-$(( $(nproc 2>/dev/null || echo 4) / 2 ))}"
 	PYTHONPATH=. ./.venv/bin/python3 lang/tests/codegen/e2e/pex_e2e_runner.py \
 		--driftc "${STAGING}/bin/driftc" --summarize --blocking \
-		-j "${PEX_E2E_JOBS}"
+		-j "${PEX_E2E_JOBS:-auto}"
 
 lang-gdb-test:
 	DRIFT_GDB_TEST=1 PYTHONPATH=. ./.venv/bin/python3 -m pytest -v -rsx lang/tests/gdb/test_gdb_runner.py

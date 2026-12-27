@@ -651,6 +651,26 @@ stays 23.  Pinned by `lang/tests/driver/test_lambda_borrowed_captures.py`,
 `lang/tests/stage1/test_lambda_capture_reborrow_discovery.py` and
 `lang/tests/memcheck/test_lambda_borrowed_captures.py`.
 
+### Test runners default to the CPUs they may use
+
+Every test runner took its default job count from the host's core count.  A container
+started with `docker --cpus 2` still sees all host cores, because that limit is a cgroup
+time quota, so the runners started 16 parallel compiles on 2 CPUs: timeouts, and a kill by
+the container's memory limit.  `taskset` was ignored in the same way.
+
+The default is now the smallest of the physical core count, the number of CPUs in the
+affinity mask, and the cgroup CPU quota (v2 `cpu.max` or v1 `cpu.cfs_quota_us`) rounded up;
+at least 1.  `DRIFT_TEST_JOBS` and an explicit `--jobs` / `-n` win as before.  On a host
+without such limits the number is unchanged.
+
+The rule is written once, in `tools/pytest_jobs.py`, shipped as
+`lib/tools/drift_pytest_jobs.py`.  The four e2e runners had their own copies; these and
+the "half the logical cores" fallbacks are gone.  `drift_test_run.py` now fails when its
+helper module is missing instead of guessing a number.  `just lang-codegen-test-pex`
+(was half the logical cores) and `tools/baton/verify.sh` (was a fixed 8) use the same
+default.  Memory is not considered: a lane that needs more than the container has still
+sets `DRIFT_TEST_JOBS`.  Pinned by `tools/baton/test_pytest_jobs.py`.
+
 ## 2026-12-23 (0.39.0: the toolchain moves to CPython 3.15; Python floor 3.15 enforced by `just venv`, `just deps-check` and the deploy)
 
 **Python.**  The toolchain is built, tested and deployed on CPython 3.15

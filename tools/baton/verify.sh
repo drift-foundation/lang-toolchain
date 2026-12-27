@@ -52,4 +52,7 @@ if ! command -v just >/dev/null 2>&1; then
 	exit 2
 fi
 just RUNTIME_LIBS_PYTHON="$python" runtime-libs
-PYTHONPATH=. exec "$python" -m pytest -n8 lang/tests/driver/test_deploy_pex_scie.py tools/deploy tools/baton "$@"
+# As many workers as this container may use CPUs (or DRIFT_TEST_JOBS).
+jobs=$("$python" tools/pytest_jobs.py)
+echo "verify.sh: $jobs pytest workers"
+PYTHONPATH=. exec "$python" -m pytest -n"$jobs" lang/tests/driver/test_deploy_pex_scie.py tools/deploy tools/baton "$@"

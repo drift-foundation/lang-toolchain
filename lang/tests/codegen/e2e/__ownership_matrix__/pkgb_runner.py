@@ -64,6 +64,7 @@ BUILD_ROOT = ROOT / "build" / "tests" / "ownership_matrix_pkgb"
 # back to bare /tmp. An explicit $DRIFT_TMP_ROOT wins. Same fix shape
 # as runner.py; review finding 2026-07-08.
 from lang.test_support.drift_tmp import session_root as _drift_session_root
+from tools.pytest_jobs import recommended_workers
 _drift_root = _drift_session_root(base=ROOT / "build" / "tmp")
 # TMPDIR too: DRIFT_TMP_ROOT covers std.env.drift_tmp_path() in compiled
 # Drift binaries, but clang and child-Python tempfile users honor TMPDIR
@@ -446,49 +447,15 @@ def _run_case(
 	return case_name, True, ""
 
 
-def _physical_cpu_count_linux() -> int | None:
-	cpuinfo = Path("/proc/cpuinfo")
-	if not cpuinfo.exists():
-		return None
-	cores: set[tuple[str, str]] = set()
-	for block in cpuinfo.read_text(encoding="utf-8", errors="ignore").split("\n\n"):
-		phys = core = None
-		for line in block.splitlines():
-			if ":" not in line:
-				continue
-			k, v = line.split(":", 1)
-			kk = k.strip().lower()
-			vv = v.strip()
-			if kk == "physical id":
-				phys = vv
-			elif kk == "core id":
-				core = vv
-		if phys is not None and core is not None:
-			cores.add((phys, core))
-	return len(cores) if cores else None
-
-
 def _resolve_jobs(jobs_arg: str) -> int:
-	"""Resolve `--jobs` arg.  `auto` picks from DRIFT_TEST_JOBS, then
-	physical-core count, then os.cpu_count()//2."""
+	"""Resolve `--jobs` arg.  `auto` uses the tools/pytest_jobs.py default."""
 	if jobs_arg != "auto":
 		try:
 			n = int(jobs_arg)
 		except ValueError:
 			raise SystemExit(f"[pkgb] invalid --jobs: {jobs_arg!r}")
 		return max(1, n)
-	env_jobs = os.environ.get("DRIFT_TEST_JOBS", "").strip()
-	if env_jobs:
-		try:
-			n = int(env_jobs)
-			if n > 0:
-				return n
-		except ValueError:
-			pass
-	phys = _physical_cpu_count_linux()
-	if phys is not None and phys > 0:
-		return max(1, phys)
-	return max(1, (os.cpu_count() or 1) // 2)
+	return recommended_workers()
 
 
 def main(argv: list[str] | None = None) -> int:

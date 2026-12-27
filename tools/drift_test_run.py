@@ -16,11 +16,11 @@ jobs concurrently (bounded by the flocker pool) and serial jobs one-at-a-time
 per named group.
 
 Concurrency budget (load-bearing): the parallel pool size N is sourced from the
-`pytest_jobs.py` protocol (`DRIFT_TEST_JOBS`, else full physical cores) — never
-hardcoded — and every job is wrapped in `flocker --key <pool> -j N`, so several
-concurrent runs/lanes on one host stay bounded by the *single* host-global
-flocker semaphore instead of multiplying past RAM.  See doc/test-run.md and
-doc/flocker.md.
+`pytest_jobs.py` protocol (`DRIFT_TEST_JOBS`, else the CPUs this process may use:
+physical cores, capped by affinity mask and cgroup quota) — never hardcoded —
+and every job is wrapped in `flocker --key <pool> -j N`, so several concurrent
+runs/lanes on one host stay bounded by the *single* host-global flocker semaphore
+instead of multiplying past RAM.  See doc/test-run.md and doc/flocker.md.
 
 Usage:
   tools/drift_test_run.py --plan PATH --work-dir DIR [options]
@@ -421,7 +421,8 @@ def main(argv: list[str] | None = None) -> int:
 	               help="Work dir for {work} substitution + job logs")
 	p.add_argument("--jobs", type=int, default=None,
 	               help="Parallel pool size N. Default: the pytest_jobs.py protocol "
-	                    "(DRIFT_TEST_JOBS, else full physical cores). Do not hardcode in plans.")
+	                    "(DRIFT_TEST_JOBS, else physical cores capped by the affinity mask "
+	                    "and the cgroup CPU quota). Do not hardcode in plans.")
 	p.add_argument("--driftc", type=str, default=None, help="Path to driftc ({driftc})")
 	p.add_argument("--drift", type=str, default=None, help="Path to drift ({drift})")
 	p.add_argument("--flocker", type=str, default=None, help="Path to flocker")
@@ -455,17 +456,14 @@ def main(argv: list[str] | None = None) -> int:
 	if args.jobs is not None:
 		jobs_n = args.jobs
 	else:
+		sys.path.insert(0, str(script_dir))
 		try:
-			sys.path.insert(0, str(script_dir))
-			try:
-				# Deployed bundle: lib/tools/drift_pytest_jobs.py
-				from drift_pytest_jobs import recommended_workers
-			except ImportError:
-				# Source tree: tools/pytest_jobs.py
-				from pytest_jobs import recommended_workers
-			jobs_n = recommended_workers()
-		except Exception:
-			jobs_n = max(1, (os.cpu_count() or 2) // 2)
+			# Deployed bundle: lib/tools/drift_pytest_jobs.py
+			from drift_pytest_jobs import recommended_workers
+		except ImportError:
+			# Source tree: tools/pytest_jobs.py
+			from pytest_jobs import recommended_workers
+		jobs_n = recommended_workers()
 
 	flocker = resolve_tool("flocker", args.flocker, repo_root)
 	driftc = resolve_tool("driftc", args.driftc, repo_root)

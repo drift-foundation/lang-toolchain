@@ -17,9 +17,9 @@ non-uniform shard-1 lanes stay as recipes for now:
 Each lane becomes a `mode: serial` job on a shared host key, so flocker runs one
 lane at a time host-wide (pytest is a black box that multiprocesses internally);
 the lane's internal xdist width comes from `{jobs}` (the drift_test_run budget,
-DRIFT_TEST_JOBS / physical-core default).  This mirrors how a daemon-like or
-internally-parallel compiler job is treated: flocker counts the lane, not its
-children.
+DRIFT_TEST_JOBS / usable-CPU default, see tools/pytest_jobs.py).
+This mirrors how a daemon-like or internally-parallel compiler job is treated:
+flocker counts the lane, not its children.
 
 Usage:
   tools/emit_test_plan.py --plan-out PATH

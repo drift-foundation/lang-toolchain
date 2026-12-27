@@ -33,7 +33,7 @@ toolchain/distribution root, so no path flags are needed in the common case.
 
 See also: `doc/flocker.md` (the concurrency primitive), `doc/certifiable-test-gates.md`
 (the methodology this implements), and the budget helper above (the host
-concurrency-budget contract: `DRIFT_TEST_JOBS`, else the full physical core count).
+concurrency-budget contract: `DRIFT_TEST_JOBS`, else the CPUs the process may use).
 
 ## Model
 
@@ -51,21 +51,34 @@ concurrency-budget contract: `DRIFT_TEST_JOBS`, else the full physical core coun
 ## Concurrency budget (load-bearing)
 
 The parallel pool size `N` is sourced from the **budget-helper protocol**
-(`DRIFT_TEST_JOBS`, else the host's **full physical core count**) — never
-hardcoded in a plan. Every job is wrapped in `flocker --key <pool> -j N`, so
+(`DRIFT_TEST_JOBS`, else the **CPUs the process may actually use**) — never
+hardcoded in a plan. That default is the smallest of:
+
+- the host's physical core count (logical count when `/proc/cpuinfo` does not
+  say);
+- the number of CPUs in the process affinity mask (`taskset`, cpusets);
+- the cgroup CPU quota, rounded up to whole CPUs: 2 in a container started with
+  `docker --cpus 2`, although that container still sees every host core.
+
+A limit that is absent or unreadable does not count. The result is never below 1,
+and memory is not considered.
+
+Every job is wrapped in `flocker --key <pool> -j N`, so
 several concurrent runs or lanes on one host stay bounded by the *single*
 host-global flocker semaphore rather than multiplying past RAM. Because that
 shared semaphore is what bounds concurrency, the per-lane default can safely be
-the whole box; trim it only when you have a reason to.
+every CPU the process may use; trim it only when you have a reason to.
 
 The direction of the override matters: `DRIFT_TEST_JOBS` (and `--jobs N`) exist
 to **trim down**, not to raise. A RAM-heavy lane (e.g. valgrind on a small host)
-that OOMs at full cores sets a smaller `DRIFT_TEST_JOBS`, or marks the offending
+that OOMs at the default sets a smaller `DRIFT_TEST_JOBS`, or marks the offending
 job `mode: serial` so it can't stack. Don't set it to "max cores" to go faster —
-that's the default already, and a per-team "use all cores" override is exactly
+the default already uses every core you are allowed, and a per-team "use all
+cores" override (which also ignores a container's quota) is exactly
 the reinvention this protocol removes. (Default flipped from `ceil(nproc/2)` to
-full physical cores in 0.33.17; the half-default left half the box idle once
-flocker already bounded cross-lane concurrency.)
+full physical cores in 0.33.17, because the half-default left half the box idle
+once flocker already bounded cross-lane concurrency; the affinity and cgroup
+limits were added in 0.40.0.)
 
 ## Usage
 
