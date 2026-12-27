@@ -1,6 +1,6 @@
 # Finding: An immediate lambda destroys a value it only borrows
 
-LANGUAGE_BUG. Found while working on `work/finding-array-mutator-element-borrow` (its parent). Observed on 860e6b9e; the parent's change does not affect it. Repro: `repro.drift` next to this file.
+LANGUAGE_BUG. Found while working on `work/finding-array-mutator-element-borrow` (its parent until it was promoted to `work/`). Observed on 860e6b9e; the parent's change does not affect it. Repro: `repro.drift` next to this file.
 
 - **Observed:** `(| | nothrow => { return read(r); })()` with `read(r: &R)` runs `R`'s destructor in the lambda and again in the caller. With an
   `Array<Int>` it is a double free, with `Array<String>` a segmentation fault. The explicit form `captures(&r)` fails in clang

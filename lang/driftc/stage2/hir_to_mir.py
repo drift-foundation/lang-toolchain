@@ -215,7 +215,6 @@ class HiddenLambdaSpec:
 	env_field_types: list[TypeId]
 	capture_map: dict[C.HCaptureKey, int]
 	capture_kinds: list[C.HCaptureKind]
-	lambda_capture_ref_is_value: bool
 	is_callback_lambda: bool
 
 
@@ -571,7 +570,6 @@ class HIRToMIR:
 		self._lambda_capture_slots: dict[C.HCaptureKey, int] | None = None
 		self._lambda_capture_name_to_slot: dict[str, int] | None = None
 		self._lambda_capture_kinds: list[C.HCaptureKind] | None = None
-		self._lambda_capture_ref_is_value: bool = True
 		self._lambda_is_callback: bool = False
 		self._lambda_counter = 0
 		# Names reserved for this function (params + locals).
@@ -1548,7 +1546,7 @@ class HIRToMIR:
 		kind = None
 		if self._lambda_capture_kinds is not None and slot < len(self._lambda_capture_kinds):
 			kind = self._lambda_capture_kinds[slot]
-		if kind in (C.HCaptureKind.REF, C.HCaptureKind.REF_MUT) and self._lambda_capture_ref_is_value:
+		if kind in (C.HCaptureKind.REF, C.HCaptureKind.REF_MUT):
 			inner_ty = field_ty
 			td = self._type_table.get(field_ty)
 			if td.kind is TypeKind.REF and td.param_types:
@@ -1582,6 +1580,18 @@ class HIRToMIR:
 			# view of a Copy value the environment keeps owning.
 			return self._mark_ref_alias_if_non_bitcopy(field_val, field_ty)
 		return field_val
+
+	def _is_borrowed_capture(self, base: H.HExpr) -> bool:
+		"""True for a bare name that the lambda being lowered captured `&` or `&mut`.
+
+		The local of such a name holds the reference, not the value (see
+		`_emit_lambda_capture_prologue`): an in-place use goes through `_lower_addr_of_place`, a read through
+		`_visit_expr_HVar`."""
+		if self._lambda_capture_slots is None or self._lambda_capture_kinds is None or not isinstance(base, H.HVar):
+			return False
+		key = self._capture_key_for_expr(base)
+		slot = self._lambda_capture_slots.get(key) if key is not None else None
+		return slot is not None and slot < len(self._lambda_capture_kinds) and self._lambda_capture_kinds[slot] in (C.HCaptureKind.REF, C.HCaptureKind.REF_MUT)
 
 	def _load_capture_slot_value(self, slot: int) -> M.ValueId:
 		if self._lambda_env_local is None or self._lambda_env_ty is None or self._lambda_env_field_types is None:
@@ -5650,7 +5660,6 @@ class HIRToMIR:
 			hidden_name = f"__lambda_{base}_{lambda_id}"
 		hidden_fn_id = FunctionId(module=mod, name=hidden_name, ordinal=0)
 		hidden_symbol = function_symbol(hidden_fn_id)
-		lambda_capture_ref_is_value = getattr(lam, "explicit_captures", None) is None
 		hidden_env_local = f"__env_{lambda_id}"
 		param_type_ids: list[TypeId] = []
 		param_names: list[str] = []
@@ -5717,7 +5726,6 @@ class HIRToMIR:
 				env_field_types=list(env_field_types),
 				capture_map=dict(capture_map),
 				capture_kinds=list(capture_kinds),
-				lambda_capture_ref_is_value=lambda_capture_ref_is_value,
 				is_callback_lambda=False,
 			)
 		)
@@ -5948,7 +5956,6 @@ class HIRToMIR:
 			hidden_name = f"__lambda_cb_{base}_{lambda_id}"
 		hidden_fn_id = FunctionId(module=mod, name=hidden_name, ordinal=0)
 		hidden_symbol = function_symbol(hidden_fn_id)
-		lambda_capture_ref_is_value = getattr(lam, "explicit_captures", None) is None
 		hidden_env_local = f"__env_{lambda_id}"
 		param_type_ids: list[TypeId] = []
 		param_names: list[str] = []
@@ -5983,7 +5990,6 @@ class HIRToMIR:
 				env_field_types=list(env_field_types),
 				capture_map=dict(capture_map),
 				capture_kinds=list(capture_kinds),
-				lambda_capture_ref_is_value=lambda_capture_ref_is_value,
 				is_callback_lambda=True,
 			)
 		)
@@ -6068,6 +6074,18 @@ class HIRToMIR:
 				# against the env slot elsewhere; see
 				# work/callback-env-uaf-ref-args/research-copy-projected-captures.md.
 				continue
+			if self._lambda_capture_kinds is not None and slot < len(self._lambda_capture_kinds) and self._lambda_capture_kinds[slot] in (C.HCaptureKind.REF, C.HCaptureKind.REF_MUT):
+				# The enclosing function owns a borrowed value.  The local named
+				# after it holds the reference in the slot (for a debugger; every
+				# read, write and borrow of the name goes through the slot), never
+				# the value: that would be a second one, which scope exit destroys.
+				ref_local = self._canonical_local(int(key.root_local), self._binding_names.get(int(key.root_local), f"__b{key.root_local}"))
+				# materialize-audit: allow non-owning ref_local holds the borrowed
+				# environment pointer; the enclosing function owns the referent.
+				self.b.ensure_local(ref_local)
+				self._local_types[ref_local] = self._lambda_env_field_types[slot]
+				self.b.emit(M.StoreLocal(local=ref_local, value=self._load_capture_slot_value(slot)))
+				continue
 			bid = int(key.root_local)
 			name = self._binding_names.get(bid, f"__b{bid}")
 			local_name = self._canonical_local(bid, name)
@@ -6086,12 +6104,6 @@ class HIRToMIR:
 						inst_ty = inst.field_types[slot]
 						if inst_ty is not self._unknown_type:
 							local_ty = inst_ty
-				if self._lambda_capture_kinds is not None and slot < len(self._lambda_capture_kinds):
-					kind = self._lambda_capture_kinds[slot]
-					if kind in (C.HCaptureKind.REF, C.HCaptureKind.REF_MUT) and self._lambda_capture_ref_is_value:
-						td = self._type_table.get(local_ty)
-						if td.kind is TypeKind.REF and td.param_types:
-							local_ty = td.param_types[0]
 				self._local_types[local_name] = local_ty
 			if local_ty is None:
 				local_ty = self._binding_types.get(bid)
@@ -9507,6 +9519,7 @@ class HIRToMIR:
 			len(stmt.target.projections) == 1
 			and isinstance(stmt.target.projections[0], H.HPlaceIndex)
 			and isinstance(stmt.target.base, H.HVar)
+			and not self._is_borrowed_capture(stmt.target.base)
 		):
 			proj = stmt.target.projections[0]
 			array_name = self._canonical_local(getattr(stmt.target.base, "binding_id", None), stmt.target.base.name)
@@ -9610,7 +9623,8 @@ class HIRToMIR:
 		inner_ty = self._infer_expr_type(stmt.target) or self._unknown_type
 
 		# Trivial local case: keep locals in SSA-friendly `LoadLocal`/`StoreLocal` form.
-		if not stmt.target.projections:
+		# A borrowed capture is not a local: it is updated in place below.
+		if not stmt.target.projections and not self._is_borrowed_capture(stmt.target.base):
 			# materialize-audit: allow registered via HLet path
 			# (HAugAssign rewrites x op= rhs as x = x op rhs into
 			# the existing local; declaration site _visit_stmt_HLet
@@ -9682,7 +9696,7 @@ class HIRToMIR:
 			if getattr(value_expr, "projections", None):
 				return self.lower_expr(value_expr, expected_type=expected)
 			base = value_expr.base
-		if isinstance(base, H.HVar):
+		if isinstance(base, H.HVar) and not self._is_borrowed_capture(base):
 			arg_ty = self._infer_expr_type(base)
 			if expected is not None and not self._should_copy_value(expected):
 				arg_ty = expected
@@ -12017,8 +12031,6 @@ class HIRToMIR:
 					if self._lambda_capture_kinds is not None and slot < len(self._lambda_capture_kinds):
 						kind = self._lambda_capture_kinds[slot]
 						if kind in (C.HCaptureKind.REF, C.HCaptureKind.REF_MUT):
-							if not self._lambda_capture_ref_is_value:
-								return field_ty
 							td = self._type_table.get(field_ty)
 							if td.kind is TypeKind.REF and td.param_types:
 								return td.param_types[0]
@@ -12194,8 +12206,6 @@ class HIRToMIR:
 					if self._lambda_capture_kinds is not None and slot < len(self._lambda_capture_kinds):
 						kind = self._lambda_capture_kinds[slot]
 						if kind in (C.HCaptureKind.REF, C.HCaptureKind.REF_MUT):
-							if not self._lambda_capture_ref_is_value:
-								return field_ty
 							td = self._type_table.get(field_ty)
 							if td.kind is TypeKind.REF and td.param_types:
 								return td.param_types[0]

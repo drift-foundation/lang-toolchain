@@ -1,0 +1,9 @@
+module main;
+
+fn get(p: &Int) nothrow -> Int { return *p; }
+
+// Expected: exit 3.  Observed: "unknown name 'd'".
+pub fn main() nothrow -> Int {
+	val d = 3;
+	return (| | nothrow => { return (| | nothrow => { return get(d); })(); })();
+}

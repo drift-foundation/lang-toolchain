@@ -7483,7 +7483,6 @@ def compile_stubbed_funcs(
 					binding_names=getattr(hidden_typed_fn, "binding_names", None),
 					typed_mode=_typed_mode_for(hidden_typed_fn, shared_type_table, not _has_error(hidden_typed.diagnostics)),
 				)
-			lower._lambda_capture_ref_is_value = spec.lambda_capture_ref_is_value
 			lower._lambda_is_callback = bool(getattr(spec, "is_callback_lambda", False))
 			if spec.has_captures:
 				lower._lambda_env_local = spec.param_names[0]
@@ -7509,6 +7508,12 @@ def compile_stubbed_funcs(
 						# (root) preseed.
 						if cap.key.proj:
 							continue
+						# The slot of a borrowed capture holds a reference to the
+						# binding, also when the binding is a reference itself.
+						if cap.kind is C.HCaptureKind.REF:
+							cap_ty = shared_type_table.ensure_ref(cap_ty)
+						elif cap.kind is C.HCaptureKind.REF_MUT:
+							cap_ty = shared_type_table.ensure_ref_mut(cap_ty)
 						env_field_types[slot] = cap_ty
 				lower._lambda_env_field_types = env_field_types
 				lower._lambda_capture_slots = remapped_capture_map
@@ -7597,7 +7602,8 @@ def compile_stubbed_funcs(
 							# Same metadata bug as the preseed loop above: a
 							# projected slot's type is the FIELD's type, not a
 							# valid type for the ROOT-named local. Skip.
-							if cap.key.proj:
+							# The prologue typed the local of a borrowed capture.
+							if cap.key.proj or cap.kind in (C.HCaptureKind.REF, C.HCaptureKind.REF_MUT):
 								continue
 							bid = int(cap.key.root_local)
 							name = preseed_binding_names.get(bid, f"__b{bid}")
@@ -7605,13 +7611,10 @@ def compile_stubbed_funcs(
 							cur_ty = lower._local_types.get(local_name)
 							ty = inst.field_types[idx]
 							if ty is not None and ty != unknown_ty:
-								force_ref = (not spec.lambda_capture_ref_is_value and cap.kind in (C.HCaptureKind.REF, C.HCaptureKind.REF_MUT))
-								if force_ref:
-									lower._local_types[local_name] = ty
-								elif cur_ty is None or cur_ty == unknown_ty:
+								if cur_ty is None or cur_ty == unknown_ty:
 									lower._local_types[local_name] = ty
 					for key, slot in remapped_capture_map.items():
-						if key.proj:
+						if key.proj or cap_kind_by_key.get(key) in (C.HCaptureKind.REF, C.HCaptureKind.REF_MUT):
 							continue
 						bid = int(key.root_local)
 						name = preseed_binding_names.get(bid, f"__b{bid}")
@@ -7620,11 +7623,7 @@ def compile_stubbed_funcs(
 						if slot < len(inst.field_types):
 							ty = inst.field_types[slot]
 							if ty is not None and ty != unknown_ty:
-								kind = cap_kind_by_key.get(key)
-								force_ref = (not spec.lambda_capture_ref_is_value and kind in (C.HCaptureKind.REF, C.HCaptureKind.REF_MUT))
-								if force_ref:
-									lower._local_types[local_name] = ty
-								elif cur_ty is None or cur_ty == unknown_ty:
+								if cur_ty is None or cur_ty == unknown_ty:
 									lower._local_types[local_name] = ty
 			builder.func.local_types = dict(lower._local_types)
 			unknown_ty = shared_type_table.ensure_unknown()

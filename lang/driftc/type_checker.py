@@ -47,7 +47,7 @@ def _capture_kind_is_borrow(kind: object) -> bool:
 	return kind in (_HCaptureKind.REF, _HCaptureKind.REF_MUT)
 from lang.driftc.stage1.place_expr import place_expr_from_lvalue_expr
 from lang.driftc.checker import FnSignature, TypeParam, user_facing_binding_name
-from lang.driftc.call_contract import explicit_arg_param_types
+from lang.driftc.call_contract import call_arg_exprs_for_param_layout, explicit_arg_param_types
 from lang.driftc.checker.typed_validator import validate_typed_hir
 from lang.driftc.core.diagnostics import Diagnostic
 from lang.driftc.core.function_id import FunctionId
@@ -2683,7 +2683,18 @@ class TypeChecker:
 				return
 			call_info_by_callsite_id[csid] = new_info
 
+		def _mark_mutable_reborrows(expr: H.HExpr, info: CallInfo) -> None:
+			"""Mark the bare names and fields that a call reborrows `&mut`: a `&mut T` value given to a `&mut` parameter or
+			receiver.  An owned value gets an `HBorrow` there instead, and a constructor takes the reference itself."""
+			if info.target.kind is CallTargetKind.CONSTRUCTOR:
+				return
+			for arg, param_ty in zip(call_arg_exprs_for_param_layout(expr, info), info.sig.param_types):
+				if isinstance(arg, (H.HVar, H.HField)):
+					param_def = self.type_table.get(param_ty)
+					arg.reborrowed_mut = param_def.kind is TypeKind.REF and bool(param_def.ref_mut)
+
 		def _record_call_info(expr: H.HExpr, info: CallInfo) -> int:
+			_mark_mutable_reborrows(expr, info)
 			csid = getattr(expr, "callsite_id", None)
 			if not isinstance(csid, int):
 				csid = _alloc_callsite_id()
@@ -9937,6 +9948,13 @@ class TypeChecker:
 				# but an rvalue subject (match/ternary/try) must still type to the
 				# VALUE it produces, not collapse to Void.
 				inner_ty = type_expr(expr.subject, used_as_value=True, defer_value_use=True)
+				if not expr.source_written:
+					# A name captured `&x` or `&mut x` is a reference already.  Borrowing it to match a parameter yields a
+					# reference to the captured value, not to the reference: `&&T` would be dereferenced again to `*(&x)`,
+					# which the lambda body, where the name has the captured value's type, reads as the value itself.
+					_borrowed_name = expr.subject.base if isinstance(expr.subject, H.HPlaceExpr) and not expr.subject.projections else expr.subject
+					if isinstance(_borrowed_name, H.HVar) and _explicit_capture_kind(_borrowed_name.binding_id) in ("ref", "ref_mut"):
+						inner_ty = binding_types.get(_borrowed_name.binding_id, inner_ty)
 				# MVP: borrowing is only supported from addressable places, except
 				# for shared borrows which may be materialized from rvalues.
 				#
@@ -11261,6 +11279,7 @@ class TypeChecker:
 					subject_is_ref = True
 					inner_ty = inner_def.param_types[0]
 					inner_def = self.type_table.get(inner_ty)
+				expr.computed = inner_def.kind in (TypeKind.ARRAY, TypeKind.ERROR) or inner_ty == self._string
 				if inner_def.kind is TypeKind.STRUCT:
 					info = _resolve_struct_field_type(inner_ty, expr.name)
 					if info is not None:

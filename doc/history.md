@@ -603,6 +603,54 @@ keep the callback where the referent lives and only call it there.
 No in-tree Drift source needed a change.  No runtime boundary or package format changed, so
 `DRIFT_RT_ABI_VERSION` stays 23.
 
+### A borrowed capture of a lambda is a reference to the value, not a second one
+
+**LANGUAGE_BUG: a lambda destroyed a value that it only borrowed.**
+`val r = R(n = 3); val k = (| | nothrow => { return read(r); })();` with
+`read(r: &R)` ran `R`'s destructor in the lambda and again in the caller; with an
+`Array<Int>` it was a double free, with an `Array<String>` a crash.  The spelled form,
+`captures(&r)`, did not build (clang: `defined with type 'ptr' but expected ..`).  A captured
+binding that is itself a reference was read one level short: with `p: &mut Array<Int>`,
+`(| | nothrow => { p.push(9); })()` aborted out of memory.  Each value is now destroyed once,
+by its owner, and a change in the body is made to the owner's value.
+
+- Cause (`stage2/hir_to_mir.py`, `driftc.py`): the prologue of the lambda function loaded
+  the referent into a local of its own and registered that for its scope-exit drop.  A
+  local of a capture by `&` or `&mut` now holds the reference; every read, write and borrow
+  of the name goes through the environment slot.  The slot was typed as the binding, so a
+  `&mut Array<Int>` binding looked like the reference to the array; it is typed as a
+  reference to the binding.
+  Captures by `move`, `copy` and `share` are unchanged.
+- The local was also a stale copy: `x += 4` on a captured `x` changed only the copy, and
+  `v[0] = 5` after `v.push(3)` wrote to the old array.  Both reach the owner now.
+- An explicitly captured name passed bare to a reference parameter (`captures(&d)` with
+  `peek(d)`) was dereferenced and borrowed again, which copied the value bit by bit and
+  destroyed the copy.  With `captures(&mut d)` and `setd(d)` it was rejected
+  (`cannot copy value of type 'RefMut<D>'`).  Both pass the captured reference.
+- `p.len` captured a field `len`, which an array or string does not have, and stopped the
+  compiler (`field place base is not a struct`).  It captures `p`.  `match &o` on a captured
+  `o` compiles too.
+- **Capture inference (spec 22.2.1).**  `bump(p)` with `p: &mut Int` reborrows `p` mutably; it
+  was taken for a read, captured `&p`, and rejected since lambda bodies are borrow-checked.
+  It captures `&mut p`.  `*p = v` and `xs[0] = v` as the only use of a name were not seen at
+  all (`unknown name 'p'`); they capture `&mut`.  A name and a part of it, both borrowed
+  (`bump(p); return p.n;`), are one capture of the name.
+
+**Still rejected.**
+- `*x` in the body of `captures(&x)`, for an `x` that is not itself a reference
+  (`deref requires a reference value`), although the captured name is a `&T` (spec 22.2.2).
+- A name used only in a lambda nested in the lambda (`unknown name`), and one that the outer
+  body reads and the nested lambda changes: a nested lambda's uses do not count as uses of
+  the lambda around it.
+
+**Migration.**  None: no accepted program changes meaning except the ones that destroyed or
+copied the borrowed value.  Two uses that now capture `&mut` instead of `&` conflict with a
+borrow of the same binding that is live in the enclosing function, as the call outside a
+lambda does.  No runtime boundary or package format changed, so `DRIFT_RT_ABI_VERSION`
+stays 23.  Pinned by `lang/tests/driver/test_lambda_borrowed_captures.py`,
+`lang/tests/stage1/test_lambda_capture_reborrow_discovery.py` and
+`lang/tests/memcheck/test_lambda_borrowed_captures.py`.
+
 ## 2026-12-23 (0.39.0: the toolchain moves to CPython 3.15; Python floor 3.15 enforced by `just venv`, `just deps-check` and the deploy)
 
 **Python.**  The toolchain is built, tested and deployed on CPython 3.15

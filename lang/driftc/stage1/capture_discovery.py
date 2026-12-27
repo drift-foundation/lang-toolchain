@@ -16,6 +16,7 @@ from lang.driftc.core.span import Span
 from lang.driftc.core.types_core import TypeKind
 from lang.driftc.stage1 import closures as C
 from lang.driftc.stage1 import hir_nodes as H
+from lang.driftc.stage1.place_expr import place_expr_from_lvalue_expr
 
 
 @dataclass
@@ -31,8 +32,9 @@ class _CaptureUsage:
 	borrow_mut: bool = False
 	move: bool = False
 	write: bool = False
-	# Receiver of a built-in mutating method (`xs.push(..)`): captured `&mut` like a write, but the body may also borrow
-	# the value elsewhere.
+	# Receiver of a built-in mutating method (`xs.push(..)`), a `&mut T` binding passed on to a `&mut` parameter
+	# (`bump(p)`), or a write through a dereference or an index (`*p = 1`): captured `&mut` like a write, but the body may
+	# also borrow the value elsewhere.
 	mutated: bool = False
 	# The whole root is the scrutinee of a by-value `match`, which consumes a value that is not Copy.
 	matched: bool = False
@@ -185,8 +187,30 @@ def discover_captures(
 			return (expr.binding_id, [], expr.name)
 		return None
 
+	def _walk_projected_place(place: H.HExpr, *, usage_kind: str) -> bool:
+		"""Record the use of a place that goes on past its field chain through a dereference (`*p`, `(*p).n`), or a write to
+		one that goes on with an index (`xs[0] = 1`): it captures what the field chain names.  True when recorded."""
+		whole = place_expr_from_lvalue_expr(place)
+		if whole is None or usage_kind == "move":
+			return False
+		fields: list[str] = []
+		for proj in whole.projections:
+			if not isinstance(proj, H.HPlaceField):
+				break
+			fields.append(proj.name)
+		mutates = usage_kind in ("write", "borrow_mut", "mutated")
+		if not isinstance(whole.projections[len(fields)], H.HPlaceDeref) and not (usage_kind == "write" and not isinstance(place, H.HPlaceExpr)):
+			return False
+		_add_usage(whole.base.binding_id, fields, getattr(place, "loc", Span()), root_name=whole.base.name, read=not mutates, mutated=mutates)
+		for proj in whole.projections:
+			if isinstance(proj, H.HPlaceIndex):
+				_walk_expr(proj.index)
+		return True
+
 	def _walk_place_expr(place: H.HExpr, *, usage_kind: str) -> None:
 		flattened = _flatten_field_chain(place)
+		if flattened is None and _walk_projected_place(place, usage_kind=usage_kind):
+			return
 		if flattened is None:
 			root = getattr(getattr(place, "base", None), "binding_id", None)
 			if root is not None and root not in lambda_local_ids:
@@ -240,14 +264,17 @@ def discover_captures(
 			scrutinee = e.scrutinee.base if isinstance(e.scrutinee, H.HPlaceExpr) and not e.scrutinee.projections else e.scrutinee
 			if isinstance(scrutinee, H.HVar):
 				_add_usage(scrutinee.binding_id, [], getattr(e.scrutinee, "loc", Span()), root_name=scrutinee.name, read=True, matched=True)
+		if isinstance(e, H.HField) and e.computed:
+			_walk_expr(e.subject)
+			return
 		if isinstance(e, H.HVar):
-			_add_usage(e.binding_id, [], getattr(e, "span", Span()), root_name=e.name, read=True)
+			_add_usage(e.binding_id, [], getattr(e, "span", Span()), root_name=e.name, read=True, mutated=e.reborrowed_mut)
 			return
 		elif isinstance(e, (H.HPlaceExpr, H.HField)):
 			flattened = _flatten_field_chain(e)
 			if flattened is not None:
 				root, fields, root_name = flattened
-				_add_usage(root, fields, getattr(e, "loc", getattr(e, "span", Span())), root_name=root_name, read=True)
+				_add_usage(root, fields, getattr(e, "loc", getattr(e, "span", Span())), root_name=root_name, read=True, mutated=isinstance(e, H.HField) and e.reborrowed_mut)
 			elif isinstance(e, H.HPlaceExpr):
 				root = getattr(e.base, "binding_id", None)
 				if root is not None and root not in lambda_local_ids:
@@ -299,22 +326,10 @@ def discover_captures(
 		elif isinstance(s, H.HLet):
 			_walk_expr(s.value)
 		elif isinstance(s, H.HAssign):
-			if isinstance(s.target, H.HPlaceExpr):
-				_walk_place_expr(s.target, usage_kind="write")
-			else:
-				flattened = _flatten_field_chain(s.target)
-				if flattened is not None:
-					root, fields, root_name = flattened
-					_add_usage(root, fields, getattr(s.target, "loc", Span()), root_name=root_name, write=True)
+			_walk_place_expr(s.target, usage_kind="write")
 			_walk_expr(s.value)
 		elif isinstance(s, H.HAugAssign):
-			if isinstance(s.target, H.HPlaceExpr):
-				_walk_place_expr(s.target, usage_kind="write")
-			else:
-				flattened = _flatten_field_chain(s.target)
-				if flattened is not None:
-					root, fields, root_name = flattened
-					_add_usage(root, fields, getattr(s.target, "loc", Span()), root_name=root_name, write=True)
+			_walk_place_expr(s.target, usage_kind="write")
 			_walk_expr(s.value)
 		elif isinstance(s, H.HIf):
 			_walk_expr(s.cond)
@@ -601,6 +616,18 @@ def discover_captures(
 					span=cap_a.span,
 				)
 			)
+
+	# What is left overlapping is borrowed: the lambda takes one borrow of the widest place, `&mut` when the body mutates any
+	# part of it.  With one capture per part, `bump(p); return p.n;` would hold `&p.n` while it borrows `p` mutably.
+	merged: list[C.HCapture] = []
+	for cap in captures:
+		parts = [c for c in captures if _overlaps(cap.key, c.key)]
+		if any(len(c.key.proj) < len(cap.key.proj) for c in parts):
+			continue
+		if cap.kind is C.HCaptureKind.REF and any(c.kind is C.HCaptureKind.REF_MUT for c in parts):
+			cap = C.HCapture(kind=C.HCaptureKind.REF_MUT, key=cap.key, span=cap.span)
+		merged.append(cap)
+	captures = merged
 
 	sorted_caps = C.sort_captures(captures)
 	lambda_expr.captures = sorted_caps

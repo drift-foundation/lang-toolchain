@@ -126,6 +126,8 @@ def _to_jsonable(obj: Any) -> Any:
 			# Marks of the emitting compiler's type checker; the consumer type-checks the body again and sets its own.
 			if type_name == "HMethodCall" and f.name in ("mutates_receiver", "borrows_receiver"):
 				continue
+			if type_name in ("HVar", "HField") and f.name in ("reborrowed_mut", "computed"):
+				continue
 			val = getattr(obj, f.name)
 			if normalize_file and f.name == "file":
 				out[f.name] = _normalize_emitted_loc_file(val)

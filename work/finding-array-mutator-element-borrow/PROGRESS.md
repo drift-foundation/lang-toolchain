@@ -97,8 +97,8 @@ Known limits:
 | `finding-call-result-reference-takes-no-loan`: `d.at(0)`, `m.get(k)`, `f(p: &Int) -> &Int`, a struct holding a reference | open; `xs.get(0)` fixed here; the rest needs a language decision |
 | `finding-move-in-try-not-seen-by-catch` | open, new |
 | `finding-array-mutator-argument-mutates-receiver`: `xs.push(grow(xs))` double free | promoted to `work/finding-array-mutator-argument-mutates-receiver` |
-| `finding-lambda-destroys-borrowed-capture`: an immediate lambda destroys what it borrows | open |
-| `finding-lambda-captured-array-reference`: a captured `&mut Array` is read as the array | open |
+| `finding-lambda-destroys-borrowed-capture`: an immediate lambda destroys what it borrows | promoted to `work/`, fixed there |
+| `finding-lambda-captured-array-reference`: a captured `&mut Array` is read as the array | promoted to `work/`, fixed there |
 | `finding-interface-mut-method-takes-no-loan` | open |
 
 ## Verification

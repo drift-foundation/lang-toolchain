@@ -94,6 +94,9 @@ class HVar(HExpr):
 	binding_id: Optional[BindingId] = None
 	module_id: Optional[str] = None
 	loc: Span = field(default_factory=Span)
+	# Set by the type checker: the expression is a `&mut T` value passed to a `&mut` parameter or receiver, which reborrows
+	# what it refers to.  Lambda capture discovery reads it: such a use captures `&mut`, not `&`.
+	reborrowed_mut: bool = False
 
 
 class HTraitExpr(HExpr):
@@ -667,6 +670,11 @@ class HField(HExpr):
 	# Set by type_checker.py when the typed-catch HField branch
 	# fires; read by stage2/hir_to_mir.py at HField lowering.
 	typed_proj_event_fqn: Optional[str] = None
+	# Set by the type checker: the name is a property computed from the subject (`xs.len`), not a field with an address of its
+	# own.  Lambda capture discovery reads it: the capture is of the subject.
+	computed: bool = False
+	# Set by the type checker, see `HVar.reborrowed_mut`.
+	reborrowed_mut: bool = False
 
 
 @dataclass
