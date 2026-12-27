@@ -6,19 +6,19 @@ The deployed toolchain tree must be flat: bin/, lib/, doc/ etc.
 live directly under the destination with no inner versioned subdirectory
 (drift-VERSION+abiN/) and no ``current`` symlink.
 
-Publication is rename-based with rollback.  No partial tree is ever
-exposed, but dest may be briefly absent during replacement (two
-sequential renames: old→backup, staged→dest).
+Publication is one rename onto a new or empty dest.  No partial tree is
+ever exposed, and nothing existing is ever replaced or deleted.
 """
 
 from __future__ import annotations
 
-import os
 import tempfile
+
+import pytest
 from lang.test_support.drift_tmp import session_root
 from pathlib import Path
 
-from tools.deploy.steps.publish import publish_flat
+from tools.deploy.steps.publish import DestinationNotEmpty, publish_flat
 
 
 def _make_staged(stage: Path) -> Path:
@@ -71,27 +71,24 @@ def test_publish_flat_no_versioned_subdir() -> None:
 			)
 
 
-def test_publish_flat_replaces_via_rename() -> None:
-	"""publish_flat replaces an existing deploy via directory rename."""
+def test_publish_flat_refuses_existing_deploy() -> None:
+	"""A second publish into the same dest is refused; the first stays untouched."""
 	with tempfile.TemporaryDirectory(dir=str(session_root())) as tmpdir:
 		tmp = Path(tmpdir)
 		dest = tmp / "deployed"
 
-		# First publish.
 		dist1 = _make_staged(tmp / "stage1")
 		(dist1 / "lib" / "manifest.json").write_text('{"v": 1}\n', encoding="utf-8")
 		publish_flat(dist1, dest)
-		assert (dest / "lib" / "manifest.json").read_text(encoding="utf-8") == '{"v": 1}\n'
 
-		# Second publish replaces cleanly.
 		dist2 = _make_staged(tmp / "stage2")
 		(dist2 / "lib" / "manifest.json").write_text('{"v": 2}\n', encoding="utf-8")
-		publish_flat(dist2, dest)
-		assert (dest / "lib" / "manifest.json").read_text(encoding="utf-8") == '{"v": 2}\n'
+		with pytest.raises(DestinationNotEmpty):
+			publish_flat(dist2, dest)
 
-		# No backup remnants.
-		for child in dest.parent.iterdir():
-			assert ".old." not in child.name, f"backup remnant: {child.name}"
+		assert (dest / "lib" / "manifest.json").read_text(encoding="utf-8") == '{"v": 1}\n'
+		assert (dist2 / "lib" / "manifest.json").exists(), "refused dist must not be moved"
+		assert sorted(p.name for p in tmp.iterdir()) == ["deployed", "stage1", "stage2"]
 
 
 def test_publish_flat_path_resolution_depth() -> None:
@@ -125,26 +122,13 @@ def test_publish_flat_is_single_rename() -> None:
 		assert dest.is_dir()
 
 
-def test_publish_flat_rollback_on_failure() -> None:
-	"""If the new publish fails, the old deployment is restored."""
+def test_publish_flat_into_empty_dest() -> None:
+	"""An existing EMPTY dest (the orchestrator pre-creates it) is filled by the rename."""
 	with tempfile.TemporaryDirectory(dir=str(session_root())) as tmpdir:
 		tmp = Path(tmpdir)
 		dest = tmp / "deployed"
-
-		# First: establish an existing deployment.
-		dist1 = _make_staged(tmp / "stage1")
-		(dist1 / "lib" / "manifest.json").write_text('{"v": 1}\n', encoding="utf-8")
-		publish_flat(dist1, dest)
-		assert (dest / "lib" / "manifest.json").read_text(encoding="utf-8") == '{"v": 1}\n'
-
-		# Second: try to publish with a dist that will fail rename
-		# (simulate by making dest's parent read-only after backup rename —
-		# but that's fragile in tests). Instead, verify rollback by checking
-		# that a successful second publish doesn't leave the backup.
-		dist2 = _make_staged(tmp / "stage2")
-		(dist2 / "lib" / "manifest.json").write_text('{"v": 2}\n', encoding="utf-8")
-		publish_flat(dist2, dest)
-
-		# Verify no backup lingering.
-		for child in tmp.iterdir():
-			assert ".old." not in child.name
+		dest.mkdir()
+		dist = _make_staged(tmp / "stage")
+		publish_flat(dist, dest)
+		assert (dest / "bin" / "driftc").exists()
+		assert not dist.exists()

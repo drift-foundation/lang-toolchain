@@ -1,6 +1,6 @@
 # vim: set noexpandtab: -*- indent-tabs-mode: t -*-
 """
-Deploy step: publish staged distribution via rename with rollback.
+Deploy step: publish the staged distribution with one rename; never replace.
 
 Publishes the staged tree as a flat layout directly under DEST
 (bin/, lib/, doc/, examples/).  No partial tree is ever exposed.
@@ -9,8 +9,6 @@ Publishes the staged tree as a flat layout directly under DEST
 from __future__ import annotations
 
 import json
-import os
-import shutil
 from pathlib import Path
 
 from tools.deploy.steps.metadata import DeployMetadata
@@ -73,40 +71,52 @@ def generate_manifest(dist: Path, meta: DeployMetadata) -> None:
 	)
 
 
+class DestinationNotEmpty(Exception):
+	"""``--dest`` exists and is not an empty directory: the deploy refuses it."""
+
+
+def check_dest_is_new(dest: Path) -> None:
+	"""Refuse a deploy destination that already holds anything.
+
+	A deploy only ever creates its destination: *dest* must not exist, or must
+	be an empty directory (the build orchestrator creates each run's toolchain
+	directory empty before deploying into it).  Anything else -- a previous
+	toolchain, a parent directory holding other trees, a file -- is refused
+	before anything is built, moved or deleted.  Replacing an old toolchain is
+	the owner's explicit step: remove or rename it, then deploy.
+	"""
+	if not dest.exists() and not dest.is_symlink():
+		return
+	if dest.is_dir() and not dest.is_symlink() and not any(dest.iterdir()):
+		return
+	if dest.is_dir() and not dest.is_symlink():
+		entries = sorted(p.name for p in dest.iterdir())
+		shown = ", ".join(entries[:8]) + (", ..." if len(entries) > 8 else "")
+		held = f"it already holds: {shown}"
+	elif dest.is_symlink():
+		held = "it is a symlink"
+	else:
+		held = "it exists and is not a directory"
+	raise DestinationNotEmpty(
+		f"refusing --dest {dest}: {held}. A deploy never replaces or deletes "
+		f"anything; point --dest at a new directory (for example "
+		f"~/opt/drift/staged/toolchain/drift-<version>+abi<N>), or remove or "
+		f"rename the existing one yourself first."
+	)
+
+
 def publish_flat(dist: Path, dest: Path) -> None:
-	"""Publish staged distribution flat into dest via rename with rollback.
+	"""Publish the staged distribution flat at *dest* with one rename.
 
 	The staged tree in *dist* is renamed to *dest* so that bin/, lib/,
 	doc/ etc. live immediately under *dest* with no inner versioned
-	subdirectory or ``current`` symlink.
+	subdirectory or ``current`` symlink.  No partial tree is ever exposed.
 
-	No partial tree is ever exposed — each step is a single rename(2).
-	If *dest* already exists, it is first renamed to a backup, then the
-	staged tree is renamed into place.  During replacement *dest* may be
-	briefly absent between the two renames.  On failure the backup is
-	restored.
+	*dest* must not exist or must be an empty directory
+	(:func:`check_dest_is_new`); rename(2) replaces an empty directory
+	atomically.  Nothing existing is ever replaced or deleted.
 	"""
-	dest_parent = dest.parent
-	dest_parent.mkdir(parents=True, exist_ok=True)
-
-	backup: Path | None = None
-	if dest.exists():
-		backup = dest_parent / f".{dest.name}.old.{os.getpid()}"
-		print(f"[deploy] replacing existing {dest.name}", flush=True)
-		dest.rename(backup)
-
-	try:
-		dist.rename(dest)
-	except Exception:
-		# Rollback: restore backup.
-		if backup is not None and backup.exists():
-			if dest.exists():
-				shutil.rmtree(str(dest), ignore_errors=True)
-			backup.rename(dest)
-		raise
-
-	# Success — remove backup.
-	if backup is not None and backup.exists():
-		shutil.rmtree(str(backup))
-
+	check_dest_is_new(dest)
+	dest.parent.mkdir(parents=True, exist_ok=True)
+	dist.rename(dest)
 	print(f"[deploy] published: {dest}", flush=True)

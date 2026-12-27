@@ -588,17 +588,22 @@ runtime-libs CLANG="":
 # Explicit CLI flags or DRIFT_STDLIB_AUTHOR_CLAIM env always win and
 # skip the auto-prepublish (Foundation hand-off path stays strict).
 #
+# --dest is the toolchain directory itself and must be NEW or EMPTY: a
+# deploy never replaces or deletes anything (an existing non-empty --dest
+# is refused before the build).  Never point it at a parent such as
+# ~/opt/drift, which holds certified/ and staged/.
+#
 # Examples:
 #   # Compiler-team shortcut (this checkout's release flow): one seed,
 #   # two explicit role steps.
 #   export DRIFT_SIGN_KEY_FILE=/var/lib/drift-deploy/release.seed
-#   just deploy --dest ~/opt/drift
+#   just deploy --dest ~/opt/drift/staged/toolchain/drift-<version>+abi<N>
 #
 #   # Production: Foundation-released author artifacts + release-host
 #   # certifier seed configured via env.  Explicit flags skip the
 #   # auto-prepublish.
 #   export DRIFT_SIGN_KEY_FILE=/var/lib/drift-deploy/certifier.seed
-#   just deploy --dest ~/opt/drift \
+#   just deploy --dest ~/opt/drift/staged/toolchain/drift-<version>+abi<N> \
 #       --stdlib-author-claim ~/.config/drift/foundation/std.author-claim \
 #       --stdlib-author-pubkey-b64 <base64-32-bytes>
 deploy *ARGS:

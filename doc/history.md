@@ -1,5 +1,37 @@
 # Drift development history
 
+## 2026-12-27 (0.41.0: a deploy never replaces or deletes an existing destination; ABI 23)
+
+### A deploy never replaces or deletes an existing destination
+
+**Tooling defect (data loss).**  `just deploy --dest DIR` published flat by
+renaming an existing `DIR` to a backup, renaming the new toolchain into
+place and then deleting the backup, without looking at what `DIR` held.
+Given a parent directory (`--dest ~/opt/drift`, as the justfile example
+showed) it deleted everything under it, including the certified snapshots
+and the staged trees.
+
+Now `--dest` must not exist or must be an empty directory; anything else
+(a previous toolchain, a directory holding other trees, a file, a symlink)
+is refused before the build starts, and again before the publishing rename,
+with nothing moved or deleted.  Publishing is one rename onto the new or
+empty directory; the backup, rollback and deletion are gone.  Replacing an
+old toolchain is an explicit step: remove or rename it, then deploy.  The
+build orchestrator is unaffected (it deploys into a fresh, empty run
+directory).  The justfile examples now name the toolchain directory itself
+(`~/opt/drift/staged/toolchain/drift-<version>+abi<N>`).
+
+Migration: a script that redeployed over an existing `--dest` now gets
+`refusing --dest ...`; remove the old directory first.
+
+Tests: `tools/deploy/test_publish_dest_guard.py` (the parent holding
+`certified/` and `staged/`, a previous toolchain, a file, a symlink, all
+left untouched; missing and empty destinations accepted; `deploy.main`
+refuses before any build step).  In `tools/deploy/test_publish.py`
+(owner-approved) the replace-via-rename and rollback tests became
+`test_publish_flat_refuses_existing_deploy` and
+`test_publish_flat_into_empty_dest`.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

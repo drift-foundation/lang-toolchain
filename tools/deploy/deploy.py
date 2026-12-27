@@ -42,6 +42,8 @@ from tools.deploy.steps.bundle import (
 from tools.deploy.steps.metadata import load_deploy_metadata
 from tools.deploy.steps.pex import build_drift_pex, build_driftc_pex, require_python_floor
 from tools.deploy.steps.publish import (
+	DestinationNotEmpty,
+	check_dest_is_new,
 	generate_manifest,
 	publish_flat,
 )
@@ -55,7 +57,9 @@ def main(argv: list[str] | None = None) -> int:
 		description="Build and publish a Drift distribution.",
 	)
 	parser.add_argument("--dest", type=Path, required=True,
-		help="Deploy destination root (flat: bin/, lib/, etc. placed directly here)")
+		help="Deploy destination: a NEW or EMPTY directory that becomes the toolchain root "
+		"(bin/, lib/, etc. placed directly here). A deploy never replaces or deletes "
+		"anything: an existing non-empty --dest is refused before the build.")
 	parser.add_argument("--python", type=Path, default=None,
 		help="Python interpreter (optional; for smoke/prereq checks)")
 	parser.add_argument("--stdlib-author-claim", type=Path, required=True,
@@ -85,6 +89,13 @@ def main(argv: list[str] | None = None) -> int:
 
 	repo_root = Path(__file__).resolve().parent.parent.parent
 	dest = args.dest.expanduser().resolve()
+	# Refuse an existing non-empty destination before anything is built;
+	# publish_flat checks again before its rename.
+	try:
+		check_dest_is_new(dest)
+	except DestinationNotEmpty as e:
+		print(f"error: {e}", file=sys.stderr)
+		return 1
 
 	# ── Certifier key resolution ─────────────────────────────────────
 	# Explicit --certifier-key-file wins; fall back to DRIFT_SIGN_KEY_FILE.
@@ -135,10 +146,8 @@ def main(argv: list[str] | None = None) -> int:
 	_build_runtime_archives(repo_root, clang)
 
 	# ── Staging ──────────────────────────────────────────────────────
-	# Stage under dest's PARENT (not dest itself) so that rename-based
-	# atomic publish works: if dest already exists, it is renamed to a
-	# backup, then the staged dist is renamed into place.  Staging under
-	# dest would break because the staged tree would move with the backup.
+	# Stage under dest's PARENT (not dest itself) so that publish is one
+	# rename of the staged dist onto the new (or empty) dest.
 	dest.parent.mkdir(parents=True, exist_ok=True)
 	stage = Path(tempfile.mkdtemp(prefix=".deploy-staging.", dir=str(dest.parent)))
 
