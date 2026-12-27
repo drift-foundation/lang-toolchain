@@ -16,7 +16,8 @@
 - This execution-ownership rule is project-specific; do not copy it into the Baton mailbox protocol or protocol release announcements.
 
 ## Announcements
-- Read and publish cross-team announcements from/to /tmp/drift-announce/<iso-utc-datetime>-<repo>-release-notes.md
+- Cross-team communication (release announcements, breaking changes, requests) goes by Baton mail only: `mail send --to <team>`, one message per team. Full release detail lives in `doc/history.md`; the mail says what each team must do.
+- Never exchange messages or files with other teams through `/tmp` or any other shared directory.
 
 ## Language Specification Authority (strict)
 
