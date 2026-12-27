@@ -77,8 +77,13 @@ flocker --version
 
 ## Pool state on disk
 
-By default, pool state lives under `$TMPDIR/flocker` or `/tmp/flocker`
-when `$TMPDIR` is unset. Override with `FLOCKER_DIR`.
+By default, pool state lives under `/tmp/keepers/flocker`, whatever `$TMPDIR` is:
+callers that share a key must find the same pool, and processes on one host
+often run with different `TMPDIR`s (one per project scratch area), which
+would otherwise give each of them a private pool and no shared cap.
+Override with `FLOCKER_DIR`; every caller that must share a pool needs the
+same value. The pool files are created with the caller's umask, so callers
+of one pool should run as one user.
 
 ```text
 $FLOCKER_DIR/

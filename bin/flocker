@@ -5,7 +5,7 @@
 
 set -euo pipefail
 
-FLOCKER_VERSION="0.2.1"
+FLOCKER_VERSION="0.3.0"
 
 usage() {
 	cat <<'EOF'
@@ -49,7 +49,8 @@ Contract:
   Blocks until a slot is free, then runs COMMAND. The slot stays held for
   the lifetime of the wrapped process and is released by the kernel when
   COMMAND exits for any reason. COMMAND's exit code is propagated. Pool
-  state lives under FLOCKER_DIR (default: $TMPDIR/flocker or /tmp/flocker).
+  state lives under FLOCKER_DIR (default: /tmp/keepers/flocker, the same for
+  every caller on the host; $TMPDIR is deliberately ignored).
 
   Without --heartbeat, flocker execs COMMAND, replacing this process (zero
   overhead). With --heartbeat, flocker instead forks COMMAND and stays
@@ -119,7 +120,9 @@ if [[ -n "${heartbeat}" ]]; then
 	[[ "${heartbeat}" =~ ^[1-9][0-9]*$ ]] || die "--heartbeat must be a positive integer (got: ${heartbeat})"
 fi
 
-base="${FLOCKER_DIR:-${TMPDIR:-/tmp}/flocker}"
+# Host-wide on purpose: every caller naming a key must find the same pool, and
+# callers routinely run with different TMPDIRs (one per project scratch area).
+base="${FLOCKER_DIR:-/tmp/keepers/flocker}"
 slot_dir="${base}/${key}"
 lock_file="${base}/${key}.init.lock"
 

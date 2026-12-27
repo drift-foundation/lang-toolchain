@@ -32,6 +32,28 @@ refuses before any build step).  In `tools/deploy/test_publish.py`
 `test_publish_flat_refuses_existing_deploy` and
 `test_publish_flat_into_empty_dest`.
 
+### flocker pools are host-wide, whatever `TMPDIR` is
+
+**Tooling defect.**  `flocker` kept its pools under `${TMPDIR:-/tmp}/flocker`.  The
+toolchain's test runner (`lib/tools/drift_test_run.py`) wraps every parallel job in
+`flocker --key drift-jobs -j N` so that all gates on a host share one cap.  Callers
+with different `TMPDIR`s (each project pointing it at its own scratch area) got a
+private pool each, and the host-wide cap silently stopped applying across them.
+
+Now the default is `/tmp/keepers/flocker` for every caller (`flocker` 0.3.0): `/tmp/keepers/`
+is the host's place for coordination state that a `/tmp` age cleaner must not touch
+(flocker's lock files are empty and old by design).  `FLOCKER_DIR`
+still overrides it, and every caller that must share a pool needs the same value.
+The pool files are created with the caller's umask, so callers of one pool should
+run as one user.
+
+Migration: a setup that exported `FLOCKER_DIR` to a shared directory to work around
+this should drop the export, so that every caller uses the same default.  One that relied on a per-`TMPDIR` pool must now set
+`FLOCKER_DIR` itself.
+
+Tests: `tools/test_flocker_default_dir.py` (the default ignores `TMPDIR`; a `-j 1`
+slot held by a caller with one `TMPDIR` blocks a caller with another).
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`
