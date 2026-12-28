@@ -636,6 +636,37 @@ code and callbacks made inside another lambda.
 
 Tests: `lang/tests/driver/test_generic_capture_escape.py`.
 
+### A shift count at or above the type's width yields 0
+
+**LANGUAGE_BUG (undefined behaviour in safe code).**  `x << n` and `x >> n` compiled to a bare LLVM `shl` /
+`lshr`, which has no defined result once `n` reaches the bit width of `x`: `1u64 << n` with `n = 70u64` gave
+neither 0 nor 64, and the optimiser could assume that it never happens.
+
+Now such a shift yields `0` (spec §3.1.1), also as `<<=` / `>>=`, on both types that shift (`Uint`, whose width
+is the target's pointer width, and `Uint64`).  It never aborts or throws.  A count the compiler knows to be in
+range (a literal, a named constant, or a cast of one) still compiles to the bare instruction; any other count
+adds one compare and one select.
+
+A count written as an integer literal at or above the width is an error, `E-SHIFT-COUNT-RANGE`: `x << 64u64`,
+`x >>= 70`.  A variable, a named constant or a cast is not a literal and follows the run-time rule.
+
+An untyped literal count now takes the type of the shifted value, so `x << 3` and `x >>= 3` compile for a
+`Uint` or `Uint64` `x`.  Before, both were type errors and the count had to be written `3u` or `3u64`.  The
+other bitwise operators still want both operands typed.
+
+The width is that of the target being compiled for.  A build without packages ignored `--target-word-bits` in code
+generation and emitted the host's `Int` and `Uint`; `--emit-ir` now follows the option.  Such a build for a 32-bit
+target leaves out `std.time` and the stdlib modules that import it, which a 32-bit program cannot use.
+A 32-bit module is now valid LLVM IR: `AtomicUint64` operations use 64-bit values at every pointer width, and the
+entry wrapper no longer truncates an `Int` that is already 32 bits wide.  The runtime is built for the host only, so
+`-o` for another pointer width is an error, `E_LINK_TARGET_WIDTH`.
+
+Migration: code that relied on what an over-wide shift happened to give must say what it wants.  To shift by the
+count modulo the width, as x86 does, write `x << (n & 63u64)`.  Replace a literal over-shift with `0`.  The runtime
+ABI stays at 23.
+
+Tests: `lang/tests/driver/test_integer_shift_overcount.py`.
+
 ### A consuming intrinsic takes a named non-Copy value only as `move a`
 
 **LANGUAGE_BUG: `core.drop_value(a)` and `mem.replace(g, a)` moved a bare name.**  The

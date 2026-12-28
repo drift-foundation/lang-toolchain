@@ -2212,6 +2212,8 @@ class Checker:
 			if isinstance(expr, H.HBinary):
 				left_ty = self._infer_expr_type(expr.left)
 				right_ty = self._infer_expr_type(expr.right)
+				if checker._is_untyped_shift_count(expr, left_ty):
+					right_ty = left_ty
 				string_left = left_ty == checker._string_type
 				string_right = right_ty == checker._string_type
 				if string_left or string_right:
@@ -4006,6 +4008,13 @@ class Checker:
 							)
 						)
 
+	def _is_untyped_shift_count(self, expr: "H.HBinary", left_ty: Optional[TypeId]) -> bool:
+		"""True for the count of `x << 3` with `x: Uint` or `Uint64`: the type
+		checker gives such a literal the type of `x`."""
+		from lang.driftc import stage1 as H
+
+		return expr.op in (H.BinaryOp.SHL, H.BinaryOp.SHR) and isinstance(expr.right, H.HLiteralInt) and left_ty in (self._uint_type, self._uint64_type)
+
 	def _bitwise_validator_on_expr(self, expr: "H.HExpr", ctx: "_TypingContext") -> None:
 		"""
 		Validate bitwise operators and shifts.
@@ -4037,6 +4046,8 @@ class Checker:
 		):
 			left_ty = ctx.infer(expr.left)
 			right_ty = ctx.infer(expr.right)
+			if self._is_untyped_shift_count(expr, left_ty):
+				right_ty = left_ty
 			if left_ty is not None and right_ty is not None and not (left_ty == right_ty and left_ty in (uint_ty, self._uint64_type)):
 				ctx._append_diag(
 					_chk_diag(

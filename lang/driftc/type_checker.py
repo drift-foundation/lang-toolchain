@@ -4281,6 +4281,26 @@ class TypeChecker:
 				return False
 			return True
 
+		def _check_shift_literal_count(count: H.HExpr, operand_ty: TypeId | None) -> None:
+			"""Reject a shift whose count is written as an integer literal at or
+			above the operand's bit width (spec 3.1.1).  Any other count is
+			accepted: lowering makes an over-wide one yield 0."""
+			if operand_ty not in (self._uint, self._uint64):
+				return
+			if not isinstance(count, (H.HLiteralInt, H.HLiteralUint, H.HLiteralUint64)):
+				return
+			width = 64 if operand_ty == self._uint64 else self.type_table.word_bits
+			if count.value < width:
+				return
+			diagnostics.append(
+				_tc_diag(
+					message=f"shift count {count.value} is out of range: '{self.type_table.get(operand_ty).name}' is {width} bits wide, so a literal count must be less than {width}",
+					severity="error",
+					span=getattr(count, "loc", Span()),
+					code="E-SHIFT-COUNT-RANGE",
+				)
+			)
+
 		def _reject_zst_array(elem: TypeId, *, span: Span) -> bool:
 			if _is_zero_sized_type(elem):
 				diagnostics.append(
@@ -12134,6 +12154,10 @@ class TypeChecker:
 					return new_e, new_ty
 				expr.left, left_ty = _maybe_deref_arm_binder(expr.left, left_ty)
 				expr.right, right_ty = _maybe_deref_arm_binder(expr.right, right_ty)
+				if expr.op in (H.BinaryOp.SHL, H.BinaryOp.SHR) and expr.left is not left_expr and isinstance(expr.right, H.HLiteralInt):
+					# The count was typed against the binder's `&T`; type it
+					# against the loaded value.
+					right_ty = type_expr(expr.right, expected_type=left_ty)
 				if expr.op in (H.BinaryOp.DIV, H.BinaryOp.MOD):
 					_check_integer_divisor(left_ty, expr.right)
 				if left_ty == self._string and right_ty == self._string:
@@ -12249,6 +12273,8 @@ class TypeChecker:
 					H.BinaryOp.SHL,
 					H.BinaryOp.SHR,
 				):
+					if expr.op in (H.BinaryOp.SHL, H.BinaryOp.SHR) and left_ty == right_ty:
+						_check_shift_literal_count(expr.right, left_ty)
 					if left_ty == self._uint and right_ty == self._uint:
 						return record_expr(expr, self._uint)
 					if left_ty == self._uint64 and right_ty == self._uint64:
@@ -13507,7 +13533,9 @@ class TypeChecker:
 				is_div_rem = stmt.op in ("/=", "%=")
 				if is_div_rem:
 					_check_integer_divisor(tgt_ty, stmt.value)
-				val_ty = type_expr(stmt.value, expected_type=tgt_ty if is_div_rem and isinstance(stmt.value, H.HLiteralInt) else None)
+				# An untyped literal count takes the target's type, as in `x << 3`.
+				is_shift = stmt.op in ("<<=", ">>=")
+				val_ty = type_expr(stmt.value, expected_type=tgt_ty if (is_div_rem or is_shift) and isinstance(stmt.value, H.HLiteralInt) else None)
 
 				def _base_lookup(hv: object) -> Optional[PlaceBase]:
 					bid = getattr(hv, "binding_id", None)
@@ -13614,6 +13642,8 @@ class TypeChecker:
 								span=getattr(stmt, "loc", Span()),
 							)
 						)
+					elif is_shift and val_ty == tgt_ty:
+						_check_shift_literal_count(stmt.value, tgt_ty)
 			elif isinstance(stmt, H.HExprStmt):
 				# `h.res;` evaluates and drops the field, so it is a by-value read of it.
 				expr_ty = type_expr(stmt.expr, used_as_value=isinstance(stmt.expr, H.HField))

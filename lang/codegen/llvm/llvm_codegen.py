@@ -1346,6 +1346,13 @@ class LlvmModuleBuilder:
 	def ensure_comdat(self, name: str) -> None:
 		self.comdats.add(name)
 
+	def _exit_code_lines(self) -> list[str]:
+		"""Return `%ret`, the `Int` result of the Drift main, as a C `int`."""
+		int_llty = self._llty(DRIFT_INT_TYPE)
+		if int_llty == "i32":
+			return ["  ret i32 %ret"]
+		return [f"  %trunc = trunc {int_llty} %ret to i32", "  ret i32 %trunc"]
+
 	def emit_entry_wrapper(self, drift_main: str = "drift_main", install_process_preamble: bool = False, root_vt: bool = True) -> None:
 		"""
 		Emit a tiny OS entrypoint wrapper that calls `@drift_main` and truncs to i32.
@@ -1365,8 +1372,7 @@ class LlvmModuleBuilder:
 			lines.extend(
 				[
 					f"  %ret = call {self._llty(DRIFT_INT_TYPE)} @drift_run_main_on_vt(ptr {_llvm_fn_sym(drift_main)})",
-					f"  %trunc = trunc {self._llty(DRIFT_INT_TYPE)} %ret to i32",
-					"  ret i32 %trunc",
+					*self._exit_code_lines(),
 					"}",
 				]
 			)
@@ -1374,8 +1380,7 @@ class LlvmModuleBuilder:
 			lines.extend(
 				[
 					f"  %ret = call {self._llty(DRIFT_INT_TYPE)} {_llvm_fn_sym(drift_main)}()",
-					f"  %trunc = trunc {self._llty(DRIFT_INT_TYPE)} %ret to i32",
-					"  ret i32 %trunc",
+					*self._exit_code_lines(),
 					"}",
 				]
 			)
@@ -1432,8 +1437,7 @@ class LlvmModuleBuilder:
 			lines.extend(
 				[
 					f"  %ret = call {self._llty(DRIFT_INT_TYPE)} @drift_run_main_on_vt(ptr @drift_main_argv_thunk)",
-					f"  %trunc = trunc {self._llty(DRIFT_INT_TYPE)} %ret to i32",
-					"  ret i32 %trunc",
+					*self._exit_code_lines(),
 					"}",
 				]
 			)
@@ -1459,8 +1463,7 @@ class LlvmModuleBuilder:
 					f"  %tmp2 = insertvalue {array_type} %tmp1, {self._llty(DRIFT_INT_TYPE)} %gen, {ARRAY_GEN_IDX}",
 					f"  %argv_typed = insertvalue {array_type} %tmp2, ptr %data_raw, {ARRAY_PTR_IDX}",
 					f"  %ret = call {self._llty(DRIFT_INT_TYPE)} {_llvm_fn_sym(user_main)}({array_type} %argv_typed)",
-					f"  %trunc = trunc {self._llty(DRIFT_INT_TYPE)} %ret to i32",
-					"  ret i32 %trunc",
+					*self._exit_code_lines(),
 					"}",
 				]
 			)
@@ -1873,13 +1876,13 @@ class LlvmModuleBuilder:
 					f"declare {self._llty(DRIFT_INT_TYPE)} @drift_atomic_compare_exchange_observed_uint(ptr, {self._llty(DRIFT_INT_TYPE)}, {self._llty(DRIFT_INT_TYPE)}, {self._llty(DRIFT_INT_TYPE)}, {self._llty(DRIFT_INT_TYPE)})",
 					f"declare {self._llty(DRIFT_INT_TYPE)} @drift_atomic_fetch_add_uint(ptr, {self._llty(DRIFT_INT_TYPE)}, {self._llty(DRIFT_INT_TYPE)})",
 					f"declare {self._llty(DRIFT_INT_TYPE)} @drift_atomic_fetch_sub_uint(ptr, {self._llty(DRIFT_INT_TYPE)}, {self._llty(DRIFT_INT_TYPE)})",
-					f"declare {self._llty(DRIFT_INT_TYPE)} @drift_atomic_load_uint64(ptr, {self._llty(DRIFT_INT_TYPE)})",
-					f"declare void @drift_atomic_store_uint64(ptr, {self._llty(DRIFT_INT_TYPE)}, {self._llty(DRIFT_INT_TYPE)})",
-					f"declare {self._llty(DRIFT_INT_TYPE)} @drift_atomic_exchange_uint64(ptr, {self._llty(DRIFT_INT_TYPE)}, {self._llty(DRIFT_INT_TYPE)})",
-					f"declare i8 @drift_atomic_compare_exchange_uint64(ptr, {self._llty(DRIFT_INT_TYPE)}, {self._llty(DRIFT_INT_TYPE)}, {self._llty(DRIFT_INT_TYPE)}, {self._llty(DRIFT_INT_TYPE)})",
-						f"declare {self._llty(DRIFT_INT_TYPE)} @drift_atomic_compare_exchange_observed_uint64(ptr, {self._llty(DRIFT_INT_TYPE)}, {self._llty(DRIFT_INT_TYPE)}, {self._llty(DRIFT_INT_TYPE)}, {self._llty(DRIFT_INT_TYPE)})",
-						f"declare {self._llty(DRIFT_INT_TYPE)} @drift_atomic_fetch_add_uint64(ptr, {self._llty(DRIFT_INT_TYPE)}, {self._llty(DRIFT_INT_TYPE)})",
-						f"declare {self._llty(DRIFT_INT_TYPE)} @drift_atomic_fetch_sub_uint64(ptr, {self._llty(DRIFT_INT_TYPE)}, {self._llty(DRIFT_INT_TYPE)})",
+					f"declare {DRIFT_U64_TYPE} @drift_atomic_load_uint64(ptr, {self._llty(DRIFT_INT_TYPE)})",
+					f"declare void @drift_atomic_store_uint64(ptr, {DRIFT_U64_TYPE}, {self._llty(DRIFT_INT_TYPE)})",
+					f"declare {DRIFT_U64_TYPE} @drift_atomic_exchange_uint64(ptr, {DRIFT_U64_TYPE}, {self._llty(DRIFT_INT_TYPE)})",
+					f"declare i8 @drift_atomic_compare_exchange_uint64(ptr, {DRIFT_U64_TYPE}, {DRIFT_U64_TYPE}, {self._llty(DRIFT_INT_TYPE)}, {self._llty(DRIFT_INT_TYPE)})",
+						f"declare {DRIFT_U64_TYPE} @drift_atomic_compare_exchange_observed_uint64(ptr, {DRIFT_U64_TYPE}, {DRIFT_U64_TYPE}, {self._llty(DRIFT_INT_TYPE)}, {self._llty(DRIFT_INT_TYPE)})",
+						f"declare {DRIFT_U64_TYPE} @drift_atomic_fetch_add_uint64(ptr, {DRIFT_U64_TYPE}, {self._llty(DRIFT_INT_TYPE)})",
+						f"declare {DRIFT_U64_TYPE} @drift_atomic_fetch_sub_uint64(ptr, {DRIFT_U64_TYPE}, {self._llty(DRIFT_INT_TYPE)})",
 						f"declare void @drift_atomic_thread_fence({self._llty(DRIFT_INT_TYPE)})",
 						f"declare void @drift_atomic_signal_fence({self._llty(DRIFT_INT_TYPE)})",
 						"",
@@ -3083,6 +3086,10 @@ class _FuncBuilder:
 				raise NotImplementedError(
 					f"LLVM codegen v1: CastScalar type mismatch (have {val_ty}, expected {src_tag})"
 				)
+			# A constant that both types represent keeps its value through the cast.
+			known = self.const_values.get(val)
+			if known is not None and 0 <= known < 1 << (min(src_bits, dst_bits) - 1):
+				self.const_values[dest] = known
 			if src_bits == dst_bits:
 				self.lines.append(f"  {dest} = add {self._llty(dst_tag)} {val}, 0")
 				self.value_types[dest] = dst_tag
@@ -6252,15 +6259,15 @@ class _FuncBuilder:
 			if instr.fn_id.name == "atomic_load_uint64":
 				if dest is None:
 					raise NotImplementedError("LLVM codegen v1: atomic_load_uint64 result must be captured")
-				self.lines.append(f"  {dest} = call {self._llty(DRIFT_INT_TYPE)} @drift_atomic_load_uint64(ptr {field_ptr}, {self._llty(DRIFT_INT_TYPE)} {order_val})")
-				self.value_types[dest] = self._llty(DRIFT_INT_TYPE)
+				self.lines.append(f"  {dest} = call {DRIFT_U64_TYPE} @drift_atomic_load_uint64(ptr {field_ptr}, {self._llty(DRIFT_INT_TYPE)} {order_val})")
+				self.value_types[dest] = DRIFT_U64_TYPE
 				return
 			if instr.fn_id.name == "atomic_store_uint64":
 				if len(instr.args) != 3:
 					raise NotImplementedError("LLVM codegen v1: atomic_store_uint64 expects 3 args")
 				val = self._map_value(instr.args[1])
 				order_val = self._map_value(instr.args[2])
-				self.lines.append(f"  call void @drift_atomic_store_uint64(ptr {field_ptr}, {self._llty(DRIFT_INT_TYPE)} {val}, {self._llty(DRIFT_INT_TYPE)} {order_val})")
+				self.lines.append(f"  call void @drift_atomic_store_uint64(ptr {field_ptr}, {DRIFT_U64_TYPE} {val}, {self._llty(DRIFT_INT_TYPE)} {order_val})")
 				if dest:
 					raise NotImplementedError("LLVM codegen v1: atomic_store_uint64 returns Void; result cannot be captured")
 				return
@@ -6269,8 +6276,8 @@ class _FuncBuilder:
 					raise NotImplementedError("LLVM codegen v1: atomic_exchange_uint64 expects 3 args and captures result")
 				val = self._map_value(instr.args[1])
 				order_val = self._map_value(instr.args[2])
-				self.lines.append(f"  {dest} = call {self._llty(DRIFT_INT_TYPE)} @drift_atomic_exchange_uint64(ptr {field_ptr}, {self._llty(DRIFT_INT_TYPE)} {val}, {self._llty(DRIFT_INT_TYPE)} {order_val})")
-				self.value_types[dest] = self._llty(DRIFT_INT_TYPE)
+				self.lines.append(f"  {dest} = call {DRIFT_U64_TYPE} @drift_atomic_exchange_uint64(ptr {field_ptr}, {DRIFT_U64_TYPE} {val}, {self._llty(DRIFT_INT_TYPE)} {order_val})")
+				self.value_types[dest] = DRIFT_U64_TYPE
 				return
 			if instr.fn_id.name == "atomic_compare_exchange_uint64":
 				if dest is None or len(instr.args) != 5:
@@ -6280,7 +6287,7 @@ class _FuncBuilder:
 				success_order_val = self._map_value(instr.args[3])
 				failure_order_val = self._map_value(instr.args[4])
 				raw = self._fresh("abool")
-				self.lines.append(f"  {raw} = call i8 @drift_atomic_compare_exchange_uint64(ptr {field_ptr}, {self._llty(DRIFT_INT_TYPE)} {expected_val}, {self._llty(DRIFT_INT_TYPE)} {desired_val}, {self._llty(DRIFT_INT_TYPE)} {success_order_val}, {self._llty(DRIFT_INT_TYPE)} {failure_order_val})")
+				self.lines.append(f"  {raw} = call i8 @drift_atomic_compare_exchange_uint64(ptr {field_ptr}, {DRIFT_U64_TYPE} {expected_val}, {DRIFT_U64_TYPE} {desired_val}, {self._llty(DRIFT_INT_TYPE)} {success_order_val}, {self._llty(DRIFT_INT_TYPE)} {failure_order_val})")
 				self._bool_from_storage(raw, dest=dest)
 				self.value_types[dest] = "i1"
 				return
@@ -6291,24 +6298,24 @@ class _FuncBuilder:
 				desired_val = self._map_value(instr.args[2])
 				success_order_val = self._map_value(instr.args[3])
 				failure_order_val = self._map_value(instr.args[4])
-				self.lines.append(f"  {dest} = call {self._llty(DRIFT_INT_TYPE)} @drift_atomic_compare_exchange_observed_uint64(ptr {field_ptr}, {self._llty(DRIFT_INT_TYPE)} {expected_val}, {self._llty(DRIFT_INT_TYPE)} {desired_val}, {self._llty(DRIFT_INT_TYPE)} {success_order_val}, {self._llty(DRIFT_INT_TYPE)} {failure_order_val})")
-				self.value_types[dest] = self._llty(DRIFT_INT_TYPE)
+				self.lines.append(f"  {dest} = call {DRIFT_U64_TYPE} @drift_atomic_compare_exchange_observed_uint64(ptr {field_ptr}, {DRIFT_U64_TYPE} {expected_val}, {DRIFT_U64_TYPE} {desired_val}, {self._llty(DRIFT_INT_TYPE)} {success_order_val}, {self._llty(DRIFT_INT_TYPE)} {failure_order_val})")
+				self.value_types[dest] = DRIFT_U64_TYPE
 				return
 			if instr.fn_id.name == "atomic_fetch_add_uint64":
 				if dest is None or len(instr.args) != 3:
 					raise NotImplementedError("LLVM codegen v1: atomic_fetch_add_uint64 expects 3 args and captures result")
 				val = self._map_value(instr.args[1])
 				order_val = self._map_value(instr.args[2])
-				self.lines.append(f"  {dest} = call {self._llty(DRIFT_INT_TYPE)} @drift_atomic_fetch_add_uint64(ptr {field_ptr}, {self._llty(DRIFT_INT_TYPE)} {val}, {self._llty(DRIFT_INT_TYPE)} {order_val})")
-				self.value_types[dest] = self._llty(DRIFT_INT_TYPE)
+				self.lines.append(f"  {dest} = call {DRIFT_U64_TYPE} @drift_atomic_fetch_add_uint64(ptr {field_ptr}, {DRIFT_U64_TYPE} {val}, {self._llty(DRIFT_INT_TYPE)} {order_val})")
+				self.value_types[dest] = DRIFT_U64_TYPE
 				return
 			if instr.fn_id.name == "atomic_fetch_sub_uint64":
 				if dest is None or len(instr.args) != 3:
 					raise NotImplementedError("LLVM codegen v1: atomic_fetch_sub_uint64 expects 3 args and captures result")
 				val = self._map_value(instr.args[1])
 				order_val = self._map_value(instr.args[2])
-				self.lines.append(f"  {dest} = call {self._llty(DRIFT_INT_TYPE)} @drift_atomic_fetch_sub_uint64(ptr {field_ptr}, {self._llty(DRIFT_INT_TYPE)} {val}, {self._llty(DRIFT_INT_TYPE)} {order_val})")
-				self.value_types[dest] = self._llty(DRIFT_INT_TYPE)
+				self.lines.append(f"  {dest} = call {DRIFT_U64_TYPE} @drift_atomic_fetch_sub_uint64(ptr {field_ptr}, {DRIFT_U64_TYPE} {val}, {self._llty(DRIFT_INT_TYPE)} {order_val})")
+				self.value_types[dest] = DRIFT_U64_TYPE
 				return
 			raise NotImplementedError(f"LLVM codegen v1: unsupported lang.atomic intrinsic {callee_sym}")
 			if instr.fn_id.name == "vt_join":
@@ -9819,12 +9826,41 @@ class _FuncBuilder:
 				f"LLVM codegen v1: integer binop requires matching Int/Uint operands (have {left_ty}, {right_ty})"
 			)
 		op_str = self._map_binop(instr.op, unsigned=unsigned)
+		if instr.op in (BinaryOp.SHL, BinaryOp.SHR):
+			self._emit_shift(dest, op_str, int_ty, left, right)
+			return
 		dest_ty = int_ty if not op_str.startswith("icmp") else "i1"
 		self.value_types[dest] = dest_ty
 		emit_int_ty = self._llty(int_ty)
 		if instr.op in (BinaryOp.DIV, BinaryOp.MOD):
 			self._guard_integer_division(instr, emit_int_ty, left, right, unsigned=unsigned)
 		self.lines.append(f"  {dest} = {op_str} {emit_int_ty} {left}, {right}")
+
+	def _emit_shift(self, dest: str, op_str: str, int_ty: str, left: str, count: str) -> None:
+		"""Emit a `shl`/`lshr` whose result is 0 when `count` is at or above the
+		operand width (spec 3.1.1).
+
+		LLVM makes such a shift poison, so its result is only selected when the
+		count is in range.  `count` has the operand's own unsigned type, so the
+		width compare neither widens nor narrows it.  A count known to be in
+		range (`const_values`: literals, named constants, and casts of them)
+		gets the bare instruction.
+
+		The two temporaries carry a leading dot: a parameter keeps its source
+		name in the IR, and no source name can contain a dot.
+		"""
+		llty = self._llty(int_ty)
+		width = int(llty[1:])
+		self.value_types[dest] = int_ty
+		known_count = self.const_values.get(count)
+		if known_count is not None and 0 <= known_count < width:
+			self.lines.append(f"  {dest} = {op_str} {llty} {left}, {count}")
+			return
+		shifted = self._fresh(".shifted")
+		over = self._fresh(".shift_over")
+		self.lines.append(f"  {shifted} = {op_str} {llty} {left}, {count}")
+		self.lines.append(f"  {over} = icmp uge {llty} {count}, {width}")
+		self.lines.append(f"  {dest} = select i1 {over}, {llty} 0, {llty} {shifted}")
 
 	def _assert_acyclic(self) -> None:
 		pass

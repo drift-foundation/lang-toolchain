@@ -9115,6 +9115,16 @@ def compile_stubbed_funcs(
 	return mir_funcs_by_id
 
 
+def _modules_depending_on(module: str, module_deps: Mapping[str, set[str]]) -> set[str]:
+	"""`module` and every module that imports it, directly or not."""
+	found = {module}
+	while True:
+		more = {mid for mid, deps in module_deps.items() if mid not in found and not found.isdisjoint(deps)}
+		if not more:
+			return found
+		found |= more
+
+
 @_with_compile_recursion_headroom
 def compile_to_llvm_ir_for_tests(
 	func_hirs: Mapping[FunctionId | str, H.HBlock],
@@ -9133,6 +9143,7 @@ def compile_to_llvm_ir_for_tests(
 	debug_enabled: bool = True,
 	root_vt: bool = True,
 	provenance_build_info: dict | None = None,
+	word_bits: int | None = None,
 ) -> tuple[str, CheckedProgramById]:
 	"""
 	End-to-end helper: HIR -> MIR -> throw checks -> SSA -> LLVM IR for tests.
@@ -9142,6 +9153,9 @@ def compile_to_llvm_ir_for_tests(
 	`entry`) returning `Int`, `String`, or `FnResult<Int, Error>` and uses the
 	v1 ABI.
 	Returns IR text and the CheckedProgramById so callers can assert diagnostics.
+	The type table holds the target's pointer width, for checking and lowering
+	alike.  `word_bits` sets it on the table made here when none is passed (the
+	default is the host's); with a table it may only repeat that table's width.
 
 	Phase timing (`lang/driftc/_events.py`): this helper does NOT install
 	its own sink.  Callers that want a `timings_summary()` install one
@@ -9154,7 +9168,9 @@ def compile_to_llvm_ir_for_tests(
 	allocations, no clock reads -- so the hot test path pays nothing.
 	"""
 	func_hirs_by_id, signatures_by_id, fn_ids_by_name = _normalize_func_maps(func_hirs, signatures)
-	shared_type_table = type_table or TypeTable()
+	shared_type_table = type_table if type_table is not None else TypeTable(word_bits=_target_word_bits(word_bits))
+	if word_bits is not None and word_bits != shared_type_table.word_bits:
+		raise ValueError(f"word_bits={word_bits} contradicts the type table, which is for a {shared_type_table.word_bits}-bit target")
 
 	reserved = _reserved_module_ids(func_hirs_by_id, signatures_by_id)
 	if reserved and reserved_namespace_policy is ReservedNamespacePolicy.ENFORCE:
@@ -9220,6 +9236,16 @@ def compile_to_llvm_ir_for_tests(
 		mir_funcs = {fn_id: fn for fn_id, fn in mir_funcs.items() if fn_id not in generic_templates}
 		if ssa_funcs is not None:
 			ssa_funcs = {fn_id: fn for fn_id, fn in ssa_funcs.items() if fn_id not in generic_templates}
+	if shared_type_table.word_bits != 64:
+		# `std.time` cannot be lowered for this target, and the CLI has already
+		# rejected a program that depends on it.  A source build still carries
+		# the stdlib modules the program does not import, so leave out
+		# `std.time` and every module that depends on it: nothing kept can
+		# refer to them.
+		time_modules = _modules_depending_on("std.time", module_deps or {})
+		mir_funcs = {fn_id: fn for fn_id, fn in mir_funcs.items() if fn_id.module not in time_modules}
+		if ssa_funcs is not None:
+			ssa_funcs = {fn_id: fn for fn_id, fn in ssa_funcs.items() if fn_id.module not in time_modules}
 
 	# Lower module to LLVM IR and append the OS entry wrapper when needed.
 	rename_map: dict[FunctionId, str] = {}
@@ -9333,7 +9359,7 @@ def compile_to_llvm_ir_for_tests(
 				module_exports=module_exports,
 				rename_map=rename_map,
 				argv_wrapper=argv_wrapper,
-				word_bits=host_word_bits(),
+				word_bits=shared_type_table.word_bits,
 				debug_enabled=debug_enabled,
 				provenance_git_sha=_toolchain_git_sha(),
 				# Mirror the CLI's build-profile resolution so e2e fixtures
@@ -10057,6 +10083,8 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 	entry_module, entry_name = _parse_entry_spec(args.entry)
 	if args.target_word_bits is None and _TEST_TARGET_WORD_BITS is not None:
 		args.target_word_bits = _TEST_TARGET_WORD_BITS
+	# Resolved once, so that parsing, checking and lowering use one width.
+	args.target_word_bits = _target_word_bits(args.target_word_bits)
 
 	source_paths: list[Path] = list(args.source)
 	source_path = source_paths[0]
@@ -14640,6 +14668,16 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 		if args.json:
 			_emit_compile_json({"exit_code": 0, "diagnostics": []})
 		return 0
+
+	# The runtime archives are built for the host, so a module with another
+	# pointer width would link against them and then run with wrong layouts.
+	if args.target_word_bits != host_word_bits():
+		msg = f"cannot link a program for a {args.target_word_bits}-bit target: the runtime is built for this {host_word_bits()}-bit host; use --emit-ir without -o"
+		if args.json:
+			_emit_compile_json({"exit_code": 1, "diagnostics": [{"phase": "codegen", "message": msg, "code": "E_LINK_TARGET_WIDTH", "severity": "error", "file": "<source>", "line": None, "column": None}]})
+		else:
+			print(f"{_diag_label(None, source_path)}:?:?: error: {msg} [E_LINK_TARGET_WIDTH]", file=sys.stderr)
+		return 1
 
 	clang = shutil.which("clang")
 	if clang is None:
