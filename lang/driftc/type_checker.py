@@ -10018,6 +10018,11 @@ class TypeChecker:
 					# Mirrors `_split_lift_place_chain` in stage1 borrow materialize,
 					# which lifts the rvalue base into a temp so the projection
 					# becomes a valid place — that pass runs after the type-checker.
+					# In a lambda the definition check precedes standalone borrow materialization.
+					# Record this approved shared rvalue borrow so that check visits the operand
+					# (including any moves) without demanding a place for the temporary.
+					if lambda_return_observation_stack:
+						expr.allow_rvalue = True
 					inner_ty = type_expr(expr.subject, used_as_value=True, defer_value_use=True)
 					ref_ty = self.type_table.ensure_ref(inner_ty) if inner_ty is not None else self._unknown
 					return record_expr(expr, ref_ty)

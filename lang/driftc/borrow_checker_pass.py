@@ -2227,8 +2227,7 @@ class BorrowChecker:
 				self._consume_place_value(state, place, consuming=consume, span=getattr(expr, "loc", Span()))
 			return
 		if isinstance(expr, H.HLambda):
-			# Only what building the lambda does to this function: the body is type-checked as a function of its own
-			# when it is lowered, and checked there (`from_typed_fn(.., lambda_captures=..)`).
+			# Only creation affects this flow. The definition and the specialized body each get a separate check.
 			self._apply_lambda_capture_moves(state, expr)
 			return
 		if isinstance(expr, H.HBorrow):
@@ -3004,13 +3003,9 @@ class BorrowChecker:
 						self._set_state(state, Place(base), PlaceState.VALID)
 				elif isinstance(stmt, H.HAssign):
 					tgt_place = place_from_expr(stmt.target, base_lookup=self.base_lookup)
-					if (
-						isinstance(stmt.value, H.HBorrow)
-						and isinstance(stmt.target, H.HPlaceExpr)
-						and not stmt.target.projections
-						and isinstance(stmt.target.base, H.HVar)
-					):
-						bid = getattr(stmt.target.base, "binding_id", None)
+					# Lambda definitions still have raw HVar targets, standalone bodies have HPlaceExpr.
+					if isinstance(stmt.value, H.HBorrow):
+						bid = _rebound_binding_id(stmt)
 						if bid is not None and self.binding_types is not None:
 							ty = self.binding_types.get(bid)
 							if ty is not None and self.type_table.get(ty).kind is TypeKind.REF:

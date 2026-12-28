@@ -3291,7 +3291,7 @@ def _hidden_lambda_body(
 	wrap_value_tail: bool,
 	is_terminal_call: "Callable[[H.HExpr], bool]",
 ) -> "H.HBlock":
-	"""Standalone hidden-function body for a deep-copied lambda.
+	"""Standalone body for definition-time checking or a deep-copied hidden function.
 
 	Runs BEFORE `normalize_hir` and never mutates the input.  An
 	expression body becomes a single `HReturn`.  When `wrap_value_tail`
@@ -3334,6 +3334,52 @@ def _hidden_lambda_body(
 		return body
 	ret = H.HReturn(value=last.expr, loc=getattr(last.expr, "loc", None) or Span())
 	return H.HBlock(statements=[*body.statements[:-1], ret])
+
+
+def _lambda_body_captures(lam: H.HLambda) -> list[C.HCapture]:
+	# An implicit capture has the span of its first use, which a bare name may lack.
+	return [cap if cap.span.line is not None else replace(cap, span=lam.loc) for cap in lam.captures]
+
+
+def _borrow_check_lambda_definitions(typed_fns, lambda_specs, signatures_by_id, semantic_world) -> list[Diagnostic]:
+	"""Check each lambda in the type environment of its definition, before choosing an output.
+
+	At this point node and binding ids are local to the enclosing named function. Keep its
+	type tables (including generic Copy bounds), but give every body its own flow state.
+	Stored function pointers have already replaced their lambdas in the HIR. Their specs
+	retain the original bodies and the call info partitioned out of the enclosing function.
+	"""
+	from lang.driftc.stage1.node_ids import iter_hir_walk
+
+	diags: list[Diagnostic] = []
+	seen: set[int] = set()
+	table = semantic_world.type_table
+
+	def check_tree(origin, root, call_info) -> None:
+		for lam in iter_hir_walk(root):
+			if not isinstance(lam, H.HLambda) or id(lam) in seen:
+				continue
+			seen.add(id(lam))
+			# A value tail consumes its result just like a return. The original expression
+			# ids still index the definition's tables, so don't renumber with normalize_hir.
+			stmts = lam.body_block.statements if lam.body_block is not None else []
+			tail_ty = origin.expr_types.get(stmts[-1].expr.node_id) if stmts and isinstance(stmts[-1], H.HExprStmt) else None
+			wrap_tail = tail_ty is not None and table.get(tail_ty).kind not in (TypeKind.UNKNOWN, TypeKind.VOID)
+			body = _hidden_lambda_body(lam, wrap_value_tail=wrap_tail, is_terminal_call=_hidden_lambda_terminal_call_predicate(call_info, signatures_by_id))
+			captures = _lambda_body_captures(lam)
+			kinds = dict(origin.binding_place_kind)
+			for cap in captures:
+				kinds[cap.key.root_local] = PlaceKind.CAPTURE
+			view = replace(origin, body=body, binding_place_kind=kinds, call_info_by_callsite_id=call_info)
+			bc = BorrowChecker.from_typed_fn(view, type_table=table, signatures_by_id=signatures_by_id, semantic_world=semantic_world, lambda_captures=captures)
+			for diag in bc.check_block(body):
+				diags.append(diag if diag.span.line is not None else replace(diag, span=lam.loc))
+
+	for origin in typed_fns.values():
+		check_tree(origin, origin.body, origin.call_info_by_callsite_id)
+	for spec in lambda_specs:
+		check_tree(typed_fns[spec.origin_fn_id], spec.lambda_expr, spec.call_info_by_callsite_id)
+	return diags
 
 
 @_with_compile_recursion_headroom
@@ -6503,9 +6549,8 @@ def compile_stubbed_funcs(
 	def _borrow_check_lambda_body(typed_fn, captures) -> bool:
 		"""Borrow-check a lambda body that was type-checked as a function of its own; False when it has errors.
 
-		The enclosing function's check treats the lambda as opaque (it applies the capture moves and loans only), so this
-		is the one check of the body.  It runs on the body that is lowered next.  `captures` are the lambda's captures
-		with the binding ids the body uses for their roots."""
+		The CLI already checked the definition. Check the concrete body again after specialization,
+		normalization and capture remapping, including for callers that enter directly at lowering."""
 		bc = BorrowChecker.from_typed_fn(
 			typed_fn,
 			type_table=shared_type_table,
@@ -7434,10 +7479,7 @@ def compile_stubbed_funcs(
 				if any(d.severity == "error" for d in _nested_lam_res.diagnostics):
 					type_diags.extend(_nested_lam_res.diagnostics)
 					continue
-			# An implicit capture has the span of its first use, which a bare name does not carry: point at the lambda then.
-			_lam_loc = getattr(spec.lambda_expr, "loc", None)
-			_body_captures = [cap if cap.span.line is not None or not isinstance(_lam_loc, Span) else C.HCapture(kind=cap.kind, key=cap.key, span=_lam_loc) for cap in lam.captures or []]
-			if not _borrow_check_lambda_body(hidden_typed_fn, _body_captures):
+			if not _borrow_check_lambda_body(hidden_typed_fn, _lambda_body_captures(lam)):
 				continue
 			hidden_ret_type = spec.return_type_id
 			if shared_type_table is not None:
@@ -13296,6 +13338,7 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 		)
 		borrow_diags.extend(bc.check_block(typed_fn.body))
 
+	borrow_diags.extend(_borrow_check_lambda_definitions(typed_fns, type_checker.lambda_fn_specs(), signatures_by_id_all, semantic_world))
 	if borrow_diags:
 		_assert_all_phased(borrow_diags, context="borrowcheck")
 		if args.json:

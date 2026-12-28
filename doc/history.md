@@ -473,6 +473,19 @@ Pinned by the e2e fixtures `branch_only_temporary_destroyed`,
 `lang/tests/driver/test_branch_only_temporary.py`) and by
 `lang/tests/stage2/test_drop_flags_branch_only_temporary.py`.
 
+### Lambda bodies are borrow-checked at definition
+
+The compiler now reports borrow errors in a lambda even when no one
+instantiates its enclosing generic function. A library build points to
+the offending use in the library source. A check with `--test-build-only`
+and no output runs the same check for callbacks, immediately invoked
+lambdas and stored function pointers, including nested lambdas.
+
+Previously these errors surfaced only when the compiler lowered a
+concrete body. Code that now fails must finish using a value before
+moving it and end conflicting borrows before writing to it. No standard
+library or example needed a change. The runtime ABI remains 23.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`
