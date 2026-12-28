@@ -23,28 +23,8 @@ NATIVE_EXTENSIONS = frozenset({".c", ".h", ".S"})
 RUNTIME_VARIANTS = ("default", "debug", "asan", "alloc_track")
 
 
-def install_flocker(repo_root: Path, dist: Path) -> None:
-	"""Copy the flocker host-local slot wrapper into dist/bin.
-
-	flocker is a generic bash utility (no Drift coupling) used by
-	certification runners that need a global concurrency cap across
-	multiple test lanes. Ships in bin/ so it lands on PATH alongside
-	drift/driftc post-deploy.
-	"""
-	src = repo_root / "bin" / "flocker"
-	if not src.exists():
-		raise RuntimeError(f"{src} not found in source tree")
-	out = dist / "bin" / "flocker"
-	out.parent.mkdir(parents=True, exist_ok=True)
-	shutil.copy2(str(src), str(out))
-	out.chmod(0o755)
-	print(f"[deploy] installed: {out}", flush=True)
-
-
-# CI scripts shipped under `lib/tools/` in the distribution.  Unlike `bin/`
-# artifacts (the PEX `driftc`/`drift` compiler, the host-general bash `flocker`),
-# these are NOT on PATH and NOT peers of the compiler — they are a library of
-# reusable CI components and require a host `python3`.  `lib/tools/` keeps them
+# CI scripts shipped under `lib/tools/` in the distribution. These reusable
+# CI components require a host `python3`.  `lib/tools/` keeps them
 # out of the public `bin/` surface and the top-level layout
 # (bin/lib/doc/examples) unchanged.  Each entry maps a source path to its
 # `drift_`-prefixed dest name under `lib/tools/`.
@@ -64,12 +44,8 @@ def bundle_dev_tools(repo_root: Path, dist: Path) -> None:
 
 	Ships the shared test-runner (`drift_test_run.py`) and its budget helper
 	(`drift_pytest_jobs.py`) so teams can consume the runner from a staged
-	toolchain at the `lib/tools/` path `doc/test-run.md` references.  These are
-	CI machinery, not installed user-facing binaries — kept out of `bin/` and
-	off PATH, and (unlike the PEX/bash artifacts in `bin/`) they require a host
-	`python3`.  `drift_test_run.py` finds the `bin/` siblings
-	(`flocker`/`driftc`/`drift`) by walking up to the distribution root, so this
-	`lib/tools/` placement resolves at runtime.
+	toolchain at the `lib/tools/` path `doc/test-run.md` references. The runner
+	finds `bin/driftc` and `bin/drift` by walking up to the distribution root.
 	"""
 	out_dir = dist / "lib" / "tools"
 	out_dir.mkdir(parents=True, exist_ok=True)
@@ -382,7 +358,8 @@ runs reuse the cache.  Override the cache location with `SCIE_BASE`.
   deployment workflow.
 - `doc/test-run.md` — the shared parallel job executor for test/perf/stress
   gates.  The tool itself ships under `lib/tools/` (CI machinery, host-`python3`,
-  not on PATH): `python3 lib/tools/drift_test_run.py …`.
+  not on PATH): `python3 lib/tools/drift_test_run.py …`. Set `FLOCKER` to the
+  pinned [host executable](https://github.com/drift-foundation/flocker) first.
 - `doc/history.md` — development history for this toolchain.
 - `doc/stdlib/index.md` — generated stdlib API reference.
 - `doc/stdlib/authoring.md` — how to write `///` doc comments that

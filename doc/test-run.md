@@ -18,9 +18,7 @@ the real adoption cost": start from it rather than hand-writing `cmd` argv.
 
 ## Where it lives
 
-It is a **CI tool, not an installed user-facing binary** — it is not on `PATH`
-and (unlike the PEX `driftc`/`drift` and the bash `flocker` in `bin/`) it
-requires a host `python3`.
+Run the CI scripts with the host `python3`. They live outside `PATH`.
 
 | Context | Path |
 |---|---|
@@ -28,12 +26,25 @@ requires a host `python3`.
 | Deployed toolchain | `lib/tools/drift_test_run.py` (budget helper: `lib/tools/drift_pytest_jobs.py`) |
 
 Run it with the host interpreter, e.g. `python3 <root>/lib/tools/drift_test_run.py …`.
-From either location it locates `bin/{flocker,driftc,drift}` by walking up to the
-toolchain/distribution root, so no path flags are needed in the common case.
+From either location it finds `bin/{driftc,drift}` by walking up to the toolchain
+root. See [certifiable test gates](certifiable-test-gates.md) for the methodology.
 
-See also: `doc/flocker.md` (the concurrency primitive), `doc/certifiable-test-gates.md`
-(the methodology this implements), and the budget helper above (the host
-concurrency-budget contract: `DRIFT_TEST_JOBS`, else the CPUs the process may use).
+## Pin the host flocker
+
+Set `FLOCKER` in the team's environment to the executable in a specific
+[flocker](https://github.com/drift-foundation/flocker) release. For example,
+
+```sh
+export FLOCKER="$HOME/opt/flocker/releases/0.4.0/flocker"
+```
+
+The runner and `just deps-check` expand a leading `~`, including one supplied
+literally by a configuration file. The dependency check prints the version
+it finds. Change the pin explicitly when upgrading. Leave `FLOCKER_DIR` unset
+so callers share the host pool at `/tmp/keepers/flocker` across scratch directories.
+
+The runner requires an executable file even for `--dry-run`. There is no
+bundled copy, default path, `PATH` search or `--flocker` override.
 
 ## Model
 
@@ -63,11 +74,20 @@ hardcoded in a plan. That default is the smallest of:
 A limit that is absent or unreadable does not count. The result is never below 1,
 and memory is not considered.
 
-Every job is wrapped in `flocker --key <pool> -j N`, so
-several concurrent runs or lanes on one host stay bounded by the *single*
-host-global flocker semaphore rather than multiplying past RAM. Because that
-shared semaphore is what bounds concurrency, the per-lane default can safely be
-every CPU the process may use; trim it only when you have a reason to.
+The runner wraps parallel jobs with the shared pool key (default `drift-jobs`)
+and serial jobs with a key per group. For example, with four slots,
+
+```sh
+"$FLOCKER" --key drift-jobs -j 4 --scope=try --pressure-gate -- COMMAND ...
+"$FLOCKER" --key serial-bench -j 1 --scope=try --pressure-gate -- COMMAND ...
+```
+
+The shared keys bound concurrency across runs. With `--scope=try`, flocker
+asks systemd for a separate scope so that oomd can kill just the affected
+job. A killed job fails the run. Where scopes are unavailable, including
+typical containers, flocker warns and continues without a scope.
+`--pressure-gate` delays new jobs under memory pressure using flocker's
+default threshold.
 
 The direction of the override matters: `DRIFT_TEST_JOBS` (and `--jobs N`) exist
 to **trim down**, not to raise. A RAM-heavy lane (e.g. valgrind on a small host)
@@ -88,7 +108,6 @@ drift_test_run.py --plan PATH --work-dir DIR [options]
   --jobs N           Parallel pool size (default: budget-helper protocol).
   --driftc PATH      Path for the {driftc} placeholder (default: bin/driftc | PATH).
   --drift PATH       Path for the {drift} placeholder.
-  --flocker PATH     Path to flocker (default: bin/flocker | PATH).
   --pool-key KEY     flocker key for the parallel pool (default: drift-jobs).
   --heartbeat SECS   Emit an executor heartbeat line every SECS (default: off).
   --report PATH      Write a JSON per-job result report.

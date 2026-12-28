@@ -15,6 +15,21 @@ harness):
 
 Every Job's code and gate (`tools/baton/verify.sh`) run inside this image.
 
+## Concurrency inside a worker
+
+The gate uses the container's resource limits directly. It needs no flocker
+mount or image installation. On the 2026-12-28 worker, `/home/sl/opt/flocker`
+was absent, `/sys/fs/cgroup/cpu.max` read `200000 100000` (two CPUs), and
+`memory.max` read `4294967296` (4 GiB). With no override, `tools/pytest_jobs.py`
+returned 2. After building runtime libraries, `verify.sh` started one pytest
+invocation with two xdist workers. The gate runs no host test plans and has
+no shared host pool directory.
+
+This decision covers the gate only. Running `drift_test_run.py` or the full
+`just deps-check` inside a container still requires an explicit, accessible
+`FLOCKER` pin. A warning from `--scope=try` is expected without user systemd.
+Runner contract tests supply a fake executable in private scratch space.
+
 ## Build
 
 Build one image per provider (`claude`, `codex`) on the base image that

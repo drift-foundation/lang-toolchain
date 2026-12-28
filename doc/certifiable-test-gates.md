@@ -5,7 +5,7 @@ implementation.** Every normative claim here has been exercised end-to-end acros
 all three gate shapes below (unit/e2e with instrumentation dedup, an idle-host
 performance gate, and an exclusive-resource stress gate). Handed to the toolchain
 team as a candidate standard for any Foundation package. Project-agnostic — it
-describes the methodology and the toolchain primitives it rests on (`flocker`,
+describes the methodology and the tools it rests on (`flocker`,
 `driftc --sanitize`), not any one package's layout.
 
 For the compiler repo's own certification-only gate — the full
@@ -55,14 +55,15 @@ These two rules are the whole point: compilation typically dominates a gate's
 wall-clock, so a gate that interleaves serial compiles with runs, or that
 recompiles the same binary per lane, leaves most of the machine idle.
 
-## The toolchain primitive: a host-global slot pool (`flocker`)
+## A host-global slot pool with flocker
 
 Everything parallel routes through one host-local, key-scoped slot pool
-(`flocker`). This is what lets the methodology **compose** without a central
-scheduler:
+provided by [flocker](https://github.com/drift-foundation/flocker).
+[Pin the host executable](test-run.md#pin-the-host-flocker) in `FLOCKER`.
+The runner invokes it for each job.
 
 ```
-flocker --key K -j N -- COMMAND…
+"$FLOCKER" --key K -j N --scope=try --pressure-gate -- COMMAND…
 ```
 
 - **Parallel pool:** `-j N` on a shared key bounds *total* concurrent jobs under

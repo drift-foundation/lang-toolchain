@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from lang.test_support.drift_tmp import session_root as _drift_session_root
 from lang.versions import PYTHON_FLOOR, PYTHON_FLOOR_SOURCE
+from tools.drift_test_run import FLOCKER_OPTIONS, PlanError, resolve_flocker
 
 
 def _run(cmd: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None, timeout: int = 30) -> subprocess.CompletedProcess[str]:
@@ -69,6 +70,19 @@ def main() -> int:
 		if not args.quiet:
 			print("deps-check: python ok")
 		return 0
+
+	try:
+		flocker = resolve_flocker()
+	except PlanError as e:
+		return _fail(str(e))
+	try:
+		probe = _run([flocker, *FLOCKER_OPTIONS, "--version"])
+	except (OSError, subprocess.TimeoutExpired) as e:
+		return _fail(f"cannot run FLOCKER={flocker}: {e}")
+	if probe.returncode or not probe.stdout.strip():
+		return _fail(f"FLOCKER={flocker} failed to report its version: {probe.stderr.strip()}")
+	if not args.quiet:
+		print(f"deps-check: {probe.stdout.strip().splitlines()[0]} ({flocker})")
 
 	clang = _check_cmd("clang")
 	if clang is None:

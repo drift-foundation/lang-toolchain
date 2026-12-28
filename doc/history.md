@@ -486,6 +486,22 @@ concrete body. Code that now fails must finish using a value before
 moving it and end conflicting borrows before writing to it. No standard
 library or example needed a change. The runtime ABI remains 23.
 
+### Pin the host flocker with FLOCKER
+
+Drift no longer ships `bin/flocker`. The shared test runner and `just deps-check`
+use the [flocker project](https://github.com/drift-foundation/flocker)'s host
+installation. The check prints the version. Parallel and serial jobs both
+pass `--scope=try --pressure-gate` to isolate jobs for oomd where supported
+and delay starts under memory pressure.
+
+Teams with the host copy installed need no separate installation. Export
+`FLOCKER=/home/sl/opt/flocker/releases/0.4.0/flocker` in the team environment,
+remove any `--flocker` argument and leave `FLOCKER_DIR` unset to share
+`/tmp/keepers/flocker`. Update the versioned path deliberately on upgrades.
+The Baton gate runs pytest directly under the worker's cgroup limits and
+needs no host mount. Container runs of the shared runner still need an
+accessible pin. The runtime ABI stays at 23.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

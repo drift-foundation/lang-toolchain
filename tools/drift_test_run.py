@@ -18,9 +18,9 @@ per named group.
 Concurrency budget (load-bearing): the parallel pool size N is sourced from the
 `pytest_jobs.py` protocol (`DRIFT_TEST_JOBS`, else the CPUs this process may use:
 physical cores, capped by affinity mask and cgroup quota) — never hardcoded —
-and every job is wrapped in `flocker --key <pool> -j N`, so several concurrent
+and every job runs under the host flocker named by FLOCKER, so concurrent
 runs/lanes on one host stay bounded by the *single* host-global flocker semaphore
-instead of multiplying past RAM.  See doc/test-run.md and doc/flocker.md.
+instead of multiplying past RAM.  See doc/test-run.md and https://github.com/drift-foundation/flocker.
 
 Usage:
   tools/drift_test_run.py --plan PATH --work-dir DIR [options]
@@ -195,6 +195,18 @@ def _parse_job(jr, pname: str, ji: int, seen_ids: dict[str, int], pi: int) -> Jo
 
 # ── Command construction ─────────────────────────────────────────────────
 
+FLOCKER_OPTIONS = ("--scope=try", "--pressure-gate")
+
+
+def resolve_flocker() -> str:
+	"""Use only the executable pinned by the caller, even for a dry run."""
+	path = os.path.expanduser(os.environ.get("FLOCKER", ""))
+	if not os.path.isfile(path) or not os.access(path, os.X_OK):
+		raise PlanError("set FLOCKER to an executable file, e.g. FLOCKER=/home/sl/opt/flocker/releases/0.4.0/flocker")
+	# Even a bare filename that exists here must never trigger an exec PATH search.
+	return str(Path(path).absolute())
+
+
 def resolve_tool(name: str, explicit: str | None, repo_root: Path) -> str:
 	"""Resolve a tool path: explicit flag, then repo bin/, then PATH."""
 	if explicit:
@@ -225,9 +237,8 @@ def build_argv(job: Job, *, flocker: str, pool_key: str, jobs_n: int, subs: dict
 		inner = _WRAP_VALGRIND[job.wrap] + inner
 	if job.mode == "serial":
 		# One-at-a-time on the named resource: -j 1 on a per-group key.
-		return [flocker, "--key", f"serial-{job.group}", "-j", "1", "--", *inner]
-	# Parallel: share the host-global pool at the budgeted size.
-	return [flocker, "--key", pool_key, "-j", str(jobs_n), "--", *inner]
+		pool_key, jobs_n = f"serial-{job.group}", 1
+	return [flocker, "--key", pool_key, "-j", str(jobs_n), *FLOCKER_OPTIONS, "--", *inner]
 
 
 # ── Execution ────────────────────────────────────────────────────────────
@@ -395,7 +406,7 @@ def run_phase(
 # ── CLI ──────────────────────────────────────────────────────────────────
 
 def _find_toolchain_root(script_dir: Path) -> Path:
-	"""Locate the root that holds `bin/` (driftc/drift/flocker).
+	"""Locate the root that holds `bin/` (driftc/drift).
 
 	Works in both layouts this script ships in:
 	  - source tree:     <repo>/tools/drift_test_run.py        → <repo>
@@ -414,7 +425,7 @@ def main(argv: list[str] | None = None) -> int:
 
 	p = argparse.ArgumentParser(
 		prog="drift_test_run.py",
-		description="Scenario-agnostic parallel job executor (see doc/test-run.md).",
+		description="Parallel job executor. Set FLOCKER to the host flocker executable (see doc/test-run.md).",
 	)
 	p.add_argument("--plan", type=Path, required=True, help="Path to the plan JSON file")
 	p.add_argument("--work-dir", type=Path, required=True,
@@ -425,7 +436,6 @@ def main(argv: list[str] | None = None) -> int:
 	                    "and the cgroup CPU quota). Do not hardcode in plans.")
 	p.add_argument("--driftc", type=str, default=None, help="Path to driftc ({driftc})")
 	p.add_argument("--drift", type=str, default=None, help="Path to drift ({drift})")
-	p.add_argument("--flocker", type=str, default=None, help="Path to flocker")
 	p.add_argument("--pool-key", type=str, default="drift-jobs",
 	               help="flocker key for the parallel pool (default: drift-jobs)")
 	p.add_argument("--heartbeat", type=int, default=None, metavar="SECS",
@@ -447,6 +457,7 @@ def main(argv: list[str] | None = None) -> int:
 
 	try:
 		plan_name, phases = load_plan(args.plan)
+		flocker = resolve_flocker()
 	except PlanError as e:
 		print(f"drift_test_run: {e}", file=sys.stderr)
 		return 2
@@ -465,7 +476,6 @@ def main(argv: list[str] | None = None) -> int:
 			from pytest_jobs import recommended_workers
 		jobs_n = recommended_workers()
 
-	flocker = resolve_tool("flocker", args.flocker, repo_root)
 	driftc = resolve_tool("driftc", args.driftc, repo_root)
 	drift = resolve_tool("drift", args.drift, repo_root)
 	work_dir = args.work_dir.resolve()
