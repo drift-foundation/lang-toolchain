@@ -148,6 +148,34 @@ clause from `implement I for T`, and the bound then did nothing: `x.speak()` or 
 The only in-tree clause over an interface was `as_interface`'s own.  Rebuild packages with 0.40.0.
 No runtime boundary changed, so `DRIFT_RT_ABI_VERSION` stays 23.
 
+### `move`, `copy` and `share` cannot name a variable
+
+**LANGUAGE_BUG (compiler crash).**  A variable named `move`, `copy` or `share`
+could be declared but not used.  In an expression the three are prefix
+operators, so `share.len` parsed as `share` applied to the leading-dot expression
+`.len`, and the compiler stopped with a Python traceback (`ValueError: Unexpected
+postfix child: leading_suffix`, or `NotImplementedError: No HIR lowering for expr
+type Placeholder`).
+
+**Change (§9.1).**  Declaring such a variable is an error at the name,
+`E_KEYWORD_AS_VARIABLE_NAME`: "`share` is a keyword and cannot name a variable;
+choose another name".  It covers function, method and lambda parameters, `val`,
+`var` and `const` names, and `for`, match and catch binders.  The declaration is
+the only thing reported.  Where no such variable is declared, `share.x` reports
+`E_KEYWORD_BEFORE_DOT` instead of crashing.
+
+The three stay valid as module-path segments, member names, and function and
+method names.  Two gaps there are closed: `x.move()` and `x.copy()` parse (only
+`x.share()` did), and so does a member after `::`, as in
+`core.Share::share(&a)`.
+
+Pinned by `lang/tests/parser/test_parser_keyword_variable_names.py` and
+`lang/tests/driver/test_keyword_variable_names.py`.
+
+**Migration.**  Rename a variable called `move`, `copy` or `share`.  To call into
+a module whose last path segment is one of them, import it with `as`.
+`DRIFT_RT_ABI_VERSION` stays 23.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

@@ -3,7 +3,7 @@ from __future__ import annotations
 import ast
 import codecs
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Sequence
 
 from lark import Lark, Token, Tree
 
@@ -105,7 +105,7 @@ _GRAMMAR_PATH = Path(__file__).with_name("grammar.lark")
 # `__PATH_SEG__` placeholder which is substituted here at load time.
 # A separate non-terminal (`path_ident`) was tried first but creates
 # unresolvable LALR(1) reduce/reduce conflicts with `ident` (which
-# accepts the same keyword set so users can name vars/fns after
+# accepts the same keyword set so users can name functions after
 # contextual keywords).  Inline alternation via macro substitution
 # keeps the grammar deterministic.  When a new contextual keyword
 # needs to appear in module paths, extend this constant.
@@ -166,6 +166,67 @@ def _unwrap_ident(node: object) -> Token:
 _PATH_SEG_TOKENS: set[str] = {"NAME", "MOVE", "COPY", "SHARE"}
 
 
+class KeywordNameError(ValueError):
+	"""User-facing error for `move` / `copy` / `share` used where a variable name belongs."""
+
+	def __init__(self, message: str, *, loc: "Located", code: str) -> None:
+		super().__init__(message)
+		self.loc = loc
+		self.code = code
+
+
+class _BindingNameCallbacks:
+	"""
+	LALR reduce callbacks for the grammar's binding-name rules.
+
+	This is the one check that `move`, `copy` and `share` do not name a variable.
+	It runs while parsing, not on the finished tree: a later use of such a name
+	(`captures(copy share)`) can be a syntax error, which would otherwise be
+	reported instead of the declaration.
+
+	Accepted names keep the shapes the AST builders read: an `ident` node for
+	`var_name`, the bare NAME token for `plain_var_name`.
+	"""
+
+	@staticmethod
+	def _checked(children: list) -> Token:
+		tok = children[0]
+		if tok.type in {"MOVE", "COPY", "SHARE"}:
+			raise KeywordNameError(
+				f"`{tok.value}` is a keyword and cannot name a variable; choose another name",
+				loc=_loc_from_token(tok),
+				code="E_KEYWORD_AS_VARIABLE_NAME",
+			)
+		return tok
+
+	def var_name(self, children: list) -> Tree:
+		return Tree("ident", [self._checked(children)])
+
+	def plain_var_name(self, children: list) -> Token:
+		return self._checked(children)
+
+
+def _reject_keyword_before_dot(node: Tree, operand: Tree) -> None:
+	"""
+	Reject `share.x` (also `move` / `copy`) where no variable of that name is declared.
+
+	It parses as the operator applied to the leading-dot expression `.x`, a shape
+	that has no lowering.
+	"""
+	inner: object = operand
+	while isinstance(inner, Tree) and _name(inner) in {"postfix", "primary"} and inner.children:
+		inner = inner.children[0]
+	if not (isinstance(inner, Tree) and _name(inner) == "leading_dot"):
+		return
+	kw = _name(node).removesuffix("_op")
+	raise KeywordNameError(
+		f"`{kw}` is a keyword and cannot name a value or a module before `.`; rename the variable, or import the module "
+		f"under another name with `as` (`{kw}` applied to a leading-dot expression is not supported)",
+		loc=_loc(node),
+		code="E_KEYWORD_BEFORE_DOT",
+	)
+
+
 _EXPR_PARSER = Lark(
 	_GRAMMAR_SRC,
 	parser="lalr",
@@ -173,6 +234,7 @@ _EXPR_PARSER = Lark(
 	start="expr",
 	propagate_positions=True,
 	maybe_placeholders=False,
+	transformer=_BindingNameCallbacks(),
 )
 
 
@@ -310,8 +372,28 @@ def _parse_fstring(loc: Located, raw_string_token: Token) -> FString:
 	def _hole_loc(offset: int) -> Located:
 		return Located(line=base_line, column=base_col + offset, file=_CURRENT_FILE)
 
-	def _unescape_hole_source(src: str) -> str:
+	def _source_pos(offset: int) -> tuple[int, int, int]:
+		# (line, column, start_pos) of `raw[offset]`; `+ 1` skips the opening quote.
+		before = raw[:offset]
+		newlines = before.count("\n")
+		column = offset - before.rfind("\n") if newlines else base_col + 1 + offset
+		return base_line + newlines, column, raw_string_token.start_pos + 1 + offset
+
+	def _parse_hole_expr(src: str, offsets: Sequence[int]) -> Expr:
+		# `offsets[k]` is the index in `raw` of `src[k]`.  An error position is
+		# relative to `src`; translate it to the enclosing source.
+		try:
+			return _parse_expr_fragment(src)
+		except KeywordNameError as err:
+			line, column, start_pos = _source_pos(offsets[err.loc.start_pos])
+			end_line, end_column, end_pos = _source_pos(offsets[err.loc.end_pos - 1] + 1)
+			loc = Located(line=line, column=column, file=_CURRENT_FILE, end_line=end_line, end_column=end_column, start_pos=start_pos, end_pos=end_pos, file_id=_CURRENT_FILE_ID)
+			raise KeywordNameError(str(err), loc=loc, code=err.code) from err
+
+	def _unescape_hole_source(src: str, base: int) -> tuple[str, list[int]]:
+		# Also returns the index in `raw` of each character kept; `src` is `raw[base:...]`.
 		out: list[str] = []
+		offsets: list[int] = []
 		j = 0
 		while j < len(src):
 			c = src[j]
@@ -319,11 +401,13 @@ def _parse_fstring(loc: Located, raw_string_token: Token) -> FString:
 				nxt = src[j + 1]
 				if nxt in ("\\", "\""):
 					out.append(nxt)
+					offsets.append(base + j)
 					j += 2
 					continue
 			out.append(c)
+			offsets.append(base + j)
 			j += 1
-		return "".join(out)
+		return "".join(out), offsets
 
 	i = 0
 	while i < len(raw):
@@ -349,6 +433,9 @@ def _parse_fstring(loc: Located, raw_string_token: Token) -> FString:
 		if i < len(raw) and raw[i] == "}":
 			raise FStringParseError("E-FSTR-EMPTY-HOLE: '{}' is not a valid f-string hole", loc=_hole_loc(hole_start))
 
+		expr_start = i
+		while expr_start < len(raw) and raw[expr_start].isspace():
+			expr_start += 1
 		paren_depth = 0
 		bracket_depth = 0
 		brace_depth = 0
@@ -380,7 +467,9 @@ def _parse_fstring(loc: Located, raw_string_token: Token) -> FString:
 			):
 				candidate_expr = "".join(expr_buf).strip()
 				try:
-					_parse_expr_fragment(candidate_expr)
+					_parse_hole_expr(candidate_expr, range(expr_start, expr_start + len(candidate_expr)))
+				except KeywordNameError:
+					raise
 				except Exception:
 					expr_buf.append(c)
 					i += 1
@@ -424,11 +513,11 @@ def _parse_fstring(loc: Located, raw_string_token: Token) -> FString:
 		else:
 			raise FStringParseError("E-FSTR-UNBALANCED-BRACE: unterminated '{' in f-string", loc=_hole_loc(hole_start))
 
-		expr_src = _unescape_hole_source("".join(expr_buf).strip())
+		expr_src, expr_offsets = _unescape_hole_source("".join(expr_buf).strip(), expr_start)
 		if not expr_src:
 			raise FStringParseError("E-FSTR-EMPTY-HOLE: hole must contain an expression", loc=_hole_loc(hole_start))
 
-		expr_ast = _parse_expr_fragment(expr_src)
+		expr_ast = _parse_hole_expr(expr_src, expr_offsets)
 		spec = "".join(spec_buf).strip() if spec_buf is not None else ""
 		holes.append(FStringHole(loc=_hole_loc(hole_start), expr=expr_ast, spec=spec))
 
@@ -811,6 +900,7 @@ _PARSER = Lark(
     propagate_positions=True,
     maybe_placeholders=False,
     postlex=DriftPostLex(),
+    transformer=_BindingNameCallbacks(),
 )
 
 _CURRENT_FILE: str | None = None
@@ -3161,6 +3251,7 @@ def _build_expr(node) -> Expr:
         target = next((c for c in node.children if isinstance(c, Tree)), None)
         if target is None:
             raise TypeError(f"move_op expects an operand, got {node.children!r}")
+        _reject_keyword_before_dot(node, target)
         expr = _build_expr(target)
         return Move(loc=_loc(node), value=expr)
     if name == "copy_op":
@@ -3168,6 +3259,7 @@ def _build_expr(node) -> Expr:
         target = next((c for c in node.children if isinstance(c, Tree)), None)
         if target is None:
             raise TypeError(f"copy_op expects an operand, got {node.children!r}")
+        _reject_keyword_before_dot(node, target)
         expr = _build_expr(target)
         return Copy(loc=_loc(node), value=expr)
     if name == "share_op":
@@ -3180,6 +3272,7 @@ def _build_expr(node) -> Expr:
         target = next((c for c in node.children if isinstance(c, Tree)), None)
         if target is None:
             raise TypeError(f"share_op expects an operand, got {node.children!r}")
+        _reject_keyword_before_dot(node, target)
         expr = _build_expr(target)
         return Share(loc=_loc(node), value=expr)
     if name == "postfix":
@@ -3913,7 +4006,7 @@ def _apply_postfix_suffixes(expr: Expr, suffix_nodes: List[Tree]) -> Expr:
             attr_token = next(
                 token
                 for token in child.children
-                if isinstance(token, Token) and token.type in {"NAME", "CAPTURES", "SHARE", "ERROR"}
+                if isinstance(token, Token) and token.type in {"NAME", "CAPTURES", "MOVE", "COPY", "SHARE", "ERROR"}
             )
             expr = Attr(loc=_loc(child), value=expr, attr=attr_token.value)
         elif child_name == "arrow_suffix":
@@ -3987,7 +4080,7 @@ def _apply_postfix_suffixes(expr: Expr, suffix_nodes: List[Tree]) -> Expr:
                 loc=base_loc,
             )
             member_tok = next(
-                (tok for tok in child.children if isinstance(tok, Token) and tok.type == "NAME"),
+                (tok for tok in child.children if isinstance(tok, Token) and tok.type in _PATH_SEG_TOKENS),
                 None,
             )
             if member_tok is None:

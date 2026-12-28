@@ -2253,6 +2253,9 @@ def parse_drift_files_to_hir(
 		except _parser.ParserIdentifierLengthError as err:
 			diagnostics.append(_p_diag(message=str(err), severity="error", span=_span_in_file(path, err.loc)))
 			continue
+		except _parser.KeywordNameError as err:
+			diagnostics.append(_p_diag(message=str(err), severity="error", span=_span_in_file(path, err.loc), code=err.code))
+			continue
 		except UnexpectedInput as err:
 			code = _parse_error_code(err)
 			message = _parse_error_message(err, code)
@@ -2580,6 +2583,9 @@ def parse_drift_workspace_to_hir(
 			continue
 		except _parser.ParserIdentifierLengthError as err:
 			diagnostics.append(_p_diag(message=str(err), severity="error", span=_span_in_file(path, err.loc)))
+			continue
+		except _parser.KeywordNameError as err:
+			diagnostics.append(_p_diag(message=str(err), severity="error", span=_span_in_file(path, err.loc), code=err.code))
 			continue
 		except UnexpectedInput as err:
 			code = _parse_error_code(err)
@@ -6753,6 +6759,26 @@ def parse_drift_to_hir(
 			origin_by_fn_id={},
 		)
 		diags = [_p_diag(message=str(err), severity="error", span=_span_in_file(path, err.loc))]
+		_relabel_diagnostics(diags, {str(path): "<source>"})
+		table = TypeTable()
+		table.set_source_manager(source_manager)
+		_set_active_source_manager(prev_source_manager)
+		return empty, table, {}, diags
+	except _parser.KeywordNameError as err:
+		empty = ModuleLowered(
+			module_id="main",
+			package_id=package_id,
+			source_path=path,
+			func_hirs={},
+			signatures_by_id={},
+			fn_ids_by_name={},
+			requires_by_fn={},
+			requires_by_struct={},
+			type_defs={},
+			impl_defs=[],
+			origin_by_fn_id={},
+		)
+		diags = [_p_diag(message=str(err), severity="error", span=_span_in_file(path, err.loc), code=err.code)]
 		_relabel_diagnostics(diags, {str(path): "<source>"})
 		table = TypeTable()
 		table.set_source_manager(source_manager)

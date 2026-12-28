@@ -2592,9 +2592,9 @@ arrs[outer][inner] -= 1;
 
 The following identifiers are unconditionally reserved by the parser and cannot be used as user-defined names:
 
-`fn`, `val`, `var`, `const`, `pub`, `type`, `use`, `mut`, `struct`, `variant`, `trait`, `interface`, `exception`, `implement`, `if`, `else`, `while`, `for`, `break`, `continue`, `return`, `match`, `try`, `catch`, `throw`, `rethrow`, `raise`, `yield`, `cast`, `is`, `require`, `module`, `import`, `export`, `unsafe`, `nothrow`, `throws`, `move`, `copy`, `true`, `false`.
+`fn`, `val`, `var`, `const`, `pub`, `type`, `use`, `mut`, `struct`, `variant`, `trait`, `interface`, `exception`, `implement`, `if`, `else`, `while`, `for`, `break`, `continue`, `return`, `match`, `try`, `catch`, `throw`, `rethrow`, `raise`, `yield`, `cast`, `is`, `require`, `module`, `import`, `export`, `unsafe`, `nothrow`, `throws`, `move`, `copy`, `share`, `true`, `false`.
 
-> `move` and `copy` are also accepted as identifiers in binding positions (e.g., parameter names) via the `ident` grammar rule.
+> `move`, `copy` and `share` cannot name a variable: using one as a parameter, a `val`/`var` binding, or a loop, lambda, match or catch binder is a compile-time error. They remain valid as module-path segments (`std.core.copy`), as member names after `.` (`x.share()`), and as function and method names (the `Share` trait's `share`).
 
 ### 9.2. Operator keywords
 

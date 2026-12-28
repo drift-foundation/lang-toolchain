@@ -140,13 +140,21 @@ module_decl: MODULE module_path TERMINATOR
 //
 // We can't use a separate `path_ident` non-terminal: it would
 // reduce/reduce-collide with `ident` (LALR(1) cannot disambiguate
-// the keyword tokens between path and non-path contexts), and a
-// rule priority would clobber non-path uses (`var copy: Int`
-// would mis-reduce).  Inline alternation via macro substitution
-// keeps the parser deterministic without enumerating keywords in
+// the keyword tokens between path and non-path contexts).  Inline
+// alternation via macro substitution keeps the parser deterministic without enumerating keywords in
 // each module-path production.
 module_path: __PATH_SEG__ (DOT __PATH_SEG__)*
+// A name that does not declare a variable: a function or method name, a catch
+// event, a variable reference.
 ident: NAME | MOVE | COPY | SHARE | ERROR
+// The declared name of a variable; every binding position uses one of these two
+// rules.  They accept MOVE / COPY / SHARE only so that parser.py
+// (`_BindingNameCallbacks`) can reject them with a named diagnostic as soon as
+// the name is reduced: those tokens are prefix operators in expressions, so
+// such a variable could not be read.  `plain_var_name` is for positions
+// that do not accept the keyword `error` as a name either.
+var_name: __PATH_SEG__ | ERROR
+plain_var_name: __PATH_SEG__
 
 ?item: test_build_only_marker? intrinsic_marker? pub_item
      | test_build_only_marker? intrinsic_marker? func_def
@@ -173,9 +181,9 @@ pub_item: PUB (func_def | const_def | type_alias_def | struct_def | exception_de
 # - const initializers must be compile-time literals (or unary +/- of a numeric literal),
 # - the declared type must match the initializer exactly,
 # - consts are values (not types) and may be exported/imported like functions.
-const_def: CONST NAME COLON type_expr EQUAL expr TERMINATOR
+const_def: CONST plain_var_name COLON type_expr EQUAL expr TERMINATOR
 # Block-scope constant declaration (no TERMINATOR — stmt rule adds it).
-local_const_stmt: CONST NAME COLON type_expr EQUAL expr
+local_const_stmt: CONST plain_var_name COLON type_expr EQUAL expr
 type_alias_def: TYPE NAME type_params? EQUAL type_expr TERMINATOR
 
 // Function signature shape (Phase 1 of the terminal-`throws` work):
@@ -202,7 +210,7 @@ extern_fn_item: FN_KW ident "(" [params] ")" NOTHROW return_sig
 return_sig: ARROW type_expr
 
 params: param (COMMA param)*
-param: (VAR | VAL)? ident COLON type_expr
+param: (VAR | VAL)? var_name COLON type_expr
 
 # implement Trait for Type { fn ... }
 implement_def: "implement" type_params? type_expr ("for" type_expr)? require_clause? implement_body
@@ -295,9 +303,9 @@ simple_stmt: let_stmt
 try_stmt.2: TRY block catch_clause*
           | TRY expr catch_clause catch_clause*
 catch_clause: CATCH catch_pattern block
-catch_pattern: event_fqn "(" ident ")"   -> catch_event
-             | ident "(" ident ")"      -> catch_event_unqualified
-             | ident                     -> catch_all
+catch_pattern: event_fqn "(" var_name ")"   -> catch_event
+             | ident "(" var_name ")"      -> catch_event_unqualified
+             | var_name                  -> catch_all
              |                          -> catch_all_empty
 
 // Assignments are restricted to lvalue-ish postfix expressions. This also
@@ -315,7 +323,7 @@ for_stmt: "for" for_count_init TERMINATOR expr TERMINATOR for_count_step block -
         | "for" "(" for_c_init? TERMINATOR for_c_cond? TERMINATOR for_c_step? ")" block -> for_c_stmt
         | "for" for_iter_binding "in" expr block -> for_iter_stmt
         | "for" for_iter_binding COLON expr block -> for_iter_stmt
-        | "for" ident "in" expr block -> for_legacy_stmt
+        | "for" var_name "in" expr block -> for_legacy_stmt
 
 for_c_init: for_count_init
 for_c_cond: expr
@@ -323,11 +331,11 @@ for_c_step: assign_stmt
           | aug_assign_stmt
           | expr -> for_c_step_expr
 
-for_iter_binding: (VAR | VAL)? ident -> for_iter_bind_infer
-                | type_expr ident -> for_iter_bind_typed
+for_iter_binding: (VAR | VAL)? var_name -> for_iter_bind_infer
+                | type_expr var_name -> for_iter_bind_typed
 
-for_count_init: (VAR | VAL)? ident EQUAL expr -> for_count_init_infer
-              | type_expr ident EQUAL expr -> for_count_init_typed
+for_count_init: (VAR | VAL)? var_name EQUAL expr -> for_count_init_infer
+              | type_expr var_name EQUAL expr -> for_count_init_typed
 
 for_count_step: assign_stmt
               | aug_assign_stmt
@@ -344,7 +352,7 @@ while_stmt: WHILE expr block
 let_stmt: binder binding_name type_spec? alias_clause? EQUAL expr
 binder: VAL
       | VAR
-binding_name: capture_marker? ident
+binding_name: capture_marker? var_name
 capture_marker: CARET
 alias_clause: "as" STRING
 type_spec: COLON type_expr
@@ -466,7 +474,7 @@ match_pat: DEFAULT              -> match_default
          | NAME "(" match_binders ")"  -> match_ctor
          | NAME                  -> match_ctor0
 match_binders: match_binder (COMMA match_binder)*
-match_binder: binder? NAME
+match_binder: binder? plain_var_name
 match_named_binders: match_named_binder (COMMA match_named_binder)*
 match_named_binder: NAME EQUAL match_binder
 match_expr_arm_body: value_block
@@ -477,9 +485,9 @@ match_stmt_arm_body: block
 // regular blocks.
 
 try_catch_expr.1: TRY expr (CATCH catch_expr_arm)+
-catch_expr_arm: event_fqn "(" ident ")" value_block   -> catch_expr_event
-              | ident "(" ident ")" value_block       -> catch_expr_event_unqualified
-              | ident value_block                     -> catch_expr_binder
+catch_expr_arm: event_fqn "(" var_name ")" value_block   -> catch_expr_event
+              | ident "(" var_name ")" value_block       -> catch_expr_event_unqualified
+              | var_name value_block                  -> catch_expr_binder
               | value_block                          -> catch_expr_block
 ternary: pipeline QMARK expr COLON expr
 
@@ -540,8 +548,8 @@ call_suffix: call_type_args? "(" [call_args] ")"
 macro_call_suffix: BANG "(" [call_args] ")"
 call_type_args: CALL_TYPE_LT type_expr (COMMA type_expr)* ">"
 type_app_suffix: call_type_args
-qualified_suffix: qualified_pre_type_args? DCOLON NAME
-attr_suffix: DOT (NAME | CAPTURES | SHARE | ERROR)
+qualified_suffix: qualified_pre_type_args? DCOLON __PATH_SEG__
+attr_suffix: DOT (NAME | CAPTURES | MOVE | COPY | SHARE | ERROR)
 arrow_suffix: ARROW NAME
 index_suffix: "[" (leading_dot | expr) "]"
 
@@ -563,7 +571,7 @@ lambda_expr: BAR lambda_params? BAR lambda_captures? lambda_nothrow? lambda_retu
 lambda_nothrow: NOTHROW
 lambda_returns: ARROW type_expr
 lambda_params: lambda_param (COMMA lambda_param)*
-lambda_param: (VAR | VAL)? NAME (COLON type_expr)?
+lambda_param: (VAR | VAL)? plain_var_name (COLON type_expr)?
 lambda_captures: CAPTURES "(" [lambda_capture_list] ")"
 lambda_capture_list: lambda_capture_item (COMMA lambda_capture_item)*
 lambda_capture_item: COPY NAME

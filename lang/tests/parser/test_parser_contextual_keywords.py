@@ -1,15 +1,12 @@
 # vim: set noexpandtab: -*- indent-tabs-mode: t -*-
 """
-Regression coverage for the contextual keywords `copy`, `move`, and
-`share` — all three remain legal identifiers outside grammar
-positions where the keyword spelling is itself meaningful (e.g.
-`captures(copy x)`, `captures(share x)`, the `move` operator).
+Regression coverage for the ownership keywords `copy`, `move`, and
+`share` where they remain legal names: module-path segments, function
+names and exports.  They cannot name a variable; see
+`test_parser_keyword_variable_names.py`.
 
-The grammar enumerates the path-segment / identifier set in a single
-constant `_PATH_SEG_ALTS` (parser.py).  These tests pin that set's
-behavior across the four user-visible naming contexts so a future
-extension of the contextual-keyword set can't silently break the
-existing identifier surface.
+The grammar enumerates the path-segment set in a single constant
+`_PATH_SEG_ALTS` (parser.py).
 """
 from __future__ import annotations
 
@@ -62,23 +59,6 @@ fn main() -> Int { return 0; }
 	tr = prog.used_traits[0]
 	assert tr.module_path == ["shareable"]
 	assert tr.name == "Share"
-
-
-# ---------------------------------------------------------------------------
-# Local-variable names — contextual keywords must remain legal identifiers
-# ---------------------------------------------------------------------------
-
-@pytest.mark.parametrize("kw", ["copy", "move", "share"])
-def test_local_var_named_contextual_keyword(kw: str) -> None:
-	src = f"""
-module m;
-fn main() -> Int {{
-	val {kw}: Int = 1;
-	return {kw};
-}}
-"""
-	prog = parse_program(src)
-	assert prog.functions[0].name == "main"
 
 
 # ---------------------------------------------------------------------------
