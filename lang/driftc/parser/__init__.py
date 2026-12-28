@@ -3822,18 +3822,31 @@ def parse_drift_workspace_to_hir(
 					te.module_id = mod
 					te.module_alias = None
 				return
-		if getattr(te, "module_alias", None):
+		# A fully qualified reference (`std.core.Copy`, three or more segments)
+		# arrives from the parser with its spelled module path in `module_id`.
+		# It names an export of that module exactly like the aliased form, so it
+		# goes through the same export/re-export lookup below: `std.core.Copy`
+		# must become the defining `std.core.copy.Copy`, or later stages see a
+		# trait/type identity that nothing declares.  Left as written:
+		#   - a module naming its own item (exports do not apply);
+		#   - `lang.core`, whose types are compiler-provided and have no
+		#     export interface.
+		full_path = getattr(te, "module_id", None) if getattr(te, "module_alias", None) is None else None
+		if full_path is not None and (full_path == "lang.core" or full_path == module_id_by_path.get(str(path.resolve()))):
+			full_path = None
+		if getattr(te, "module_alias", None) or full_path is not None:
 			alias = te.module_alias
 			mod = file_aliases.get(alias or "")
 			span = _span_in_file(path, getattr(te, "loc", None))
-			if mod is None and alias:
+			spelled_mod = full_path if full_path is not None else alias
+			if mod is None and spelled_mod:
 				# Allow direct module paths in type references without prior import alias.
-				if alias in merged_programs or (external_module_exports is not None and alias in external_module_exports):
-					mod = alias
+				if spelled_mod in merged_programs or (external_module_exports is not None and spelled_mod in external_module_exports):
+					mod = spelled_mod
 			if mod is None:
 				diagnostics.append(
 					_p_diag(
-						message=f"unknown module alias '{alias}' in type reference '{alias}.{te.name}'",
+						message=f"unknown module{'' if full_path is not None else ' alias'} '{spelled_mod}' in type reference '{spelled_mod}.{te.name}'",
 						severity="error",
 						span=span,
 					)

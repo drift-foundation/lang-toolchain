@@ -176,6 +176,55 @@ Pinned by `lang/tests/parser/test_parser_keyword_variable_names.py` and
 a module whose last path segment is one of them, import it with `as`.
 `DRIFT_RT_ABI_VERSION` stays 23.
 
+### A fully qualified name resolves like the aliased one, so `implement std.core.Copy for T` takes effect
+
+**LANGUAGE_BUG: `implement std.core.Copy for P {}` was accepted and did nothing.**
+The specification writes the opt-in this way (§4.3), with no import needed.  The
+program compiled without a diagnostic, but `P` was not `Copy`: a later
+`val b = a;` failed with `cannot copy 'a': type 'P' is not Copy`.
+
+**Root cause.**  `std.core` re-exports `Copy` from `std.core.copy`.  The parser
+stores the path of a name with three or more segments as its module id, and the
+workspace resolver only followed exports and re-exports for the two-segment
+aliased form.  The implementation was therefore recorded for a trait
+`std.core.Copy` that nothing declares.  Importing `std.core` made no difference
+to it; the aliased spelling `core.Copy` always worked.
+
+**Fix.**  `_resolve_type_expr_in_file` (`lang/driftc/parser/__init__.py`) sends
+the fully qualified form through the same lookup, for every type and trait
+reference it handles: `implement` headers (trait and target), `require` clauses,
+signatures, fields and bodies.
+
+**Same defect, other traits and types.**
+- `Share` through `std.core`: failed with an internal-sounding "does not exist
+  in the trait index" error; now works.
+- `Frozen` and `ConstShare` through `std.core`: the header was accepted and
+  ignored, bypassing the "compiler-derived, cannot be implemented" rejection;
+  now rejected like the aliased spelling.
+- `require T is std.core.Copy`: never satisfied; now is.
+- `std.core.Arc<T>` and other re-exported types in signatures and fields: did
+  not match the type `core.arc(...)` returns; now do.
+- A trait re-exported by a user or packaged merge module: same failure and fix.
+- `Destructible`, `Diagnostic` and `Throw` are declared in `std.core` itself and
+  were not affected.
+- `Send` and `Sync` are defined by the specification but absent from the
+  standard library; `implement std.core.Send for T {}` was silently accepted and
+  is now an error.
+
+**Now rejected.**  A fully qualified type or trait name that names nothing was
+accepted silently in many positions.  It now reports `module 'std.core' does not
+export trait 'Send'` (or `type`), or `unknown module 'a.b' in type reference
+'a.b.C'`.  This includes an item the module declares but does not export, which
+§7.2 does not let other modules name.  A module may still name its own items by
+full path, and `lang.core` types such as `lang.core.Optional<T>` still resolve.
+
+**Tests.**  `lang/tests/driver/test_qualified_implement_header_resolution.py`.
+
+**Migration.**  Correct or remove a qualified name that is now reported; such an
+`implement` never had any effect.  `DRIFTC_VERSION` 0.40.0 → 0.41.0 (language
+acceptance changes).  `DRIFT_RT_ABI_VERSION` stays 23: no runtime boundary
+changes.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`
