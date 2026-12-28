@@ -182,9 +182,9 @@ pub fn main() nothrow -> Int {
 \tval b = Box(n = 7);
 \tunsafe {
 \t\tvar slot = mem.maybe_uninit<type Box>();
-\t\tmem.maybe_write<type Box>(slot, b);
+\t\tmem.maybe_write<type Box>(slot, move b);
 \t\tval b2 = mem.maybe_assume_init_read<type Box>(slot);
-\t\tcore.drop_value<type Box>(b2);
+\t\tcore.drop_value<type Box>(move b2);
 \t}
 \treturn 0;
 }

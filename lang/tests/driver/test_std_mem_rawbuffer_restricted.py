@@ -49,7 +49,7 @@ import std.mem as mem;
 
 pub fn main() nothrow -> Int {
 	var buf = mem.alloc_uninit<type Int>(4);
-	mem.dealloc<type Int>(buf);
+	mem.dealloc<type Int>(move buf);
 	return 0;
 }
 """.lstrip(),

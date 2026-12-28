@@ -15,7 +15,7 @@ fn make() nothrow -> Wrap {
 		mem.write<type Byte>(raw, 0, cast<Byte>(104));  // 'h'
 		mem.write<type Byte>(raw, 1, cast<Byte>(105));  // 'i'
 		val s = core.string_from_utf8_bytes(mem.rawbuffer_ptr<type Byte>(raw), 2);
-		mem.dealloc<type Byte>(raw);
+		mem.dealloc<type Byte>(move raw);
 		return Wrap(held = Holder(s = move s));
 	}
 }

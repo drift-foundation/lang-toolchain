@@ -415,7 +415,7 @@ implement<T> Arc<T> {
 pub fn mutex<T>(value: T) nothrow -> Mutex<T> {
 	unsafe {
 		var buf = mem.alloc_uninit<type T>(1);
-		mem.write<type T>(buf, 0, value);
+		mem.write<type T>(buf, 0, move value);
 		return Mutex(buf = buf);
 	}
 }
@@ -448,7 +448,7 @@ implement core.Destructible for Arc<Mutex<StateMachine>> {
 				{
 					val last = mem.read<type ArcInner<Mutex<StateMachine>>>(buf, 0);
 				}
-				mem.dealloc<type ArcInner<Mutex<StateMachine>>>(buf);
+				mem.dealloc<type ArcInner<Mutex<StateMachine>>>(move buf);
 			}
 		}
 	}

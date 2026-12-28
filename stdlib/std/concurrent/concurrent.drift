@@ -382,7 +382,7 @@ implement<T> core.Destructible for ResultState<T> {
 			val ptr = mem.rawbuffer_ptr<type T>(self.buf);
 			val cap = mem.rawbuffer_cap<type T>(self.buf);
 			var b = mem.rawbuffer_from_parts<type T>(ptr, cap);
-			mem.dealloc<type T>(b);
+			mem.dealloc<type T>(move b);
 		}
 	}
 }

@@ -7425,8 +7425,8 @@ class _FuncBuilder:
 		lines.append(f"  {env_val} = load {emit_env_llty}, ptr %data")
 		self.value_types[env_val] = env_llty
 		# CB-DROP LIVENESS FLAGS (2026-07-10): an env struct may carry
-		# trailing Int fields named `__live<slot>` (one per MOVE-kind
-		# capture whose drop can invoke a user Destructible::destroy —
+		# trailing Int fields named `__live<slot>` (one per MOVE- or
+		# SHARE-kind capture whose drop can invoke a user Destructible::destroy —
 		# see hir_to_mir._lower_lambda_callback).  The body stores 0 to
 		# the flag when it moves the capture out (alongside the value
 		# zero-back), and this thunk must then SKIP that slot's drop:

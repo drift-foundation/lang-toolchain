@@ -165,7 +165,7 @@ fn make_box() nothrow -> Box {
 
 pub fn main() nothrow -> Int {
 \tvar inner = make_box();
-\tcore.drop_value<type Box>(inner);
+\tcore.drop_value<type Box>(move inner);
 \treturn 0;
 }
 """

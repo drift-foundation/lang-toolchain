@@ -636,6 +636,37 @@ code and callbacks made inside another lambda.
 
 Tests: `lang/tests/driver/test_generic_capture_escape.py`.
 
+### A consuming intrinsic takes a named non-Copy value only as `move a`
+
+**LANGUAGE_BUG: `core.drop_value(a)` and `mem.replace(g, a)` moved a bare name.**  The
+specification never moves a bare named non-Copy owner silently (§1.3, §4.1).  Every ordinary
+call rejected `f(a)`; the intrinsics accepted it, and inside a boxed lambda with
+`captures(move a)` the same call stopped the compiler with `RuntimeError: SSA: load before
+store for local 'a'`.
+
+**Newly rejected.**  A bare non-Copy name as the by-value operand of `core.drop_value`,
+`mem.replace`, `mem.write`, `mem.ptr_write`, `mem.maybe_write` and `mem.dealloc` (a
+`RawBuffer<T>` is not Copy), inside and outside lambdas and at any depth of an expression:
+`cannot copy 'a': type 'T' is not Copy (use move a)`.  This includes types with an implicit
+share such as `Arc<T>`: these operands were never shared.  A generic body with a bare `x: T`
+is checked for each instance, like any by-value argument.
+
+- Root cause: the call checks look at the declared parameter type, which is the type variable
+  `T` for an intrinsic, and skip it.  The operand is now checked against the parameter type of
+  the call itself (`type_checker.py`).
+- **Moving a `share` capture out of a boxed lambda works.**  `captures(share a)` followed by any
+  `move a` in the body crashed with the same message.  The value now leaves the environment as
+  that of a `move` capture does, and the environment no longer destroys it (`hir_to_mir.py`).
+
+**Migration.**  Write `move a`: `core.drop_value(move a)`, `mem.replace(g, move a)`.
+`mem.dealloc` is a consuming intrinsic too: `mem.dealloc(buf)` is rejected for every element
+type, `mem.dealloc(move buf)` is the form.  Copy operands and temporaries are unchanged.  In the tree:
+`std.containers`, `std.core`, `std.core.arc`, `std.concurrent`, `std.io`, `std.log`, `std.text`
+and `examples/maybe_uninit_local.drift`.  `DRIFT_RT_ABI_VERSION` stays 23.
+
+Pinned by `lang/tests/driver/test_consume_intrinsic_bare_operand.py` and the Valgrind lane over
+the same program, `lang/tests/memcheck/test_consume_intrinsic_bare_operand.py`.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

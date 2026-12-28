@@ -120,8 +120,8 @@ fn _arc_drop_thunk_for<T>(ctrl: mem.Ptr<Byte>) nothrow -> Void {
 	unsafe {
 		var buf = mem.rawbuffer_from_parts<type ArcBox<T>>(ctrl, 1);
 		var inner = mem.read<type ArcBox<T>>(buf, 0);
-		drop_value<type ArcBox<T>>(inner);
-		mem.dealloc<type ArcBox<T>>(buf);
+		drop_value<type ArcBox<T>>(move inner);
+		mem.dealloc<type ArcBox<T>>(move buf);
 	}
 	return;
 }

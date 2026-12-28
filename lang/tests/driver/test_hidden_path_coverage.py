@@ -334,7 +334,7 @@ import std.core as core;
 
 pub fn main() -> Int {
 	var a = conc.arc(1);
-	core.drop_value(a);
+	core.drop_value(move a);
 	return 0;
 }
 """.lstrip(),
@@ -357,7 +357,7 @@ import std.core as core;
 pub fn main() -> Int {
 	var m = conc.mutex(1);
 	var g = conc.lock(m);
-	core.drop_value(g);
+	core.drop_value(move g);
 	return 0;
 }
 """.lstrip(),
@@ -379,7 +379,7 @@ import std.core as core;
 
 pub fn main() -> Int {
 	var a = conc.arc(1);
-	val _ = core.drop_value(a);
+	val _ = core.drop_value(move a);
 	return 0;
 }
 """.lstrip(),

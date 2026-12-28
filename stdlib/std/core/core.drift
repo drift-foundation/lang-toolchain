@@ -924,7 +924,7 @@ fn _byte_to_string(b: Byte) nothrow -> String {
 		var raw = mem.alloc_uninit<type Byte>(1);
 		mem.write<type Byte>(raw, 0, b);
 		val out = string_from_utf8_bytes(mem.rawbuffer_ptr<type Byte>(raw), 1);
-		mem.dealloc<type Byte>(raw);
+		mem.dealloc<type Byte>(move raw);
 		return out;
 	}
 }

@@ -65,7 +65,7 @@ fn read_at(i: Int) nothrow -> Int {
 		val base = cast<mem.Ptr<Int> >(mem.rawbuffer_ptr<type Int>(buf));
 		val p = mem.ptr_offset<type Int>(base, i);
 		val v = mem.ptr_read<type Int>(p);
-		mem.dealloc<type Int>(buf);
+		mem.dealloc<type Int>(move buf);
 		return v;
 	}
 }

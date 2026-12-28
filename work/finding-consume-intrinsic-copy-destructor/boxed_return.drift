@@ -1,0 +1,8 @@
+module main;
+import std.core as core;
+import std.console as console;
+import std.mem as mem;
+pub struct Token { pub n: Int }
+implement core.Copy for Token {}
+implement core.Destructible for Token { pub fn destroy(self: Token) nothrow -> Void { console.println(f"token {self.n}"); } }
+pub fn main() nothrow -> Int { val a = Token(n = 1); val cb = core.callback0(| | captures(move a) nothrow => { return a; }); val x = cb.call(); val y = cb.call(); console.println(f"after {x.n} {y.n}"); return 0; }

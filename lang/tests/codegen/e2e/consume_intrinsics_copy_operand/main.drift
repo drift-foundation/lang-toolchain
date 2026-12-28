@@ -134,7 +134,7 @@ fn replace_string() nothrow -> Int {
 fn replace_noncopy_local() nothrow -> Int {
 	val a = res("new");
 	var g = res("g");
-	val old = mem.replace(g, a);
+	val old = mem.replace(g, move a);
 	return old.n + g.n - 2;
 }
 
@@ -171,7 +171,7 @@ fn drop_value_string_ref_field() nothrow -> Int {
 
 fn drop_value_noncopy_local() nothrow -> Int {
 	val a = res("dropped");
-	core.drop_value(a);
+	core.drop_value(move a);
 	return 0;
 }
 

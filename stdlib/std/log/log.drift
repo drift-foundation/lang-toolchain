@@ -790,7 +790,7 @@ fn _drop_envelope_handle(h: sync.Handle<Byte>) nothrow -> Void {
 		var raw = mem.rawbuffer_from_parts<type LogEnvelope>(p, 1);
 		val env = mem.read<type LogEnvelope>(raw, 0);
 		core.drop_value(move env);
-		mem.dealloc<type LogEnvelope>(raw);
+		mem.dealloc<type LogEnvelope>(move raw);
 	}
 	return;
 }
@@ -821,7 +821,7 @@ fn _emit_envelope_handle(st: &LoggerRuntimeState, h: sync.Handle<Byte>) nothrow 
 		}
 		val _ = _sink_write_line(st, line);
 		core.drop_value(move env);
-		mem.dealloc<type LogEnvelope>(raw);
+		mem.dealloc<type LogEnvelope>(move raw);
 		return true;
 	}
 }
@@ -1496,7 +1496,7 @@ implement core.Destructible for Logger {
 			var raw = mem.rawbuffer_from_parts<type LoggerRuntimeState>(p, 1);
 			val st = mem.read<type LoggerRuntimeState>(raw, 0);
 			core.drop_value(move st);
-			mem.dealloc<type LoggerRuntimeState>(raw);
+			mem.dealloc<type LoggerRuntimeState>(move raw);
 		}
 		return;
 	}
@@ -1538,7 +1538,7 @@ fn _byte_to_string(b: Byte) nothrow -> String {
 		var raw = mem.alloc_uninit<type Byte>(1);
 		mem.write<type Byte>(raw, 0, b);
 		val out = core.string_from_utf8_bytes(mem.rawbuffer_ptr<type Byte>(raw), 1);
-		mem.dealloc<type Byte>(raw);
+		mem.dealloc<type Byte>(move raw);
 		return out;
 	}
 }

@@ -373,7 +373,7 @@ implement core.Destructible for StringBuilder {
 			val ptr = mem.rawbuffer_ptr<type Byte>(self.buf);
 			val cap = mem.rawbuffer_cap<type Byte>(self.buf);
 			var tmp = mem.rawbuffer_from_parts<type Byte>(ptr, cap);
-			mem.dealloc<type Byte>(tmp);
+			mem.dealloc<type Byte>(move tmp);
 		}
 	}
 }
@@ -409,7 +409,7 @@ fn _sb_grow(self: &mut StringBuilder, needed: Int) nothrow -> Void {
 			val old_ptr = mem.rawbuffer_ptr<type Byte>(self.buf);
 			val old_cap = mem.rawbuffer_cap<type Byte>(self.buf);
 			var old_tmp = mem.rawbuffer_from_parts<type Byte>(old_ptr, old_cap);
-			mem.dealloc<type Byte>(old_tmp);
+			mem.dealloc<type Byte>(move old_tmp);
 		}
 		self.buf = move new_buf;
 		self.cap = new_cap;

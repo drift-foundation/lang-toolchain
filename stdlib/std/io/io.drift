@@ -661,7 +661,7 @@ implement core.Destructible for Buffer {
 		val ptr = mem.rawbuffer_ptr<type Byte>(self.buf);
 		val cap = mem.rawbuffer_cap<type Byte>(self.buf);
 		var tmp = mem.rawbuffer_from_parts<type Byte>(ptr, cap);
-		mem.dealloc<type Byte>(tmp);
+		mem.dealloc<type Byte>(move tmp);
 	}
 }
 

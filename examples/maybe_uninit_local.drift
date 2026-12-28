@@ -53,7 +53,7 @@ pub fn main() nothrow -> Int {
 
 		// Write: move ownership of `b` into the slot.  After this
 		// call `b` is moved-out and may not be used again.
-		mem.maybe_write<type Box>(&mut slot, b);
+		mem.maybe_write<type Box>(&mut slot, move b);
 
 		// Read: move the value back out.  The slot is tombstoned
 		// (zeroed) by the intrinsic itself; it is uninitialized
@@ -63,7 +63,7 @@ pub fn main() nothrow -> Int {
 		// Use the read-back value normally.  Here we drop it
 		// explicitly via the canonical `core.drop_value` helper;
 		// scope-exit drop would also work for non-`unsafe` types.
-		core.drop_value<type Box>(b2);
+		core.drop_value<type Box>(move b2);
 
 		// `slot` goes out of scope here.  Because `MaybeUninit<T>`
 		// has no destructor, no scope-exit drop is emitted — the

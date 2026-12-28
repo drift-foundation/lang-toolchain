@@ -1,0 +1,6 @@
+module main;
+import std.core as core;
+pub struct Res { pub n: Int }
+implement core.Destructible for Res { pub fn destroy(self: Res) nothrow -> Void { return; } }
+fn f(p: &mut Res) nothrow -> Int { core.drop_value(p); p.n = 0; return p.n; }
+pub fn main() nothrow -> Int { var a = Res(n = 1); return f(a); }

@@ -3833,7 +3833,7 @@ class HIRToMIR:
 		struct fields / variant arms / array elements / a boxed
 		interface payload.
 
-		Used to decide which MOVE-kind callback captures get a
+		Used to decide which MOVE-kind and SHARE-kind callback captures get a
 		CB-DROP LIVENESS FLAG (see `_lower_lambda_callback`).  The
 		spec contract (drift-lang-spec §5.11 + §4) is that destroy
 		runs EXACTLY ONCE on a fully-formed value; the env drop thunk
@@ -3941,7 +3941,8 @@ class HIRToMIR:
 		slot = self._lambda_capture_slots.get(key)
 		if slot is None or slot >= len(self._lambda_capture_kinds):
 			return None
-		if self._lambda_capture_kinds[slot] is not C.HCaptureKind.MOVE:
+		# The environment owns a MOVE and a SHARE capture alike, and neither has a body local.
+		if self._lambda_capture_kinds[slot] not in (C.HCaptureKind.MOVE, C.HCaptureKind.SHARE):
 			return None
 		place = self._place_from_capture_key(key)
 		ptr, inner_ty = self._lower_addr_of_place(place, is_mut=True)
@@ -5916,8 +5917,8 @@ class HIRToMIR:
 			# (drift-lang-spec §5.11 + §4).  Refcount releases are
 			# zero-safe; user destroy is arbitrary code (Receiver::destroy
 			# dereferences its inner Arc and aborts on the moved-from
-			# sentinel).  Fix: every MOVE-kind capture whose drop can
-			# reach a user destructor gets a trailing Int field
+			# sentinel).  Fix: every MOVE-kind or SHARE-kind capture (the body
+			# can move either one out) whose drop can reach a user destructor gets a trailing Int field
 			# `__live{slot}` (init 1; `_move_from_callback_capture_slot`
 			# stores 0 alongside the value zero-back); the drop thunk
 			# (`_emit_callback_drop_thunk`) guards that slot's drop on the
@@ -5927,7 +5928,7 @@ class HIRToMIR:
 			# Runtime flags, not static elision: a capture may be moved
 			# out on one branch only.
 			for _slot, _cap in enumerate(lam.captures):
-				if _cap.kind is not C.HCaptureKind.MOVE:
+				if _cap.kind not in (C.HCaptureKind.MOVE, C.HCaptureKind.SHARE):
 					continue
 				if _slot >= len(env_field_types):
 					continue
@@ -9813,7 +9814,9 @@ class HIRToMIR:
 			# `is_cheap_copy=True`, and its consume must still move
 			# (`core.drop_value`, `mem.write`, `mem.maybe_write`,
 			# `mem.replace`, `mem.ptr_write`, and the `MaybeUninit`
-			# standalone-local lowering).  A Destructible type without a
+			# standalone-local lowering).  A bare name of a type that is
+			# not Copy never gets here from source: the type checker asks
+			# for `move` (spec §1.3).  A Destructible type without a
 			# `Copy` impl is never cheap-copy (`TypeTable.copy_status`)
 			# and never derives ConstShare (`const_share_synth.py`).
 			#

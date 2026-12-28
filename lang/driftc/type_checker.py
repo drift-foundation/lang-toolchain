@@ -14064,7 +14064,11 @@ class TypeChecker:
 			IntrinsicKind.PTR_WRITE,
 			IntrinsicKind.REPLACE,
 			IntrinsicKind.MAYBE_WRITE,
+			IntrinsicKind.RAW_DEALLOC,
 		})
+
+		# Every consume-intrinsic call of the body, at any depth, in walk order.
+		_consume_intrinsic_calls: list[H.HCall] = []
 
 		def _is_consume_intrinsic_call(node: object) -> bool:
 			csid = getattr(node, "callsite_id", None)
@@ -14246,10 +14250,12 @@ class TypeChecker:
 				# `test_maybe_uninit_local_lowering.py`.
 				#
 				# Skip implicit-const-share wrapping for args at
-				# consume-intrinsic call sites — the consume semantic is
-				# move-by-construction, and `_lower_owning_consume` in
-				# HIR→MIR will emit the proper `MoveOut`.
+				# consume-intrinsic call sites.  A bare non-Copy name is
+				# not a legal operand here (spec §1.3): the calls are
+				# collected and gated below, next to the other by-value
+				# argument checks.
 				if _is_consume_intrinsic_call(node):
+					_consume_intrinsic_calls.append(node)
 					for i in range(len(node.args)):
 						_walk_implicit_cs(node.args[i])
 					for kw in (node.kwargs or []):
@@ -15632,6 +15638,24 @@ class TypeChecker:
 					_walk_block_for_borrowed_boundaries(s.block)
 
 		_walk_block_for_borrowed_boundaries(body)
+
+		# A consume intrinsic takes its operand by value like any other callee: a
+		# bare named non-Copy owner is an error, `move` spells the transfer (spec
+		# §1.3).  Its declared parameter is the type variable `T`, so the
+		# declared-callee gate above defers it; the resolved parameter types of the
+		# call site decide here.  In a generic body `T` stays deferred to the
+		# instantiation.  The calls come from `_walk_implicit_cs`, which reaches
+		# every nested expression and lambda body.
+		for _consume_call in _consume_intrinsic_calls:
+			_consume_info = call_info_by_callsite_id[int(_consume_call.callsite_id)]
+			for _arg, _param_ty in zip(_consume_call.args, _consume_info.sig.param_types):
+				_check_explicit_move_required_at_call_arg(
+					arg_expr=_arg,
+					param_ty=_param_ty,
+					target_name=_consume_info.target.intrinsic.value,
+					param_label="parameter",
+					span=getattr(_arg, "loc", getattr(_consume_call, "loc", Span())),
+				)
 
 		# MVP escape policy: reference returns must be derived from a single
 		# reference parameter.

@@ -62,7 +62,7 @@ fn match_optional_int_twice(o: Optional<Int>) nothrow -> Int {
 	return a + b;
 }
 
-fn replace_non_copy(a: Res) nothrow -> Int { var g = Res(n = 1, s = "g"); val old = mem.replace(g, a); return old.n + g.n; }
+fn replace_non_copy(a: Res) nothrow -> Int { var g = Res(n = 1, s = "g"); val old = mem.replace(g, move a); return old.n + g.n; }
 fn statement_non_copy(h: Plain) nothrow -> Int { h; return h.xs.len; }
 
 fn immediate_lambda_mut_ref(mm: &mut Tag) nothrow -> Int { val a = (|x: &mut Tag| nothrow => { return x.text.byte_length(); })(mm); mm.text = "zz"; return a; }
@@ -149,7 +149,7 @@ def test_bitcopy_types_get_no_copyvalue(lowered, fn_name: str, type_name: str) -
 	assert _count(lowered, fn_name, M.CopyValue, type_name) == 0
 
 
-def test_bare_non_copy_name_is_moved_not_copied(lowered) -> None:
+def test_non_copy_name_is_moved_not_copied(lowered) -> None:
 	assert _moves_out_of(lowered, "replace_non_copy", "a") == 1
 	assert _count(lowered, "replace_non_copy", M.CopyValue, "Res") == 0
 

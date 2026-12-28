@@ -514,10 +514,10 @@ implement<T> Deque<T> {
 				mem.write<type T>(new_buf, i, move v);
 				i = i + 1;
 			}
-			var old = mem.replace<type mem.RawBuffer<T> >(self.buf, new_buf);
+			var old = mem.replace<type mem.RawBuffer<T> >(self.buf, move new_buf);
 			self.head = 0;
 			self.gen = self.gen + 1;
-			mem.dealloc<type T>(old);
+			mem.dealloc<type T>(move old);
 		}
 	}
 
@@ -706,8 +706,8 @@ implement<T> Deque<T> {
 		unsafe {
 			var a = mem.read<type T>(self.buf, pi);
 			var b = mem.read<type T>(self.buf, pj);
-			mem.write<type T>(self.buf, pi, b);
-			mem.write<type T>(self.buf, pj, a);
+			mem.write<type T>(self.buf, pi, move b);
+			mem.write<type T>(self.buf, pj, move a);
 		}
 	}
 }
@@ -723,7 +723,7 @@ implement<T> core.Destructible for Deque<T> {
 		val ptr = mem.rawbuffer_ptr<type T>(self.buf);
 		val cap = mem.rawbuffer_cap<type T>(self.buf);
 		var tmp = mem.rawbuffer_from_parts<type T>(ptr, cap);
-		mem.dealloc<type T>(tmp);
+		mem.dealloc<type T>(move tmp);
 	}
 }
 
@@ -1149,19 +1149,19 @@ implement<K, V, B> HashMapCore<K, V, B>
 						}
 					j = j + 1;
 				}
-				val old_keys = mem.replace<type mem.RawBuffer<mem.MaybeUninit<K>> >(self.keys, new_keys);
-				val old_values = mem.replace<type mem.RawBuffer<mem.MaybeUninit<V>> >(self.values, new_values);
-				val old_states = mem.replace<type mem.RawBuffer<Int> >(self.states, new_states);
-				mem.dealloc<type mem.MaybeUninit<K>>(old_keys);
-				mem.dealloc<type mem.MaybeUninit<V>>(old_values);
-				mem.dealloc<type Int>(old_states);
+				val old_keys = mem.replace<type mem.RawBuffer<mem.MaybeUninit<K>> >(self.keys, move new_keys);
+				val old_values = mem.replace<type mem.RawBuffer<mem.MaybeUninit<V>> >(self.values, move new_values);
+				val old_states = mem.replace<type mem.RawBuffer<Int> >(self.states, move new_states);
+				mem.dealloc<type mem.MaybeUninit<K>>(move old_keys);
+				mem.dealloc<type mem.MaybeUninit<V>>(move old_values);
+				mem.dealloc<type Int>(move old_states);
 			} else {
-				val old_keys = mem.replace<type mem.RawBuffer<mem.MaybeUninit<K>> >(self.keys, new_keys);
-				val old_values = mem.replace<type mem.RawBuffer<mem.MaybeUninit<V>> >(self.values, new_values);
-				val old_states = mem.replace<type mem.RawBuffer<Int> >(self.states, new_states);
-				mem.dealloc<type mem.MaybeUninit<K>>(old_keys);
-				mem.dealloc<type mem.MaybeUninit<V>>(old_values);
-				mem.dealloc<type Int>(old_states);
+				val old_keys = mem.replace<type mem.RawBuffer<mem.MaybeUninit<K>> >(self.keys, move new_keys);
+				val old_values = mem.replace<type mem.RawBuffer<mem.MaybeUninit<V>> >(self.values, move new_values);
+				val old_states = mem.replace<type mem.RawBuffer<Int> >(self.states, move new_states);
+				mem.dealloc<type mem.MaybeUninit<K>>(move old_keys);
+				mem.dealloc<type mem.MaybeUninit<V>>(move old_values);
+				mem.dealloc<type Int>(move old_states);
 			}
 		}
 		self.gen = self.gen + 1;
@@ -1357,15 +1357,15 @@ implement<K, V, B> core.Destructible for HashMapCore<K, V, B>
 		val kptr = mem.rawbuffer_ptr<type mem.MaybeUninit<K>>(self.keys);
 		val kcap = mem.rawbuffer_cap<type mem.MaybeUninit<K>>(self.keys);
 		var ktmp = mem.rawbuffer_from_parts<type mem.MaybeUninit<K>>(kptr, kcap);
-		mem.dealloc<type mem.MaybeUninit<K>>(ktmp);
+		mem.dealloc<type mem.MaybeUninit<K>>(move ktmp);
 		val vptr = mem.rawbuffer_ptr<type mem.MaybeUninit<V>>(self.values);
 		val vcap = mem.rawbuffer_cap<type mem.MaybeUninit<V>>(self.values);
 		var vtmp = mem.rawbuffer_from_parts<type mem.MaybeUninit<V>>(vptr, vcap);
-		mem.dealloc<type mem.MaybeUninit<V>>(vtmp);
+		mem.dealloc<type mem.MaybeUninit<V>>(move vtmp);
 		val sptr = mem.rawbuffer_ptr<type Int>(self.states);
 		val scap = mem.rawbuffer_cap<type Int>(self.states);
 		var stmp = mem.rawbuffer_from_parts<type Int>(sptr, scap);
-		mem.dealloc<type Int>(stmp);
+		mem.dealloc<type Int>(move stmp);
 	}
 }
 
@@ -1871,8 +1871,8 @@ implement<K, V> TreeMap<K, V> require K is cmp.Comparable {
 					Some(i) => {
 						val k = self.read_key(i);
 						val v = self.read_value(i);
-						mem.write<type K>(new_keys, i, k);
-						mem.write<type V>(new_values, i, v);
+						mem.write<type K>(new_keys, i, move k);
+						mem.write<type V>(new_values, i, move v);
 						val l = self.left_at(i);
 						val r = self.right_at(i);
 						val p = self.parent_at(i);
@@ -1903,20 +1903,20 @@ implement<K, V> TreeMap<K, V> require K is cmp.Comparable {
 				free_head = j;
 				j = j + 1;
 			}
-			val old_keys = mem.replace<type mem.RawBuffer<K> >(self.keys, new_keys);
-			val old_values = mem.replace<type mem.RawBuffer<V> >(self.values, new_values);
-			val old_lefts = mem.replace<type mem.RawBuffer<Int> >(self.lefts, new_lefts);
-			val old_rights = mem.replace<type mem.RawBuffer<Int> >(self.rights, new_rights);
-			val old_parents = mem.replace<type mem.RawBuffer<Int> >(self.parents, new_parents);
-			val old_reds = mem.replace<type mem.RawBuffer<Bool> >(self.reds, new_reds);
-			val old_free = mem.replace<type mem.RawBuffer<Int> >(self.free_next, new_free);
-			mem.dealloc<type K>(old_keys);
-			mem.dealloc<type V>(old_values);
-			mem.dealloc<type Int>(old_lefts);
-			mem.dealloc<type Int>(old_rights);
-			mem.dealloc<type Int>(old_parents);
-			mem.dealloc<type Bool>(old_reds);
-			mem.dealloc<type Int>(old_free);
+			val old_keys = mem.replace<type mem.RawBuffer<K> >(self.keys, move new_keys);
+			val old_values = mem.replace<type mem.RawBuffer<V> >(self.values, move new_values);
+			val old_lefts = mem.replace<type mem.RawBuffer<Int> >(self.lefts, move new_lefts);
+			val old_rights = mem.replace<type mem.RawBuffer<Int> >(self.rights, move new_rights);
+			val old_parents = mem.replace<type mem.RawBuffer<Int> >(self.parents, move new_parents);
+			val old_reds = mem.replace<type mem.RawBuffer<Bool> >(self.reds, move new_reds);
+			val old_free = mem.replace<type mem.RawBuffer<Int> >(self.free_next, move new_free);
+			mem.dealloc<type K>(move old_keys);
+			mem.dealloc<type V>(move old_values);
+			mem.dealloc<type Int>(move old_lefts);
+			mem.dealloc<type Int>(move old_rights);
+			mem.dealloc<type Int>(move old_parents);
+			mem.dealloc<type Bool>(move old_reds);
+			mem.dealloc<type Int>(move old_free);
 			self.free_head = free_head;
 		}
 	}
@@ -1931,8 +1931,8 @@ implement<K, V> TreeMap<K, V> require K is cmp.Comparable {
 		val next = self.free_next_at(idx);
 		self.free_head = next;
 		unsafe {
-			mem.write<type K>(self.keys, idx, key);
-			mem.write<type V>(self.values, idx, value);
+			mem.write<type K>(self.keys, idx, move key);
+			mem.write<type V>(self.values, idx, move value);
 		}
 		self.set_left_at(idx, TREE_MAP_NONE);
 		self.set_right_at(idx, TREE_MAP_NONE);
@@ -2358,7 +2358,7 @@ implement<K, V> TreeMap<K, V> require K is cmp.Comparable {
 		val res = self.find_slot(key);
 		if res.found {
 			val old = self.read_value(res.idx);
-			unsafe { mem.write<type V>(self.values, res.idx, value); }
+			unsafe { mem.write<type V>(self.values, res.idx, move value); }
 			return Optional::Some(move old);
 		}
 		self.insert_at(res.parent, res.cmp, move key, move value);
@@ -2414,7 +2414,7 @@ implement<K, V> TreeMapEntryMut<K, V> require K is cmp.Comparable {
 	pub fn insert(var self: TreeMapEntryMut<K, V>, key: K, value: V) -> Optional<V> {
 		if self.found {
 			val old = self.map.read_value(self.idx);
-			unsafe { mem.write<type V>(self.map.values, self.idx, value); }
+			unsafe { mem.write<type V>(self.map.values, self.idx, move value); }
 			return Optional::Some(move old);
 		}
 		self.map.insert_at(self.parent, self.cmp, move key, move value);
@@ -2455,31 +2455,31 @@ implement<K, V> core.Destructible for TreeMap<K, V> require K is cmp.Comparable 
 		val kptr = mem.rawbuffer_ptr<type K>(self.keys);
 		val kcap = mem.rawbuffer_cap<type K>(self.keys);
 		var ktmp = mem.rawbuffer_from_parts<type K>(kptr, kcap);
-		mem.dealloc<type K>(ktmp);
+		mem.dealloc<type K>(move ktmp);
 		val vptr = mem.rawbuffer_ptr<type V>(self.values);
 		val vcap = mem.rawbuffer_cap<type V>(self.values);
 		var vtmp = mem.rawbuffer_from_parts<type V>(vptr, vcap);
-		mem.dealloc<type V>(vtmp);
+		mem.dealloc<type V>(move vtmp);
 		val lptr = mem.rawbuffer_ptr<type Int>(self.lefts);
 		val lcap = mem.rawbuffer_cap<type Int>(self.lefts);
 		var ltmp = mem.rawbuffer_from_parts<type Int>(lptr, lcap);
-		mem.dealloc<type Int>(ltmp);
+		mem.dealloc<type Int>(move ltmp);
 		val rptr = mem.rawbuffer_ptr<type Int>(self.rights);
 		val rcap = mem.rawbuffer_cap<type Int>(self.rights);
 		var rtmp = mem.rawbuffer_from_parts<type Int>(rptr, rcap);
-		mem.dealloc<type Int>(rtmp);
+		mem.dealloc<type Int>(move rtmp);
 		val pptr = mem.rawbuffer_ptr<type Int>(self.parents);
 		val pcap = mem.rawbuffer_cap<type Int>(self.parents);
 		var ptmp = mem.rawbuffer_from_parts<type Int>(pptr, pcap);
-		mem.dealloc<type Int>(ptmp);
+		mem.dealloc<type Int>(move ptmp);
 		val redptr = mem.rawbuffer_ptr<type Bool>(self.reds);
 		val redcap = mem.rawbuffer_cap<type Bool>(self.reds);
 		var redtmp = mem.rawbuffer_from_parts<type Bool>(redptr, redcap);
-		mem.dealloc<type Bool>(redtmp);
+		mem.dealloc<type Bool>(move redtmp);
 		val fptr = mem.rawbuffer_ptr<type Int>(self.free_next);
 		val fcap = mem.rawbuffer_cap<type Int>(self.free_next);
 		var ftmp = mem.rawbuffer_from_parts<type Int>(fptr, fcap);
-		mem.dealloc<type Int>(ftmp);
+		mem.dealloc<type Int>(move ftmp);
 	}
 }
 
