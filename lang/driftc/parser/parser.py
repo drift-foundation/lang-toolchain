@@ -382,15 +382,24 @@ def _parse_fstring(loc: Located, raw_string_token: Token) -> FString:
 		return base_line + newlines, column, raw_string_token.start_pos + 1 + offset
 
 	def _parse_hole_expr(src: str, offsets: Sequence[int]) -> Expr:
-		# `offsets[k]` is the index in `raw` of `src[k]`.  An error position is
-		# relative to `src`; translate it to the enclosing source.
+		# `offsets[k]` is the index in `raw` of `src[k]`. A binding-name
+		# error can occur during parsing, before there is a tree to position.
 		try:
-			return _parse_expr_fragment(src)
+			tree = _EXPR_PARSER.parse(src)
 		except KeywordNameError as err:
 			line, column, start_pos = _source_pos(offsets[err.loc.start_pos])
 			end_line, end_column, end_pos = _source_pos(offsets[err.loc.end_pos - 1] + 1)
 			loc = Located(line=line, column=column, file=_CURRENT_FILE, end_line=end_line, end_column=end_column, start_pos=start_pos, end_pos=end_pos, file_id=_CURRENT_FILE_ID)
 			raise KeywordNameError(str(err), loc=loc, code=err.code) from err
+
+		# Use the same file coordinates for successful expressions, including
+		# locations built from token bounds and diagnostics during AST construction.
+		for node in tree.iter_subtrees():
+			for pos in (node.meta, *(child for child in node.children if isinstance(child, Token))):
+				if getattr(pos, "start_pos", None) is not None:
+					pos.line, pos.column, pos.start_pos = _source_pos(offsets[pos.start_pos])
+					pos.end_line, pos.end_column, pos.end_pos = _source_pos(offsets[pos.end_pos - 1] + 1)
+		return _build_expr(tree)
 
 	def _unescape_hole_source(src: str, base: int) -> tuple[str, list[int]]:
 		# Also returns the index in `raw` of each character kept; `src` is `raw[base:...]`.

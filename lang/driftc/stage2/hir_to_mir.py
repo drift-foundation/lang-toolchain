@@ -4062,7 +4062,11 @@ class HIRToMIR:
 			if _td.kind is TypeKind.SCALAR and _td.name in ("Int32", "Uint32"):
 				op_signed = _td.name == "Int32"
 				break
-		self.b.emit(M.BinaryOpInstr(dest=dest, op=expr.op, left=left, right=right, signed=op_signed))
+		instr = M.BinaryOpInstr(dest=dest, op=expr.op, left=left, right=right, signed=op_signed)
+		if expr.op in (H.BinaryOp.DIV, H.BinaryOp.MOD):
+			# A nested division may be on a later line than its enclosing statement.
+			instr.span = Span.from_loc(expr.loc)
+		self.b.emit(instr)
 		return dest
 
 	def _is_field_chain_of_owned_binding(self, expr: H.HField) -> bool:
@@ -9711,8 +9715,10 @@ class HIRToMIR:
 		if not (hasattr(H, "HPlaceExpr") and isinstance(stmt.target, getattr(H, "HPlaceExpr"))):
 			raise AssertionError("non-canonical augmented assignment target reached MIR lowering (normalize/typechecker bug)")
 
-		rhs = self.lower_expr(stmt.value)
 		inner_ty = self._infer_expr_type(stmt.target) or self._unknown_type
+		# Mirror binary literal typing without evaluating the target a second time.
+		expected = inner_ty if bin_op in (H.BinaryOp.DIV, H.BinaryOp.MOD) and isinstance(stmt.value, H.HLiteralInt) else None
+		rhs = self.lower_expr(stmt.value, expected_type=expected)
 
 		# Trivial local case: keep locals in SSA-friendly `LoadLocal`/`StoreLocal` form.
 		# A borrowed capture is not a local: it is updated in place below.

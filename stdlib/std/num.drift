@@ -1,0 +1,50 @@
+module std.num;
+
+export {
+	checked_div,
+	checked_rem
+};
+
+fn _invalid_division(a: Int, b: Int) nothrow -> Bool {
+	// Keep only the sign bit at the target's natural word width.
+	val minimum = cast<Int>(~(~0u >> 1u));
+	return b == 0 or (a == minimum and b == -1);
+}
+
+/// Returns the quotient truncated toward zero, or `None` for a zero
+/// divisor or the minimum `Int` divided by `-1`.
+pub fn checked_div(a: Int, b: Int) nothrow -> Optional<Int> {
+	if _invalid_division(a, b) { return Optional<Int>::None(); }
+	return Optional::Some(a / b);
+}
+
+/// Returns the remainder, or `None` for a zero divisor or the minimum
+/// `Int` with divisor `-1`.
+pub fn checked_rem(a: Int, b: Int) nothrow -> Optional<Int> {
+	if _invalid_division(a, b) { return Optional<Int>::None(); }
+	return Optional::Some(a % b);
+}
+
+/// Returns the unsigned quotient, or `None` for a zero divisor.
+pub fn checked_div(a: Uint, b: Uint) nothrow -> Optional<Uint> {
+	if b == 0u { return Optional<Uint>::None(); }
+	return Optional::Some(a / b);
+}
+
+/// Returns the unsigned remainder, or `None` for a zero divisor.
+pub fn checked_rem(a: Uint, b: Uint) nothrow -> Optional<Uint> {
+	if b == 0u { return Optional<Uint>::None(); }
+	return Optional::Some(a % b);
+}
+
+/// Returns the 64-bit unsigned quotient, or `None` for a zero divisor.
+pub fn checked_div(a: Uint64, b: Uint64) nothrow -> Optional<Uint64> {
+	if b == 0u64 { return Optional<Uint64>::None(); }
+	return Optional::Some(a / b);
+}
+
+/// Returns the 64-bit unsigned remainder, or `None` for a zero divisor.
+pub fn checked_rem(a: Uint64, b: Uint64) nothrow -> Optional<Uint64> {
+	if b == 0u64 { return Optional<Uint64>::None(); }
+	return Optional::Some(a % b);
+}

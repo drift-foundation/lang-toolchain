@@ -9627,6 +9627,51 @@ class _FuncBuilder:
 			return
 		raise NotImplementedError(f"LLVM codegen v1: unsupported unary op {instr.op}")
 
+	def _guard_integer_division(self, instr: BinaryOpInstr, ty: str, left: str, right: str, *, unsigned: bool) -> None:
+		"""Keep LLVM integer division and remainder on the defined edge only."""
+		# Compare the emitted bit pattern, including constants truncated to the target width.
+		bits = int(ty[1:])
+		constant = self.const_values.get(right)
+		if constant is not None:
+			mask = (1 << bits) - 1
+			divisor = constant & mask
+			if divisor != 0 and (unsigned or divisor != mask):
+				return
+
+		zero = self._fresh("div_zero")
+		self.lines.append(f"  {zero} = icmp eq {ty} {right}, 0")
+		invalid = zero
+		if not unsigned:
+			minimum = self._fresh("div_min")
+			neg_one = self._fresh("div_neg_one")
+			overflow = self._fresh("div_overflow")
+			invalid = self._fresh("div_invalid")
+			self.lines.append(f"  {minimum} = icmp eq {ty} {left}, {-(1 << (bits - 1))}")
+			self.lines.append(f"  {neg_one} = icmp eq {ty} {right}, -1")
+			self.lines.append(f"  {overflow} = and i1 {minimum}, {neg_one}")
+			self.lines.append(f"  {invalid} = or i1 {zero}, {overflow}")
+
+		fail = self._fresh("div_fail")
+		ok = self._fresh("div_ok")
+		self.lines.append(f"  br i1 {invalid}, label {fail}, label {ok}")
+		self.lines.append(f"{fail[1:]}:")
+		span = getattr(instr, "span", None) or Span()
+		file = f"{self.func.fn_id.module}@{os.path.basename(span.file)}" if span.file else "<unknown>"
+		file_val = self._emit_string_literal_value(file)
+		op = self._emit_string_literal_value("/" if instr.op is BinaryOp.DIV else "%")
+		msg = self._emit_string_literal_value("integer divisor is zero")
+		if not unsigned:
+			overflow_msg = self._emit_string_literal_value("signed integer overflow (MIN and -1)")
+			selected = self._fresh("div_msg")
+			self.lines.append(f"  {selected} = select i1 {zero}, {DRIFT_STRING_TYPE} {msg}, {DRIFT_STRING_TYPE} {overflow_msg}")
+			msg = selected
+		self.module.needs_assert_runtime = True
+		self.lines.append(f"  call void @drift_assert_loc(i1 false, {DRIFT_STRING_TYPE} {file_val}, {self._llty(DRIFT_INT_TYPE)} {span.line or 0}, {DRIFT_STRING_TYPE} {op}, {DRIFT_STRING_TYPE} {msg})")
+		self.lines.append("  unreachable")
+		self.lines.append(f"{ok[1:]}:")
+		# PHIs in successor blocks must name the continuation, not the original MIR block.
+		self._current_effective_block = ok[1:]
+
 	def _lower_binary(self, instr: BinaryOpInstr) -> None:
 		"""Lower binary ops for ints, bools, and strings."""
 		dest = self._map_value(instr.dest)
@@ -9777,6 +9822,8 @@ class _FuncBuilder:
 		dest_ty = int_ty if not op_str.startswith("icmp") else "i1"
 		self.value_types[dest] = dest_ty
 		emit_int_ty = self._llty(int_ty)
+		if instr.op in (BinaryOp.DIV, BinaryOp.MOD):
+			self._guard_integer_division(instr, emit_int_ty, left, right, unsigned=unsigned)
 		self.lines.append(f"  {dest} = {op_str} {emit_int_ty} {left}, {right}")
 
 	def _assert_acyclic(self) -> None:

@@ -7413,6 +7413,10 @@ class TypeChecker:
 			for arm in schema.arms:
 				ctor_to_variant_bases.setdefault(arm.name, []).append(base_id)
 
+		def _check_integer_divisor(lhs_ty: TypeId, rhs: H.HExpr) -> None:
+			if lhs_ty in (self._int, self._uint, self._uint64) and isinstance(rhs, (H.HLiteralInt, H.HLiteralUint, H.HLiteralUint64)) and rhs.value == 0:
+				diagnostics.append(_tc_diag(message="integer division or remainder by literal zero", code="E-INT-DIV-ZERO", severity="error", span=rhs.loc))
+
 		def type_expr(
 			expr: H.HExpr,
 			*,
@@ -12067,6 +12071,8 @@ class TypeChecker:
 					return new_e, new_ty
 				expr.left, left_ty = _maybe_deref_arm_binder(expr.left, left_ty)
 				expr.right, right_ty = _maybe_deref_arm_binder(expr.right, right_ty)
+				if expr.op in (H.BinaryOp.DIV, H.BinaryOp.MOD):
+					_check_integer_divisor(left_ty, expr.right)
 				if left_ty == self._string and right_ty == self._string:
 					if expr.op is H.BinaryOp.ADD:
 						return record_expr(expr, self._string)
@@ -12085,7 +12091,7 @@ class TypeChecker:
 					H.BinaryOp.MUL,
 					H.BinaryOp.MOD,
 				):
-					# Arithmetic on Int/Float; MOD also on Uint.
+					# Integer arithmetic accepts Int, Uint and Uint64.
 					if left_ty == self._int and right_ty == self._int:
 						return record_expr(expr, self._int)
 					if left_ty == self._uint and right_ty == self._uint:
@@ -12094,8 +12100,6 @@ class TypeChecker:
 						return record_expr(expr, self._uint64)
 					if left_ty == self._float and right_ty == self._float:
 						return record_expr(expr, self._float)
-					if expr.op is H.BinaryOp.MOD and left_ty == self._uint and right_ty == self._uint:
-						return record_expr(expr, self._uint)
 					if left_ty is not None and right_ty is not None and left_ty == right_ty:
 						if left_ty == self._unknown:
 							return record_expr(expr, self._unknown)
@@ -13409,7 +13413,7 @@ class TypeChecker:
 
 				- Target must be an addressable place (same as `=`).
 				- Operand types must match.
-				- Currently supported for numeric scalars only (Int/Float).
+				- Division and remainder use the same integer types and literal context as their binary forms.
 
 				We enforce *writability* here as well:
 				- Writes to owned storage require a `var` base binding.
@@ -13437,7 +13441,10 @@ class TypeChecker:
 						)
 						return
 				tgt_ty = type_expr(stmt.target, used_as_value=False)
-				val_ty = type_expr(stmt.value)
+				is_div_rem = stmt.op in ("/=", "%=")
+				if is_div_rem:
+					_check_integer_divisor(tgt_ty, stmt.value)
+				val_ty = type_expr(stmt.value, expected_type=tgt_ty if is_div_rem and isinstance(stmt.value, H.HLiteralInt) else None)
 
 				def _base_lookup(hv: object) -> Optional[PlaceBase]:
 					bid = getattr(hv, "binding_id", None)
@@ -13495,11 +13502,10 @@ class TypeChecker:
 							if td.kind is TypeKind.ARRAY and td.param_types:
 								cur = td.param_types[0]
 
-				arith_ops = {"+=", "-=", "*=", "/="}
+				arith_ops = {"+=", "-=", "*="}
 				bit_ops = {"&=", "|=", "^=", "<<=", ">>="}
-				mod_ops = {"%="}
 				# Type check: supported augmented assignment operators.
-				if stmt.op not in (arith_ops | bit_ops | mod_ops):
+				if not is_div_rem and stmt.op not in (arith_ops | bit_ops):
 					diagnostics.append(
 						_tc_diag(
 							message=f"unsupported augmented assignment operator '{stmt.op}'",
@@ -13525,8 +13531,8 @@ class TypeChecker:
 								span=getattr(stmt, "loc", Span()),
 							)
 						)
-				elif stmt.op in mod_ops:
-					if tgt_ty not in (self._int, self._uint):
+				elif is_div_rem:
+					if tgt_ty not in (self._int, self._uint, self._uint64) and not (stmt.op == "/=" and tgt_ty == self._float):
 						pretty = self.type_table.get(tgt_ty).name if tgt_ty is not None else "Unknown"
 						diagnostics.append(
 							_tc_diag(

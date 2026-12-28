@@ -2,6 +2,18 @@
 
 ## 2026-12-27 (0.41.0: a deploy never replaces or deletes an existing destination; ABI 23)
 
+### Integer division and remainder stop on invalid operands
+
+Integer `/`, `%`, `/=` and `%=` previously had undefined behavior for a zero
+divisor and for the signed minimum value with divisor `-1`. In every build,
+these cases now abort with the operation and source location on stderr.
+A literal zero divisor is a compile-time error. The operations stay `nothrow`.
+`Uint` and `Uint64` now support both compound forms.
+
+**Migration.** For recoverable errors, import `std.num` and use `checked_div`
+or `checked_rem` on `Int`, `Uint` or `Uint64`. These `nothrow` functions return
+`None` for either invalid case and `Some(result)` otherwise.
+
 ### A deploy never replaces or deletes an existing destination
 
 **Tooling defect (data loss).**  `just deploy --dest DIR` published flat by

@@ -329,6 +329,10 @@ Overflow:
 - Fixed-width integers use modular two’s-complement wraparound.
 - Natural-width integers: debug builds should trap on overflow; release builds may wrap unless the implementation guarantees trapping. Checked helpers (`checked_add`, etc.) may exist in stdlib.
 
+Division:
+- Integer division and remainder (`/`, `%`) with a zero divisor abort the process with a diagnostic message that names the source location. So does a signed `/` or `%` whose dividend is the type's minimum value and whose divisor is `-1`. This holds in every build. It is deterministic and non-recoverable: it is not a `throw`, and `/` and `%` stay `nothrow`. Code that must recover checks the divisor first.
+- A divisor written as the integer literal `0` is a compile-time error.
+
 Conversions:
 - **Explicit casts are narrowing-permissive.** `cast<T>(x)` is a forceful conversion that may truncate/wrap when `T` has smaller range/width. The compiler must not reject explicit narrowing casts solely due to overflow risk. For integer-to-integer casts where target width is N bits, the result is `x mod 2^N`. Signedness is interpreted by the target type after truncation.
 - **Typed literals and `const` declarations are strict.** Typed literals (e.g. `123u`, `42u64`) and `const` declarations enforce exact range validation for the declared type. Out-of-range literals are rejected at compile time. This is separate from cast semantics: `const x: Uint = 184467...u` is rejected if out of range, but `cast<Uint>(large_value)` is allowed truncation per cast rule (once const-expr evaluation supports casts; currently v1 rejects non-literal const initializers).
