@@ -225,6 +225,77 @@ full path, and `lang.core` types such as `lang.core.Optional<T>` still resolve.
 acceptance changes).  `DRIFT_RT_ABI_VERSION` stays 23: no runtime boundary
 changes.
 
+### An ASAN build instruments compiled Drift code, not only the C runtime
+
+**Test-lane hole (security test plan, probe P6).**  A build with
+`--sanitize=address` (or the `DRIFT_ASAN=1` alias) passed `-fsanitize=address`
+to clang and linked the ASAN runtime archive, but clang instruments a function
+of an IR module only when the function carries the `sanitize_address`
+attribute, and the compiler emitted none.  Of 1491 functions in a small
+program, 0 carried it; the object had no `__asan_report_*` reference.  ASAN
+therefore checked the C runtime and libc calls and not one load or store of
+compiled Drift code.  A read one element past a heap buffer, done through
+`mem.ptr_offset` / `mem.ptr_read`, ran to completion and exited 0 in an ASAN
+build.  Memcheck was the only lane that saw such a defect.
+
+**Fix.**  `LlvmModuleBuilder.render` (`lang/codegen/llvm/llvm_codegen.py`) adds
+`sanitize_address` to every function the module defines when `address` is
+selected: lowered functions, thunks, drop helpers, export wrappers, the entry
+wrapper and the weak helpers.  It is the only place that decides it; no emitter
+adds the attribute itself.  The selection reaches lowering through
+`link_selection.codegen_sanitizers()`, which reads the same normalized channel
+as the clang flags and the runtime archive variant, so the three cannot
+disagree.  The same program now has 1491 of 1491 functions marked, the object
+references `__asan_report_load*` / `__asan_report_store*`, and the read past the
+buffer is reported as `heap-buffer-overflow ... READ of size 8`.
+
+- No emitted function is excluded.  The compiler emits no naked, trampoline or
+  context-switch code; that lives in the runtime (`drift_context.S`,
+  `thread_runtime.c`).  The build-info constant keeps its
+  `no_sanitize_address`: that is a global attribute and part of the
+  `.drift_build_info` section contract.
+- `undefined` adds nothing to compiled Drift code.  UBSAN checks are emitted by
+  clang's C front end; LLVM IR has no function attribute or pass for them
+  (`clang -fsanitize=undefined` over the emitted IR produces an object with no
+  `__ubsan_*` reference).  `--sanitize=undefined` keeps checking the C runtime.
+- No ASAN fiber annotation was added.  VirtualThread programs were measured
+  with instrumented code and showed no false report (see below); each
+  VirtualThread stack is a fresh mapping, released with `munmap`, and ASAN
+  clears the shadow of a mapping when it is unmapped and when it is mapped.
+- No runtime-exported signature or layout changed.  `DRIFT_RT_ABI_VERSION`
+  stays 23.
+
+**Measured.**  A 16-VirtualThread, four-carrier spawn / yield / join program and
+a recursive variant with stack-resident structs and 200 short-lived
+VirtualThreads ran clean in 360 ASAN runs: optimized and `DRIFT_DEBUG=1`
+builds, `detect_stack_use_after_return` on and off, default options otherwise
+(leak detection on).  The 27 existing driver tests that build with
+`--sanitize=address,undefined` and run the binary (14 files) pass with
+instrumented code, as do `test_channel_close_race.py`,
+`test_vt_drop_started_running_uaf.py` and
+`test_std_json_deep_input_fiber_no_signal.py` under `DRIFT_ASAN=1`.  No genuine
+memory error was exposed by these.  The full ASAN corpus has not been run with
+instrumented code.
+
+**Visible change.**  An ASAN build now reports memory errors in compiled Drift
+code and exits non-zero where it used to exit 0.  The binary is larger (3.36 MB
+to 3.81 MB for the VirtualThread program) and the build slightly slower (27 s
+to 30 s, one measurement).  Builds without a sanitizer are unchanged: no
+function carries a sanitizer attribute.
+
+**Migration.**  None for source.  A project that runs its tests under
+`--sanitize=address` or `DRIFT_ASAN=1` may see new ASAN reports; each is a
+memory error in compiled code (through `unsafe` code or a compiler defect) that
+the lane could not see before.  Do not silence one with a suppression or by
+turning a detector off; report it.
+
+Pinned by `lang/tests/driver/test_asan_instruments_emitted_code.py`: every
+function marked and the object referencing the ASAN load and store checks; the
+read past the buffer reported while the in-bounds read stays clean; no
+attribute without a selection or with `--sanitize=none`; the `DRIFT_ASAN=1`
+alias instrumenting like the flag; attribute placement on every define-line
+shape; the VirtualThread program clean over ten runs.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

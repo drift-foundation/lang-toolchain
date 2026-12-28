@@ -301,6 +301,73 @@ def _llvm_comdat_sym(name: str) -> str:
 	return _llvm_fn_sym(name).replace("@", "$", 1)
 
 
+# --- Sanitizer function attributes ---
+#
+# Clang's sanitizer passes instrument a function of an IR module only when
+# the function carries the matching attribute; `-fsanitize=...` on the clang
+# command line selects the pass and the runtime, not the functions.  The
+# module builder therefore marks every function it defines, in ONE place
+# (`LlvmModuleBuilder.render`), keyed on the build's selected sanitizers.
+#
+# Only AddressSanitizer has such an attribute.  UndefinedBehaviorSanitizer
+# checks are emitted by clang's C/C++ front end and have no IR attribute or
+# IR pass, so `undefined` adds nothing to compiler-emitted functions.
+_SANITIZER_FN_ATTRS: Dict[str, str] = {"address": "sanitize_address"}
+
+
+def _sanitizer_fn_attrs(sanitizers: "frozenset[str]") -> str:
+	"""Function attributes for the selected sanitizers, in a stable order."""
+	return " ".join(_SANITIZER_FN_ATTRS[s] for s in sorted(sanitizers) if s in _SANITIZER_FN_ATTRS)
+
+
+def _llvm_define_with_fn_attrs(line: str, attrs: str) -> str:
+	"""Return a `define` line with `attrs` added to its function attributes.
+
+	Function attributes follow the parameter list and precede `comdat` and
+	`!dbg`, so they are inserted right after the parameter list's closing
+	parenthesis.  The scan skips quoted names (`@"a::b(c)"`), which may
+	contain any character.  A line that does not have the expected shape is
+	a codegen defect: fail instead of leaving a function uninstrumented.
+	"""
+	n = len(line)
+	i = len("define ")
+	# The function symbol is the first `@` outside a quoted name.
+	while i < n and line[i] != "@":
+		if line[i] == '"':
+			i = line.find('"', i + 1)
+			if i < 0:
+				break
+		i += 1
+	if i < 0 or i >= n:
+		raise AssertionError(f"LLVM codegen: no function symbol in define line: {line[:200]}")
+	i += 1
+	if i < n and line[i] == '"':
+		i = line.find('"', i + 1)
+		if i < 0:
+			raise AssertionError(f"LLVM codegen: unterminated symbol in define line: {line[:200]}")
+		i += 1
+	else:
+		while i < n and line[i] != "(":
+			i += 1
+	if i >= n or line[i] != "(":
+		raise AssertionError(f"LLVM codegen: no parameter list in define line: {line[:200]}")
+	depth = 0
+	while i < n:
+		ch = line[i]
+		if ch == '"':
+			i = line.find('"', i + 1)
+			if i < 0:
+				break
+		elif ch == "(":
+			depth += 1
+		elif ch == ")":
+			depth -= 1
+			if depth == 0:
+				return f"{line[:i + 1]} {attrs}{line[i + 1:]}"
+		i += 1
+	raise AssertionError(f"LLVM codegen: unbalanced parameter list in define line: {line[:200]}")
+
+
 # Slice 7c-3 (ABI 14, 2026-05-06): `DRIFT_DV_TYPE` constant and
 # the `%DriftDiagnosticValue` LLVM type alias are deleted along
 # with `TypeKind.DIAGNOSTICVALUE`.
@@ -457,6 +524,7 @@ def lower_module_to_llvm(
 	provenance_git_sha: str = "",
 	provenance_build_profile: str = "",
 	provenance_build_info: Optional[dict] = None,
+	sanitizers: "frozenset[str]" = frozenset(),
 ) -> LlvmModuleBuilder:
 	"""
 	Lower a set of SSA functions to an LLVM module.
@@ -474,7 +542,7 @@ def lower_module_to_llvm(
 	from lang.driftc.stage2.unchecked_load_validator import validate_unchecked_string_loads
 	for _fn in funcs.values():
 		validate_unchecked_string_loads(_fn)
-	mod = LlvmModuleBuilder(word_bits=word_bits, float_bits=float_bits or 64, debug_enabled=debug_enabled)
+	mod = LlvmModuleBuilder(word_bits=word_bits, float_bits=float_bits or 64, debug_enabled=debug_enabled, sanitizers=frozenset(sanitizers))
 	# drift-build-info/v1 stamp: ALWAYS emitted (unstamped compiles get
 	# artifact null / deps [] / extra {} — the reserved sections are
 	# never absent). Inputs come pre-validated from the CLI.
@@ -716,6 +784,9 @@ class LlvmModuleBuilder:
 	word_bits: int
 	float_bits: int = 64
 	debug_enabled: bool = True
+	# Sanitizers selected for this build (`address`, `undefined`).  `render`
+	# marks every defined function accordingly; see `_SANITIZER_FN_ATTRS`.
+	sanitizers: "frozenset[str]" = frozenset()
 	type_decls: List[str] = field(default_factory=list)
 	consts: List[str] = field(default_factory=list)
 	funcs: List[str] = field(default_factory=list)
@@ -1932,7 +2003,19 @@ class LlvmModuleBuilder:
 			lines.append(f"!llvm.module.flags = !{{!{dwarf_flag}, !{dbg_flag}}}")
 			lines.extend(self._dbg_metadata)
 		lines.append("")
-		return "\n".join(lines)
+		text = "\n".join(lines)
+		# Sanitizer instrumentation is decided here, once, for every function
+		# this module defines (lowered functions, thunks, drop helpers, the
+		# entry wrapper, the weak helpers above).  No emitter adds the
+		# attribute itself, so a sanitized build has no uninstrumented
+		# function and an unsanitized build has no sanitizer attribute.
+		fn_attrs = _sanitizer_fn_attrs(self.sanitizers)
+		if fn_attrs:
+			text = "\n".join(
+				_llvm_define_with_fn_attrs(ln, fn_attrs) if ln.startswith("define ") else ln
+				for ln in text.split("\n")
+			)
+		return text
 
 
 @dataclass(frozen=True)

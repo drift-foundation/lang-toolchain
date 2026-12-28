@@ -123,3 +123,13 @@ def effective_sanitizers(sanitize_tokens: "frozenset[str] | None",
 	if sanitize_tokens is not None:
 		return "address" in sanitize_tokens, "undefined" in sanitize_tokens
 	return env_true("DRIFT_ASAN", env), env_true("DRIFT_UBSAN", env)
+
+
+def codegen_sanitizers(env: "dict | None" = None) -> "frozenset[str]":
+	"""The sanitizer token set LLVM lowering instruments emitted functions
+	for.  driftc normalizes an explicit `--sanitize` into DRIFT_ASAN/DRIFT_UBSAN
+	before codegen, so this reads the same channel as the `-fsanitize` flags
+	and the runtime archive variant: the emitted IR, the clang flags and the
+	linked runtime can never disagree about which sanitizers are on."""
+	asan, ubsan = effective_sanitizers(None, env)
+	return frozenset(t for t, on in (("address", asan), ("undefined", ubsan)) if on)

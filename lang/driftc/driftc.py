@@ -1604,6 +1604,7 @@ def _emit_codegen(
 			provenance_git_sha=provenance_git_sha,
 			provenance_build_profile=provenance_build_profile,
 			provenance_build_info=provenance_build_info,
+			sanitizers=link_selection.codegen_sanitizers(),
 		)
 		module.emit_abi_stamp()
 		if unit.entry_id is not None and argv_wrapper is None:
@@ -9171,6 +9172,9 @@ def compile_to_llvm_ir_for_tests(
 				# logic as the CLI path at line 8033's `debug_style_runtime`.
 				provenance_build_profile=_resolve_build_profile(_env_true("DRIFT_DEBUG")),
 				provenance_build_info=provenance_build_info,
+				# Same selection as the CLI path: a fixture built by a test
+				# runner under DRIFT_ASAN=1 is instrumented like a real build.
+				sanitizers=link_selection.codegen_sanitizers(),
 			)
 	except AssertionError as err:
 		_append_boundary_contract_diag(
@@ -9730,7 +9734,10 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 			"argv.  DRIFT_ASAN / DRIFT_UBSAN remain as DEPRECATED env aliases; "
 			"when --sanitize is given it is authoritative and the env vars are "
 			"ignored.  Selecting a sanitizer also links the matching "
-			"instrumented runtime archive."
+			"instrumented runtime archive.  `address` instruments every "
+			"function the compiler emits as well as the runtime; `undefined` "
+			"checks the C runtime only (UBSAN has no instrumentation for "
+			"compiled Drift code)."
 		),
 	)
 	parser.add_argument(
@@ -9841,9 +9848,10 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 	# Sanitizer selection: `--sanitize` is the explicit, reproducible
 	# selector; `DRIFT_ASAN` / `DRIFT_UBSAN` are deprecated env aliases.
 	# When the flag is given it is authoritative — normalize it into the
-	# canonical env vars (and clear the ones it didn't select) so the three
-	# downstream consumers — `_resolve_build_profile`, the runtime-archive
-	# `variant`, and the `-fsanitize` link flags — all read one source of
+	# canonical env vars (and clear the ones it didn't select) so the four
+	# downstream consumers — `_resolve_build_profile`, the function attributes
+	# LLVM lowering emits (`link_selection.codegen_sanitizers`), the
+	# runtime-archive `variant`, and the `-fsanitize` link flags — all read one source of
 	# truth.  This mirrors how `drift build --debug` normalizes to
 	# `DRIFT_DEBUG=1` on the driftc subprocess (explicit flag in, env as the
 	# single internal channel).  When the flag is omitted, the env vars are
