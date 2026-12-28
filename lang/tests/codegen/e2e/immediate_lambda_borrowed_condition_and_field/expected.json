@@ -1,0 +1,6 @@
+{
+  "description": "An immediate lambda reads a capture it holds by reference: a captured Bool as the condition of a ternary, `if`, `while`, `not`, `and` / `or` and `match`, and a field of a captures(&t) / captures(&mut t) struct as a method receiver, a scalar read, a condition and a borrow. The compiler used to emit the environment's pointer where the Bool was needed (invalid LLVM IR), and the loaded struct where its address was needed (NotImplementedError in code generation). Boxed callbacks and by-value captures of the same bodies are controls.",
+  "exit_code": 0,
+  "stderr": "",
+  "stdout": "done\n"
+}

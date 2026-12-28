@@ -569,6 +569,17 @@ methods. Methods declared with `&Self` still allow shared reads.
 
 Regression coverage lives in `lang/tests/driver/test_interface_mut_receiver_loan.py`.
 
+### An immediate lambda reads a captured `Bool` or a captured field through its reference
+
+**LANGUAGE_BUG, fixed in 0.40.0; pinned here.**  `val g = (| | nothrow => { return yes ? 0 : 1; })();` with a
+captured `Bool` did not build (clang: `'%field_byte2' defined with type 'ptr' but expected 'i8'`), and
+`(| | captures(&t) nothrow => { return t.text.byte_length(); })()` stopped the compiler (`AddrOfField base pointer
+type mismatch`).  Both have the cause fixed in 0.40.0 under "A borrowed capture of a lambda is a reference to the
+value, not a second one".  No compiler change in 0.41.0; no migration.
+
+- Pinned by the e2e case `immediate_lambda_borrowed_condition_and_field`: a captured `Bool` in every condition
+  position, also when the body changes it, and field reads through `captures(&t)` and `captures(&mut t)`.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

@@ -1,0 +1,160 @@
+module main;
+
+// A lambda that is called at once holds `&x` in its environment for a capture by reference, implicit
+// or spelled `captures(&x)` / `captures(&mut x)`.  Reading the name in the body reads the value behind
+// that reference: a captured `Bool` is a condition, and a field of a captured struct is a place in the
+// owner's struct.
+// Every function returns 0; main prints the name of each function that did not.
+
+import std.core as core;
+import std.console as console;
+
+pub struct Tag {
+	pub text: String,
+}
+implement core.Copy for Tag {}
+
+// Not Copy: `tag` and `s` own heap strings.
+pub struct Item {
+	pub on: Bool,
+	pub n: Int,
+	pub tag: Tag,
+	pub s: String,
+}
+
+fn heap(s: String) nothrow -> String { return s + "-heap"; }
+fn item(on: Bool) nothrow -> Item { return Item(on = on, n = 7, tag = Tag(text = heap("t")), s = heap("ab")); }
+fn is_true(b: Bool) nothrow -> Bool { return b; }
+
+// The two reported programs.
+fn bool_ternary() nothrow -> Int {
+	val yes = heap("made").byte_length() == 9;
+	val g = (| | nothrow => { return yes ? 0 : 1; })();
+	return g;
+}
+fn borrowed_field_receiver() nothrow -> Int {
+	val t = Tag(text = heap("t"));
+	val g = (| | captures(&t) nothrow => { return t.text.byte_length(); })();
+	return g - 6;
+}
+
+// A captured Bool in every condition position.
+fn bool_ternary_false() nothrow -> Int {
+	val no = heap("made").byte_length() == 8;
+	return (| | nothrow => { return no ? 1 : 0; })();
+}
+fn bool_ternary_captured_ref() nothrow -> Int {
+	val yes = heap("made").byte_length() == 9;
+	return (| | captures(&yes) nothrow => { return yes ? 0 : 1; })();
+}
+fn bool_if() nothrow -> Int {
+	val yes = heap("made").byte_length() == 9;
+	return (| | nothrow => { if yes { return 0; } return 1; })();
+}
+fn bool_not() nothrow -> Int {
+	val yes = heap("made").byte_length() == 9;
+	return (| | nothrow => { if not yes { return 1; } return 0; })();
+}
+fn bool_and_or() nothrow -> Int {
+	val yes = heap("made").byte_length() == 9;
+	val no = heap("made").byte_length() == 8;
+	return (| | nothrow => { if (no or yes) and not (yes and no) { return 0; } return 1; })();
+}
+fn bool_match() nothrow -> Int {
+	val yes = heap("made").byte_length() == 9;
+	return (| | nothrow => { return match yes { true => { 0 }, default => { 1 } }; })();
+}
+fn bool_argument_and_binding() nothrow -> Int {
+	val yes = heap("made").byte_length() == 9;
+	return (| | nothrow => { val z = yes; return is_true(yes) and z ? 0 : 1; })();
+}
+// The body changes the captured Bool: the condition sees the owner's value, and so does the caller.
+fn bool_while_written() nothrow -> Int {
+	var more = true;
+	val turns = (| | nothrow => { var i = 0; while more { i = i + 1; if i == 3 { more = false; } } return i; })();
+	return (more ? 10 : 0) + turns - 3;
+}
+fn bool_while_written_captured_mut() nothrow -> Int {
+	var more = true;
+	val turns = (| | captures(&mut more) nothrow => { var i = 0; while more { i = i + 1; if i == 3 { more = false; } } return i; })();
+	return (more ? 10 : 0) + turns - 3;
+}
+fn bool_through_reference() nothrow -> Int {
+	val yes = heap("made").byte_length() == 9;
+	val p = &yes;
+	return (| | nothrow => { return *p ? 0 : 1; })();
+}
+
+// A field of a borrowed struct; the owner is read again afterwards.
+fn field_condition() nothrow -> Int {
+	val h = item(true);
+	val g = (| | nothrow => { return h.on ? 0 : 1; })();
+	return g + h.s.byte_length() - 7;
+}
+fn field_condition_captured_ref() nothrow -> Int {
+	val h = item(true);
+	val g = (| | captures(&h) nothrow => { return h.on ? h.n - 7 : 1; })();
+	return g + h.s.byte_length() - 7;
+}
+fn nested_field_receiver() nothrow -> Int {
+	val h = item(true);
+	val g = (| | captures(&h) nothrow => { return h.tag.text.byte_length() + h.s.byte_length(); })();
+	return g + h.tag.text.byte_length() - 19;
+}
+fn nested_field_receiver_captured_mut() nothrow -> Int {
+	var h = item(true);
+	val g = (| | captures(&mut h) nothrow => { h.n = 8; return h.tag.text.byte_length() + h.n; })();
+	return g + h.n - 22;
+}
+fn field_bound_and_borrowed() nothrow -> Int {
+	val t = Tag(text = heap("t"));
+	val g = (| | captures(&t) nothrow => { val a = t.text; val b = &t.text; return a.byte_length() + b.byte_length(); })();
+	return g + t.text.byte_length() - 18;
+}
+
+// Controls: the environment holds the value.
+fn bool_by_value() nothrow -> Int {
+	val yes = heap("made").byte_length() == 9;
+	return (| | captures(copy yes) nothrow => { return yes ? 0 : 1; })() + (| | captures(move yes) nothrow => { return yes ? 0 : 1; })();
+}
+fn bool_callback() nothrow -> Int {
+	val yes = heap("made").byte_length() == 9;
+	val cb = core.callback0(| | nothrow => { return yes ? 0 : 1; });
+	return cb.call() + cb.call();
+}
+fn field_callback() nothrow -> Int {
+	val t = Tag(text = heap("t"));
+	val cb = core.callback0(| | captures(copy t) nothrow => { return t.text.byte_length(); });
+	return cb.call() + cb.call() + t.text.byte_length() - 18;
+}
+
+fn check(name: String, got: Int) nothrow -> Int {
+	if got != 0 { console.println(f"{name}: {got}"); return 1; }
+	return 0;
+}
+
+pub fn main() nothrow -> Int {
+	var bad = 0;
+	bad += check("bool_ternary", bool_ternary());
+	bad += check("borrowed_field_receiver", borrowed_field_receiver());
+	bad += check("bool_ternary_false", bool_ternary_false());
+	bad += check("bool_ternary_captured_ref", bool_ternary_captured_ref());
+	bad += check("bool_if", bool_if());
+	bad += check("bool_not", bool_not());
+	bad += check("bool_and_or", bool_and_or());
+	bad += check("bool_match", bool_match());
+	bad += check("bool_argument_and_binding", bool_argument_and_binding());
+	bad += check("bool_while_written", bool_while_written());
+	bad += check("bool_while_written_captured_mut", bool_while_written_captured_mut());
+	bad += check("bool_through_reference", bool_through_reference());
+	bad += check("field_condition", field_condition());
+	bad += check("field_condition_captured_ref", field_condition_captured_ref());
+	bad += check("nested_field_receiver", nested_field_receiver());
+	bad += check("nested_field_receiver_captured_mut", nested_field_receiver_captured_mut());
+	bad += check("field_bound_and_borrowed", field_bound_and_borrowed());
+	bad += check("bool_by_value", bool_by_value());
+	bad += check("bool_callback", bool_callback());
+	bad += check("field_callback", field_callback());
+	console.println("done");
+	return bad;
+}
