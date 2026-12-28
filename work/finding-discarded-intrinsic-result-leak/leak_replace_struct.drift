@@ -1,0 +1,9 @@
+module main;
+import std.mem as mem;
+struct Holder { s: String }
+pub fn main() nothrow -> Int {
+	var h = Holder(s = "a" + "b");
+	mem.replace(h, Holder(s = "c" + "d"));
+	if h.s != "cd" { return 1; }
+	return 0;
+}

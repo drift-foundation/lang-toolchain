@@ -1,0 +1,10 @@
+module main;
+
+fn fst() nothrow -> String {
+	return "made" + "-heap";
+}
+
+pub fn main() nothrow -> Int {
+	fst();
+	return 0;
+}

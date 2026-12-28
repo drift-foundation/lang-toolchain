@@ -1,0 +1,55 @@
+module main;
+
+import std.core as core;
+import std.io as io;
+import std.mem as mem;
+
+struct Holder { s: String }
+implement core.Copy for Holder {}
+error Failed { code: Int }
+
+fn make() nothrow -> String {
+	var b = io.buffer(1);
+	io.buffer_write(b, 0, cast<Byte>(104));
+	val s = core.string_from_utf8_bytes(io.buffer_ptr(b), 1);
+	return move s;
+}
+
+fn maybe(fail: Bool) -> String {
+	val h = Holder(s = make());
+	if fail { throw Failed(code = 1); }
+	return h.s;
+}
+
+pub fn main() nothrow -> Int {
+	// Each of these statements produces an owned result.
+	make();
+	(|| => { "made" + "-heap" })();
+	("a" + "b");
+	string_concat("c", "d");
+	Holder(s = make());
+	var s = "old" + "-heap";
+	mem.replace(s, make());
+
+	// Reading the source after each discard also checks its lifetime.
+	s;
+	if s != "h" { return 1; }
+	val h = Holder(s = s + "i");
+	h.s;
+	if h.s != "hi" { return 2; }
+	var xs: Array<Holder> = [];
+	xs.push(h);
+	xs[0].s;
+	if xs[0].s != "hi" { return 3; }
+	"static";
+
+	try {
+		maybe(false);
+		(|| -> String => { maybe(false) })();
+		maybe(true);
+		return 4;
+	} catch {
+		if h.s != "hi" { return 5; }
+	}
+	return 0;
+}

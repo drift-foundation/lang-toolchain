@@ -4155,23 +4155,20 @@ class HIRToMIR:
 			subj_ty = inner_ty
 			sub_def = self._type_table.get(subj_ty)
 			loaded_from_ref = True
-		if expr.name in ("len", "cap", "capacity", "gen") and sub_def.kind is TypeKind.STRUCT:
-			info = self._type_table.struct_field(subj_ty, expr.name)
-			if info is not None:
-				field_idx, field_ty = info
-				dest = self.b.new_temp()
-				self.b.emit(M.StructGetField(dest=dest, subject=subject, struct_ty=subj_ty, field_index=field_idx, field_ty=field_ty))
-				return dest
+		# A declared struct field shadows the Array/String sugar names below.  It
+		# takes the general struct path at the end, which decides whether the read
+		# is a view of the struct or a projection of an owned temporary.
+		is_declared_field = sub_def.kind is TypeKind.STRUCT and self._type_table.struct_field(subj_ty, expr.name) is not None
 		# Array/String len/capacity sugar: field access produces ArrayLen/ArrayCap/StringLen.
-		if expr.name == "len":
+		if expr.name == "len" and not is_declared_field:
 			dest = self.b.new_temp()
 			self._lower_len(subj_ty, subject, dest)
 			return dest
-		if expr.name in ("cap", "capacity"):
+		if expr.name in ("cap", "capacity") and not is_declared_field:
 			dest = self.b.new_temp()
 			self.b.emit(M.ArrayCap(dest=dest, array=subject))
 			return dest
-		if expr.name == "gen":
+		if expr.name == "gen" and not is_declared_field:
 			dest = self.b.new_temp()
 			self.b.emit(M.ArrayGen(dest=dest, array=subject))
 			return dest
@@ -9114,7 +9111,9 @@ class HIRToMIR:
 					val = self._lower_raw_consume_operand(stmt.expr.args[0], param_ty)
 					self.b.emit(M.DropValue(value=val, ty=param_ty))
 					return
-				self.lower_expr(stmt.expr)
+				val = self.lower_expr(stmt.expr)
+				if info.sig.user_ret_type == self._string_type:
+					self._drop_discarded_result(val, info.sig.user_ret_type)
 				return
 		if (
 			isinstance(stmt.expr, H.HCall)
@@ -9208,8 +9207,6 @@ class HIRToMIR:
 			return
 		if self._type_table.is_void(expr_ty):
 			return
-		if self._should_copy_value(expr_ty):
-			return
 		# A discarded read of storage owned elsewhere (`t;`, `h.tag;`)
 		# yields a view its owner still drops: nothing was produced, so
 		# nothing is dropped here.  A bare name is not a by-value use for
@@ -9217,7 +9214,19 @@ class HIRToMIR:
 		if val in self._ref_field_temps or isinstance(stmt.expr, (H.HVar, H.HPlaceExpr)):
 			self._ref_field_temps.discard(val)
 			return
-		self.b.emit(M.DropValue(value=val, ty=expr_ty))
+		# A throwing immediate lambda went through _lower_can_throw_call_value.
+		# Its cheap-copy result is a LoadLocal view of the __call_ok owner.
+		if self._expr_is_can_throw_call(stmt.expr) and self._should_copy_value(expr_ty):
+			return
+		self._drop_discarded_result(val, expr_ty)
+
+	def _drop_discarded_result(self, value: M.ValueId, ty: TypeId) -> None:
+		"""Discard an owned result, including the reference owned by a cheap-copy String."""
+		# Keep the conservative drop for move-classified results whose
+		# concrete drop work may only become known at instantiation.
+		policy = self._drop_policy(ty)
+		if policy.needs_drop or not policy.is_cheap_copy:
+			self.b.emit(M.DropValue(value=value, ty=ty))
 
 	def _visit_stmt_HBlock(self, stmt: H.HBlock) -> None:
 		"""
@@ -12006,13 +12015,12 @@ class HIRToMIR:
 		else:
 			self._propagate_error(err_val)
 
-		# Ok path: ignore ok payload and continue.
+		# The statement owns the Ok payload directly, without a holder local.
 		self.b.set_block(ok_block)
 		if not self._type_table.is_void(ok_ty):
 			ok_val = self.b.new_temp()
 			self.b.emit(M.ResultOk(dest=ok_val, result=fnres_val))
-			if not self._should_copy_value(ok_ty):
-				self.b.emit(M.DropValue(value=ok_val, ty=ok_ty))
+			self._drop_discarded_result(ok_val, ok_ty)
 		self.b.set_terminator(M.Goto(target=join_block.name))
 
 		# Join: continue lowering subsequent statements in the surrounding block.

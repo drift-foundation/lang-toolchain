@@ -502,6 +502,26 @@ The Baton gate runs pytest directly under the worker's cgroup limits and
 needs no host mount. Container runs of the shared runner still need an
 accessible pin. The runtime ABI stays at 23.
 
+### Discarded String results are released
+
+**LANGUAGE_BUG (leak).**  A statement such as `fst();` leaked the heap
+string returned by `fst`.  The compiler treated a cheap copy as proof
+that the value needed no cleanup.  Statement lowering now releases an
+owned `String` result, including a concatenation, an intrinsic result
+or the successful payload of a throwing call.  Reading a local or field
+as a statement leaves its owner's reference intact.
+
+Struct fields named `len`, `cap`, `capacity` or `gen` were lowered by a
+separate path that did not record who owns the value.  They now follow
+the same rule as every other field.  This also stops a leak: reading such
+a field from a temporary (`make().gen`) never released the temporary.
+
+The e2e cases `discarded_string_call`, `discarded_string_ownership` and
+`discarded_string_named_fields` check allocation balance and reuse of the
+source values.  Recompile affected programs to pick up the fix.  No
+source changes are needed.
+The runtime ABI stays at 23.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

@@ -1,0 +1,8 @@
+module main;
+struct Holder { len: String }
+pub fn main() nothrow -> Int {
+	val h = Holder(len = "l" + "en");
+	val y = h.len;
+	if y != "len" { return 1; }
+	return 0;
+}

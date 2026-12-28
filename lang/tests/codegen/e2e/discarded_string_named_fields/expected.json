@@ -1,0 +1,7 @@
+{
+  "description": "Discarded String fields named like array properties stay owned by their struct, by value, through a reference, nested and in an array. A temporary struct is released whole.",
+  "exit_code": 0,
+  "stdout": "",
+  "stderr": "",
+  "alloc_track_leak": true
+}

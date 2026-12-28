@@ -1,0 +1,46 @@
+module main;
+
+struct Holder { gen: String, cap: String, capacity: String, len: String }
+struct Outer { len: Holder }
+
+fn make() nothrow -> Holder {
+	return Holder(gen = "g" + "en", cap = "c" + "ap", capacity = "cap" + "acity", len = "l" + "en");
+}
+
+fn intact(h: &Holder) nothrow -> Bool {
+	return h.gen == "gen" and h.cap == "cap" and h.capacity == "capacity" and h.len == "len";
+}
+
+pub fn main() nothrow -> Int {
+	val h = make();
+	h.gen;
+	h.cap;
+	h.capacity;
+	h.len;
+	if not intact(h) { return 1; }
+
+	val r = &h;
+	r.gen;
+	r.cap;
+	r.capacity;
+	r.len;
+	if not intact(h) { return 2; }
+
+	val o = Outer(len = make());
+	o.len.gen;
+	(&o).len.len;
+	if not intact(o.len) { return 3; }
+
+	var xs: Array<Holder> = [];
+	xs.push(make());
+	xs[0].gen;
+	xs[0].len;
+	if not intact(xs[0]) { return 4; }
+
+	// A temporary struct is released whole, with the field read from it.
+	make().gen;
+	make().len;
+	val g = make().gen;
+	if g != "gen" { return 5; }
+	return 0;
+}
