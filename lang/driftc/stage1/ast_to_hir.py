@@ -22,14 +22,37 @@ Entry points (stage API):
 
 from __future__ import annotations
 
-from dataclasses import replace
+from copy import deepcopy
+from dataclasses import dataclass, fields, is_dataclass, replace
 from typing import List, Optional
 
 # Import stage0 AST via package API to keep stage layering explicit.
 from lang.driftc.stage0 import ast
 from . import hir_nodes as H
 from .macro_expander import expand_macro_call
+from lang.driftc.core.diagnostics import Diagnostic
 from lang.driftc.core.span import Span
+
+
+@dataclass
+class _ReceiverUse:
+	"""The receiver that leading-dot expressions in an argument list or index stand for."""
+	used: bool = False
+
+	def __deepcopy__(self, memo: dict) -> "_ReceiverUse":
+		return self
+
+
+@dataclass
+class _ReceiverHole(H.HExpr):
+	"""
+	The receiver in a leading-dot expression, until the arguments are lowered.
+
+	`AstToHIR._fill_holes` replaces it. It exists so that the receiver is not lowered, or renamed for a match arm, among
+	names that belong to the argument (`xs.push(match o { Some(xs) => { .len }, .. })`).
+	"""
+	use: _ReceiverUse
+	loc: Span
 
 
 class AstToHIR:
@@ -71,6 +94,12 @@ class AstToHIR:
 		# semantics in later pipeline stages (SSA/codegen), we alpha-rename match
 		# binders to unique internal names during lowering.
 		self._match_binder_counter = 0
+		# Errors found while lowering; the caller reports them.
+		self.diagnostics: list[Diagnostic] = []
+		# The receivers a leading-dot expression can refer to, innermost last.  None: not here (`xs[.len - 1]`).
+		self._receiver_uses: list[_ReceiverUse | None] = []
+		# Temporaries of the expression being lowered, which `lower_expr` puts in front of it.
+		self._receiver_temps: list[H.HStmt] = []
 
 	def _push_implicit_self(
 		self,
@@ -141,6 +170,19 @@ class AstToHIR:
 
 		Public stage API: callers should use lower_expr/stmt/block; helper
 		visitors are private (_visit_*).
+		"""
+		outer_temps, self._receiver_temps = self._receiver_temps, []
+		value = self._lower_head(expr)
+		temps, self._receiver_temps = self._receiver_temps, outer_temps
+		if temps:
+			value = H.HUnsafeExpr(body=H.HBlock(statements=temps), result=value, loc=self._as_span(getattr(expr, "loc", None)), is_unsafe=False)
+		return value
+
+	def _lower_head(self, expr: ast.Expr) -> H.HExpr:
+		"""
+		Lower the operand that its parent evaluates first: a receiver, the subject of a projection or of `&` / `move`.
+
+		Temporaries it needs are left in `_receiver_temps` for the parent, so that a place stays a place.
 		"""
 		method = getattr(self, f"_visit_expr_{type(expr).__name__}", None)
 		if method is None:
@@ -216,6 +258,134 @@ class AstToHIR:
 			return block
 		finally:
 			self._pop_scope()
+
+	# --- receiver placeholder (`.foo`, `.foo(...)`, spec §2.x) ---
+
+	def _visit_expr_Placeholder(self, expr: ast.Placeholder) -> H.HExpr:
+		"""The receiver of the innermost enclosing method call or index."""
+		loc = self._as_span(getattr(expr, "loc", None))
+		use = self._receiver_uses[-1] if self._receiver_uses else None
+		if use is None:
+			if self._receiver_uses:
+				message = "a leading-dot expression in `[...]` must be the whole index (`xs[.len]`); name the receiver instead"
+			else:
+				message = "a leading-dot expression has no receiver here; it is only valid in the arguments of a method call or as an index"
+			self.diagnostics.append(Diagnostic(message=message, severity="error", phase="parser", span=loc, code="E_LEADING_DOT_NO_RECEIVER"))
+			use = _ReceiverUse()
+		use.used = True
+		return _ReceiverHole(use=use, loc=loc)
+
+	@staticmethod
+	def _is_leading_dot_form(expr: ast.Expr) -> bool:
+		"""True for `.name` and what follows it: `.name(a)`, `.name[i]`, `.name.other`."""
+		while not isinstance(expr, ast.Placeholder):
+			if isinstance(expr, (ast.Attr, ast.Index)):
+				expr = expr.value
+			elif isinstance(expr, (ast.Call, ast.TypeApp)):
+				expr = expr.func
+			else:
+				return False
+		return True
+
+	def _is_module_name(self, expr: ast.Expr) -> bool:
+		"""True if `expr.f(...)` calls a function of an imported module: it has no receiver."""
+		return isinstance(expr, ast.Name) and self._lookup_binding(expr.ident) is None and expr.ident in self._module_aliases
+
+	def _bind_receiver_temp(self, prefix: str, value: H.HExpr, *, is_mutable: bool) -> H.HExpr:
+		loc = self._as_span(getattr(value, "loc", None))
+		name = self._fresh_temp(prefix)
+		bid = self._alloc_binding(name)
+		self._receiver_temps.append(H.HLet(name=name, value=value, binding_id=bid, is_mutable=is_mutable, loc=loc))
+		return H.HVar(name=name, binding_id=bid, loc=loc)
+
+	def _reusable_receiver(self, expr: H.HExpr) -> H.HExpr:
+		"""
+		Turn a lowered receiver into one that can be repeated and is evaluated once.
+
+		A place stays that place, because a temporary would copy or move it; the indexes in it are evaluated into
+		temporaries.  Any other value is bound to a temporary, `var` because a method may change such a receiver.
+		"""
+		if isinstance(expr, (H.HVar, _ReceiverHole)):
+			return expr
+		if isinstance(expr, H.HField):
+			return replace(expr, subject=self._reusable_receiver(expr.subject))
+		if isinstance(expr, H.HUnary) and expr.op is H.UnaryOp.DEREF:
+			return replace(expr, expr=self._reusable_receiver(expr.expr))
+		if isinstance(expr, H.HIndex):
+			subject = self._reusable_receiver(expr.subject)
+			index = expr.index
+			if not isinstance(index, H.HLiteralInt):
+				index = self._bind_receiver_temp("__recv_index", index, is_mutable=False)
+			return replace(expr, subject=subject, index=index)
+		return self._bind_receiver_temp("__recv", expr, is_mutable=True)
+
+	@staticmethod
+	def _place_root(expr: H.HExpr) -> H.HExpr:
+		while isinstance(expr, (H.HField, H.HIndex, H.HUnary)):
+			expr = expr.expr if isinstance(expr, H.HUnary) else expr.subject
+		return expr
+
+	def _rename_shadowing(self, root: object, name: str, binding_id: H.BindingId | None) -> None:
+		"""
+		Rename the variables declared inside `root` that hide the variable `name` with id `binding_id`.
+
+		Later passes look variables up by name, so the receiver `p` of `p.apply(|p| => p + .n)` would be the parameter there.
+		"""
+		new_name: str | None = None
+		stack: list[tuple[object, bool]] = [(root, False)]
+		while stack:
+			node, in_handler = stack.pop()
+			if isinstance(node, list):
+				stack.extend((child, in_handler) for child in node)
+				continue
+			if not is_dataclass(node) or type(node).__module__ != H.__name__:
+				continue
+			if new_name is None:
+				new_name = f"{self._fresh_temp('__shadowing_')}_{name}"
+			if isinstance(node, (H.HTryExprArm, H.HCatchArm)) and node.binder == name:
+				# The binder has no id yet: what its handler calls `name` is the binder.
+				node.binder = new_name
+				in_handler = True
+			elif isinstance(node, H.HVar):
+				if node.name == name and node.module_id is None and (in_handler or node.binding_id != binding_id):
+					node.name = new_name
+			elif isinstance(node, H.HMatchArm):
+				node.binders = [new_name if b == name else b for b in node.binders]
+			elif isinstance(node, (H.HLet, H.HLocalConst, H.HParam)):
+				if node.name == name:
+					node.name = new_name
+			elif isinstance(node, H.HExplicitCapture):
+				if node.name == name and (in_handler or node.binding_id != binding_id):
+					node.name = new_name
+			stack.extend((getattr(node, f.name), in_handler) for f in fields(node))
+
+	def _fill_holes(self, root: object, use: _ReceiverUse, receiver: H.HExpr) -> object:
+		"""Put a copy of `receiver` in every place of `root` that stands for it, and return `root`."""
+		def _copy(hole: _ReceiverHole) -> H.HExpr:
+			copied = deepcopy(receiver)
+			self._place_root(copied).loc = hole.loc
+			return copied
+
+		var = self._place_root(receiver)
+		if isinstance(var, H.HVar):
+			self._rename_shadowing(root, var.name, var.binding_id)
+		holder = [root]
+		stack: list[object] = [holder]
+		while stack:
+			node = stack.pop()
+			slots = list(enumerate(node)) if isinstance(node, list) else [(f.name, getattr(node, f.name)) for f in fields(node)]
+			for key, child in slots:
+				if isinstance(child, _ReceiverHole):
+					if child.use is not use:
+						continue
+					filled = _copy(child)
+					if isinstance(node, list):
+						node[key] = filled
+					else:
+						object.__setattr__(node, key, filled)
+				elif isinstance(child, list) or (is_dataclass(child) and type(child).__module__ == H.__name__):
+					stack.append(child)
+		return holder[0]
 
 	# --- minimal implemented handlers (trivial cases only) ---
 
@@ -425,6 +595,13 @@ class AstToHIR:
 		  - otherwise: plain HCall(fn_expr, args)
 		DV-specific constructors are handled in _visit_expr_ExceptionCtor.
 		"""
+		# The receiver that leading-dot arguments refer to; a function call has none and leaves the surrounding one.
+		use: _ReceiverUse | None = None
+		if isinstance(expr.func, ast.Attr):
+			receiver = self._lower_head(expr.func.value)
+			if not self._is_module_name(expr.func.value):
+				use = _ReceiverUse()
+				self._receiver_uses.append(use)
 		kw_pairs = getattr(expr, "kwargs", []) or []
 		h_kwargs = [
 			H.HKwArg(
@@ -437,8 +614,12 @@ class AstToHIR:
 		type_args = getattr(expr, "type_args", None)
 		# Method call sugar: receiver.method(args)
 		if isinstance(expr.func, ast.Attr):
-			receiver = self.lower_expr(expr.func.value)
 			args = [self.lower_expr(a) for a in expr.args]
+			if use is not None:
+				self._receiver_uses.pop()
+				if use.used:
+					receiver = self._reusable_receiver(receiver)
+					self._fill_holes([args, h_kwargs], use, receiver)
 			return H.HMethodCall(
 				receiver=receiver,
 				method_name=expr.func.attr,
@@ -470,7 +651,7 @@ class AstToHIR:
 
 	def _visit_expr_Attr(self, expr: ast.Attr) -> H.HExpr:
 		"""Field access: subject.name (no method/placeholder sugar here)."""
-		subject = self.lower_expr(expr.value)
+		subject = self._lower_head(expr.value)
 		return H.HField(subject=subject, name=expr.attr)
 
 	def _visit_expr_QualifiedMember(self, expr: ast.QualifiedMember) -> H.HExpr:
@@ -488,9 +669,15 @@ class AstToHIR:
 		)
 
 	def _visit_expr_Index(self, expr: ast.Index) -> H.HExpr:
-		"""Indexing: subject[index] (no placeholder/index sugar here)."""
-		subject = self.lower_expr(expr.value)
+		"""Indexing: subject[index].  In `R[.len]` the index refers to R."""
+		subject = self._lower_head(expr.value)
+		use = _ReceiverUse() if self._is_leading_dot_form(expr.index) else None
+		self._receiver_uses.append(use)
 		index = self.lower_expr(expr.index)
+		self._receiver_uses.pop()
+		if use is not None:
+			subject = self._reusable_receiver(subject)
+			index = self._fill_holes(index, use, subject)
 		return H.HIndex(subject=subject, index=index)
 
 	def _visit_expr_Unary(self, expr: ast.Unary) -> H.HExpr:
@@ -508,7 +695,7 @@ class AstToHIR:
 			# Omitting it produced the location-less `file:None:None`
 			# misattribution DriftQuery hit (2026-07-09).
 			return H.HBorrow(
-				subject=self.lower_expr(expr.operand),
+				subject=self._lower_head(expr.operand),
 				is_mut=expr.op == "&mut",
 				loc=self._as_span(getattr(expr, "loc", None)),
 				source_written=True,
@@ -523,7 +710,7 @@ class AstToHIR:
 			op = op_map[expr.op]
 		except KeyError:
 			raise NotImplementedError(f"Unsupported unary op: {expr.op}")
-		return H.HUnary(op=op, expr=self.lower_expr(expr.operand), loc=self._as_span(expr.loc))
+		return H.HUnary(op=op, expr=self._lower_head(expr.operand), loc=self._as_span(expr.loc))
 
 	def _visit_expr_Move(self, expr: ast.Move) -> H.HExpr:
 		"""
@@ -535,11 +722,11 @@ class AstToHIR:
 		  - the typed checker (operand must be a place),
 		  - the borrow checker (no move while borrowed; no use-after-move).
 		"""
-		return H.HMove(subject=self.lower_expr(expr.value), loc=getattr(expr, "loc", None) or Span())
+		return H.HMove(subject=self._lower_head(expr.value), loc=getattr(expr, "loc", None) or Span())
 
 	def _visit_expr_Copy(self, expr: ast.Copy) -> H.HExpr:
 		"""Lower the `copy` expression to an explicit HIR marker."""
-		return H.HCopy(subject=self.lower_expr(expr.value), loc=getattr(expr, "loc", None) or Span())
+		return H.HCopy(subject=self._lower_head(expr.value), loc=getattr(expr, "loc", None) or Span())
 
 	def _visit_expr_Share(self, expr: ast.Share) -> H.HExpr:
 		"""
@@ -1142,7 +1329,7 @@ class AstToHIR:
 			if isinstance(e, H.HUnsafeExpr):
 				renamed_body, after_map = _rename_block(e.body, mapping)
 				renamed_result = _rename_expr(e.result, after_map)
-				return H.HUnsafeExpr(body=renamed_body, result=renamed_result, loc=e.loc)
+				return H.HUnsafeExpr(body=renamed_body, result=renamed_result, loc=e.loc, is_unsafe=e.is_unsafe)
 			if isinstance(e, H.HMatchExpr):
 				renamed_arms: list[H.HMatchArm] = []
 				for arm in e.arms:
@@ -1402,10 +1589,18 @@ class AstToHIR:
 			statement_form=bool(getattr(expr, "statement_form", False)),
 		)
 
+	def _lower_target(self, expr: ast.Expr) -> tuple[H.HExpr, list[H.HStmt]]:
+		"""Lower a place that must stay a place, and the temporaries to put in front of its statement."""
+		outer_temps, self._receiver_temps = self._receiver_temps, []
+		target = self._lower_head(expr)
+		temps, self._receiver_temps = self._receiver_temps, outer_temps
+		return target, temps
+
 	def _visit_stmt_AssignStmt(self, stmt: ast.AssignStmt) -> H.HStmt:
-		target = self.lower_expr(stmt.target)
+		target, temps = self._lower_target(stmt.target)
 		value = self.lower_expr(stmt.value)
-		return H.HAssign(target=target, value=value, loc=self._as_span(getattr(stmt, "loc", None)))
+		assign = H.HAssign(target=target, value=value, loc=self._as_span(getattr(stmt, "loc", None)))
+		return H.HBlock(statements=[*temps, assign]) if temps else assign
 
 	def _visit_stmt_AugAssignStmt(self, stmt: ast.AugAssignStmt) -> H.HStmt:
 		"""
@@ -1416,9 +1611,10 @@ class AstToHIR:
 		Stage2 lowering emits a correct read-modify-write sequence for the
 		canonicalized place target.
 		"""
-		target = self.lower_expr(stmt.target)
+		target, temps = self._lower_target(stmt.target)
 		value = self.lower_expr(stmt.value)
-		return H.HAugAssign(target=target, op=str(getattr(stmt, "op", "+=")), value=value, loc=Span.from_loc(getattr(stmt, "loc", None)))
+		assign = H.HAugAssign(target=target, op=str(getattr(stmt, "op", "+=")), value=value, loc=Span.from_loc(getattr(stmt, "loc", None)))
+		return H.HBlock(statements=[*temps, assign]) if temps else assign
 
 	def _visit_stmt_IfStmt(self, stmt: ast.IfStmt) -> H.HStmt:
 		# Iteratively flatten else-if chains. The recursive shape was
@@ -1600,7 +1796,7 @@ class AstToHIR:
 		  - iterable expression is evaluated exactly once.
 		"""
 		# 1) Evaluate iterable once and bind if needed. Default is borrow-iteration; move is explicit.
-		iterable_expr = self.lower_expr(stmt.iterable)
+		iterable_expr, receiver_temps = self._lower_target(stmt.iterable)
 		iterable_is_move = bool(hasattr(H, "HMove") and isinstance(iterable_expr, getattr(H, "HMove")))
 		iterable_is_borrow = isinstance(iterable_expr, H.HBorrow)
 		iterable_borrow_mut = iterable_expr.is_mut if iterable_is_borrow else False
@@ -1721,7 +1917,7 @@ class AstToHIR:
 		loop_stmt = H.HLoop(body=loop_body)
 
 		# 7) Wrap iterable/iter bindings in a block to scope them.
-		stmts: list[H.HStmt] = []
+		stmts: list[H.HStmt] = receiver_temps
 		if iterable_let is not None:
 			stmts.append(iterable_let)
 		stmts.extend([iter_let, loop_stmt])

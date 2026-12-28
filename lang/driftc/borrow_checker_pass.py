@@ -990,7 +990,7 @@ class BorrowChecker:
 			span = self._current_stmt_span
 		curr = self._state_for(state, place)
 		if curr is PlaceState.MOVED:
-			self._diagnostic(f"use after move of '{place.base.name}'", span, code="E_USE_AFTER_MOVE")
+			self._diagnostic(f"use after move of '{user_facing_binding_name(place.base.name)}'", span, code="E_USE_AFTER_MOVE")
 			return
 		if curr is PlaceState.UNINIT:
 			# Match-arm binders are compiler-synthesized names and may not always
@@ -1136,7 +1136,7 @@ class BorrowChecker:
 			span = self._current_stmt_span
 		curr = self._state_for(state, place)
 		if curr is PlaceState.MOVED:
-			self._diagnostic(f"use after move of '{place.base.name}'", span, code="E_USE_AFTER_MOVE")
+			self._diagnostic(f"use after move of '{user_facing_binding_name(place.base.name)}'", span, code="E_USE_AFTER_MOVE")
 			return
 		if self._reject_move_of_borrowed_capture(place, span):
 			return
@@ -1151,7 +1151,7 @@ class BorrowChecker:
 			span = self._current_stmt_span
 		curr = self._state_for(state, place)
 		if curr is PlaceState.MOVED:
-			self._diagnostic(f"use after move of '{place.base.name}'", span, code="E_USE_AFTER_MOVE")
+			self._diagnostic(f"use after move of '{user_facing_binding_name(place.base.name)}'", span, code="E_USE_AFTER_MOVE")
 			return
 		if self._reject_move_of_borrowed_capture(place, span):
 			return
@@ -2774,7 +2774,8 @@ class BorrowChecker:
 		if isinstance(expr, H.HUnsafeExpr):
 			self._result_loans.pop(id(expr), None)
 			end = self._run_arm(expr, expr.body, expr.result, state, self._live_after_nested(expr), consume=consume, escapes=escapes)
-			self._check_value_outlives_locals(expr, self._block_local_ids(expr.body))
+			if expr.is_unsafe:
+				self._check_value_outlives_locals(expr, self._block_local_ids(expr.body))
 			self._join_arms(state, [end] if end is not None else [])
 			return
 		operands = self._literal_operands(expr)

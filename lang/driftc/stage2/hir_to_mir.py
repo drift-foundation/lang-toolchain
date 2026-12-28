@@ -9302,6 +9302,11 @@ class HIRToMIR:
 
 	def _lower_discarded_unsafe(self, expr: H.HUnsafeExpr) -> None:
 		"""Lower `unsafe { ...; result }` where nothing uses the value: the result is a statement of the block."""
+		if not expr.is_unsafe:
+			for stmt in expr.body.statements:
+				self.lower_stmt(stmt)
+			self.lower_stmt(H.HExprStmt(expr=expr.result))
+			return
 		self._push_scope(include_params=False)
 		for stmt in expr.body.statements:
 			self.lower_stmt(stmt)
@@ -9313,6 +9318,10 @@ class HIRToMIR:
 		self._pop_scope()
 
 	def _visit_expr_HUnsafeExpr(self, expr: H.HUnsafeExpr) -> "M.ValueId":
+		if not expr.is_unsafe:
+			for stmt in expr.body.statements:
+				self.lower_stmt(stmt)
+			return self.lower_expr(expr.result, expected_type=self._expected_type_stack[-1])
 		result_ty = self._infer_expr_type(expr.result)
 		if result_ty is not None and self._type_table.is_void(result_ty):
 			self._lower_discarded_unsafe(expr)

@@ -10775,6 +10775,16 @@ class TypeChecker:
 				return record_expr(expr, result_ty or self._unknown)
 
 			if hasattr(H, "HUnsafeExpr") and isinstance(expr, getattr(H, "HUnsafeExpr")):
+				if not expr.is_unsafe:
+					# Temporaries of a receiver: they stay in the surrounding scope.
+					outer_borrows, outer_borrow_ids = dict(borrows_in_stmt), set(borrow_expr_ids_in_stmt)
+					for stmt in expr.body.statements:
+						type_stmt(stmt)
+					borrows_in_stmt.clear()
+					borrows_in_stmt.update(outer_borrows)
+					borrow_expr_ids_in_stmt.clear()
+					borrow_expr_ids_in_stmt.update(outer_borrow_ids)
+					return record_expr(expr, type_expr(expr.result, used_as_value=used_as_value, expected_type=expected_type))
 				if not unsafe_allowed_module:
 					diagnostics.append(_tc_diag(message="unsafe block requires --allow-unsafe", severity="error", span=getattr(expr, "loc", Span())))
 				prev_unsafe = unsafe_context

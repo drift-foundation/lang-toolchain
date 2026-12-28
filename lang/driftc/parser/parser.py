@@ -210,18 +210,20 @@ def _reject_keyword_before_dot(node: Tree, operand: Tree) -> None:
 	"""
 	Reject `share.x` (also `move` / `copy`) where no variable of that name is declared.
 
-	It parses as the operator applied to the leading-dot expression `.x`, a shape
-	that has no lowering.
+	It parses as the operator applied to the leading-dot expression `.x`.  That
+	is written with a space (`names.push(copy .first)`), which tells them apart.
 	"""
 	inner: object = operand
 	while isinstance(inner, Tree) and _name(inner) in {"postfix", "primary"} and inner.children:
 		inner = inner.children[0]
 	if not (isinstance(inner, Tree) and _name(inner) == "leading_dot"):
 		return
+	if inner.meta.start_pos != operand.meta.start_pos or operand.meta.start_pos - node.meta.start_pos != len(_name(node).removesuffix("_op")):
+		return
 	kw = _name(node).removesuffix("_op")
 	raise KeywordNameError(
 		f"`{kw}` is a keyword and cannot name a value or a module before `.`; rename the variable, or import the module "
-		f"under another name with `as` (`{kw}` applied to a leading-dot expression is not supported)",
+		f"under another name with `as` (for `{kw}` applied to a leading-dot expression, put a space before the `.`)",
 		loc=_loc(node),
 		code="E_KEYWORD_BEFORE_DOT",
 	)
@@ -3958,7 +3960,7 @@ def _apply_postfix_suffixes(expr: Expr, suffix_nodes: List[Tree]) -> Expr:
             raise ValueError("Unexpected postfix child token")
         suffix_node = child
         suffix_name = _name(suffix_node)
-        if suffix_name == "postfix_suffix" and suffix_node.children:
+        if suffix_name in ("postfix_suffix", "leading_suffix") and suffix_node.children:
             suffix_node = suffix_node.children[0]
             suffix_name = _name(suffix_node)
         child = suffix_node

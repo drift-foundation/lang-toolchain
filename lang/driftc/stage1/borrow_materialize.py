@@ -524,7 +524,7 @@ class BorrowMaterializeRewriter:
 			rpfx, result = self._rewrite_expr(expr.result)
 			if rpfx:
 				body = H.HBlock(statements=body.statements + rpfx)
-			return [], H.HUnsafeExpr(body=body, result=result, loc=expr.loc)
+			return [], H.HUnsafeExpr(body=body, result=result, loc=expr.loc, is_unsafe=expr.is_unsafe)
 		if isinstance(expr, H.HCast):
 			# Recurse into the cast operand so an rvalue borrow nested inside a
 			# cast (`cast<T>(f(&rvalue))`) is still materialized.

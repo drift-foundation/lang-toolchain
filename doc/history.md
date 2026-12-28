@@ -522,6 +522,32 @@ source values.  Recompile affected programs to pick up the fix.  No
 source changes are needed.
 The runtime ABI stays at 23.
 
+### Leading-dot arguments (`xs.push(.len)`, `R[.len]`) work
+
+**LANGUAGE_BUG (compiler crash).**  The receiver placeholder of §2.x was parsed
+and never lowered: `xs.push(.len)` ended in `NotImplementedError: No HIR lowering
+for expr type Placeholder`, `xs.push(.remove(0))` in `ValueError: Unexpected
+postfix child: leading_suffix`.
+
+Now `R.method(.a(), .b)` is `R.method(R.a(), R.b)` with `R` evaluated once, also
+in nested expressions, lambdas and `match` / `catch` arms of an argument, and
+`R[.len]` is `R[R.len]`.  The innermost receiver is meant.  A receiver that is a
+variable, field or element is used in place; any other is held in a temporary
+that lives as long as the temporary of a call without a leading dot.
+
+- What is an error with the receiver written out is the same error with the dot.
+- A leading dot without a receiver is `E_LEADING_DOT_NO_RECEIVER`: outside a
+  method call or index, or as a part of an index (`xs[.len - 1]`: §2.x wants the
+  leading-dot form to be the whole index).
+- `copy .name` in an argument copies that field.  `copy.name`, without the space,
+  is still `E_KEYWORD_BEFORE_DOT`.
+
+Pinned by `lang/tests/driver/test_receiver_placeholder.py` and, under valgrind,
+`lang/tests/memcheck/test_receiver_placeholder.py`.
+
+**Migration.**  None; no program that uses the form compiled before.
+`DRIFT_RT_ABI_VERSION` stays 23: no runtime boundary changed.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

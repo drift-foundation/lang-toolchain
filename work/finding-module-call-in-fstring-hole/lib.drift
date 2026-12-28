@@ -1,0 +1,3 @@
+module lib;
+export { twice };
+pub fn twice(i: Int) nothrow -> Int { return i * 2; }

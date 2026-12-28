@@ -6674,6 +6674,7 @@ def _lower_parsed_program_to_hir(
 		prev_schemas = {}
 	prev_schemas.update(exception_schemas)
 	type_table.exception_schemas = prev_schemas
+	diagnostics.extend(lowerer.diagnostics)
 	return func_hirs, signatures, fn_ids_by_name, type_table, exception_catalog, impl_metas, diagnostics
 
 

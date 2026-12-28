@@ -322,7 +322,7 @@ class PlaceCanonicalizeRewriter:
 		if hasattr(H, "HUnsafeExpr") and isinstance(expr, getattr(H, "HUnsafeExpr")):
 			body = self.rewrite_block(expr.body)
 			_, result = self._rewrite_expr(expr.result)
-			return [], H.HUnsafeExpr(body=body, result=result, loc=expr.loc)
+			return [], H.HUnsafeExpr(body=body, result=result, loc=expr.loc, is_unsafe=expr.is_unsafe)
 
 		if isinstance(expr, H.HCast):
 			# Recurse into the cast operand so a borrow nested inside a cast

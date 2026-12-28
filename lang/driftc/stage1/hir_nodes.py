@@ -873,9 +873,18 @@ class HUnsafeBlock(HStmt):
 
 @dataclass
 class HUnsafeExpr(HExpr):
-	"""Expression-form unsafe block. Yields the value of the inner expression."""
+	"""
+	Expression-form unsafe block. Yields the value of the inner expression.
+
+	With `is_unsafe=False` it is not a source block but a value with compiler
+	temporaries, made for a receiver that leading-dot arguments use again
+	(`make().add(.len)`, spec §2.x). It grants no unsafe permission and is no
+	scope: the `HLet`s in `body` belong to the surrounding scope, like the
+	`val __recv = R;` of the specification, so the value may refer to them.
+	"""
 	body: HBlock
 	result: HExpr
+	is_unsafe: bool = field(default=True, kw_only=True)
 	loc: Span = field(default_factory=Span)
 
 

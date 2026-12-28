@@ -37,10 +37,13 @@ def user_facing_binding_name(name: str) -> str:
 	"""Strip internal-only binding-name prefixes for user-facing
 	diagnostics, recovering the source spelling.
 
-	Currently handles `__match_binder_<counter>_<source>` (synthesized
+	Handles `__match_binder_<counter>_<source>` (synthesized
 	by `lang/driftc/stage1/ast_to_hir.py` to give match-arm binders
-	function-scoped uniqueness).  The internal name is implementation
-	detail; user diagnostics must spell the source name.
+	function-scoped uniqueness) and `__shadowing_<counter>_<source>`
+	(a variable that hides the receiver of a leading-dot expression).
+	The internal name is implementation detail; user diagnostics must
+	spell the source name.  `__recv<counter>` holds a receiver that has
+	no name in the source.
 
 	**Compiler-reserved prefix.**  `__match_binder_` is reserved for
 	the HIR lowering pass — it sits alongside other internal
@@ -59,13 +62,17 @@ def user_facing_binding_name(name: str) -> str:
 	`lang/tests/driver/test_match_binder_diagnostic_hygiene.py` is
 	that no user diagnostic message contains `__match_binder_`.
 	"""
-	if name.startswith("__match_binder_"):
-		rest = name[len("__match_binder_"):]
+	for prefix in ("__match_binder_", "__shadowing_"):
+		if not name.startswith(prefix):
+			continue
+		rest = name[len(prefix):]
 		i = 0
 		while i < len(rest) and rest[i].isdigit():
 			i += 1
 		if i > 0 and i < len(rest) and rest[i] == "_":
-			return rest[i + 1:]
+			return user_facing_binding_name(rest[i + 1:])
+	if name.startswith("__recv") and name[len("__recv"):].isdigit():
+		return "the receiver"
 	return name
 
 from lang.driftc.core.function_id import FunctionId, function_symbol
@@ -4586,7 +4593,7 @@ class Checker:
 			if isinstance(expr, H.HUnsafeExpr):
 				for s in expr.body.statements:
 					visit_stmt(s)
-				visit_expr(expr.result, in_discard=False)
+				visit_expr(expr.result, in_discard=in_discard and not expr.is_unsafe)
 				return
 			if isinstance(expr, H.HArrayLiteral):
 				for el in expr.elements:
