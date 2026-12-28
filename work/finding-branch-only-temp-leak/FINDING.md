@@ -15,6 +15,9 @@ of the leaked temporary; since the bare-read fix the branch stores its own copy 
 
 Reproduce (any file below): `python3 -m lang.driftc.driftc --dev --stdlib-root stdlib --allow-unsafe <file> --entry main::main -o $TMPDIR/out && $TMPDIR/out`.
 
+**Observed** (0.41.0 candidate, and a65feec0): the value of a `catch` arm too. `val g = try boomi(true) catch { res("a").n };`
+never destroys the temporary, and neither does `try f() catch { mk_cstr().get() }`.
+
 **Confirmed for the ternaries** (`dump_mir.py` of the bare-read finding): the hidden local (`__field_src_*`, `__idx_tmp*`)
 is stored in one branch only, and the final MIR has no drop for it.
 

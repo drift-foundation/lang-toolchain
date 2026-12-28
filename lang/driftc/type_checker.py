@@ -13931,6 +13931,7 @@ class TypeChecker:
 		#     (receiver is borrow-position, skipped)
 		#   - HInvoke.args[i] / HInvoke.kwargs[i].value
 		#   - HMatchArm.result (value-form match arm result)
+		#   - HTryExprArm.result, HUnsafeExpr.result
 		#   - HTernary.then_expr / HTernary.else_expr
 		#     (cond is bool, not wrapped)
 		#
@@ -14276,6 +14277,19 @@ class TypeChecker:
 					if arm.result is not None:
 						_wrap_owned_slot(arm, "result")
 						_walk_implicit_cs(arm.result)
+				return
+			if isinstance(node, H.HTryExpr):
+				_walk_implicit_cs(node.attempt)
+				for catch_arm in node.arms:
+					_walk_implicit_cs(catch_arm.block)
+					if catch_arm.result is not None:
+						_wrap_owned_slot(catch_arm, "result")
+						_walk_implicit_cs(catch_arm.result)
+				return
+			if isinstance(node, H.HUnsafeExpr):
+				_walk_implicit_cs(node.body)
+				_wrap_owned_slot(node, "result")
+				_walk_implicit_cs(node.result)
 				return
 			if isinstance(node, H.HTernary):
 				# `cond ? a : b` — both branches yield the ternary's

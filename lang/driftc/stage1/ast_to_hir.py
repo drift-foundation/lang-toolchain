@@ -170,6 +170,20 @@ class AstToHIR:
 		finally:
 			self._pop_scope()
 
+	def _lower_value_block(self, stmts: List[ast.Stmt], result: Optional[ast.Expr]) -> tuple[H.HBlock, Optional[H.HExpr]]:
+		"""
+		Lower a block and the expression that gives its value, `{ stmts; result }`.
+
+		The result is part of the block: it is lowered after the statements and in their scope, so a name in it is the
+		block's own local first, before one of the surrounding scope.
+		"""
+		self._push_scope()
+		try:
+			block = H.HBlock(statements=[self.lower_stmt(s) for s in stmts])
+			return block, self.lower_expr(result) if result is not None else None
+		finally:
+			self._pop_scope()
+
 	def lower_function_block(self, stmts: List[ast.Stmt], *, param_names: List[str]) -> H.HBlock:
 		"""
 		Lower a function body block, seeding parameter bindings into scope.
@@ -956,7 +970,7 @@ class AstToHIR:
 		arms: list[H.HTryExprArm] = []
 		for arm in expr.catch_arms:
 			event_fqn = self._resolve_event_fqn(arm.event) if arm.event is not None else None
-			arm_result: Optional[H.HExpr] = None
+			result: Optional[ast.Expr] = None
 			stmts = list(arm.block)
 			if stmts and isinstance(stmts[-1], ast.ExprStmt):
 				last_expr_stmt = stmts[-1]
@@ -965,13 +979,13 @@ class AstToHIR:
 				if last_name == "YieldExpr":
 					if value_context:
 						stmts.pop()
-						arm_result = self.lower_expr(last_expr.value)
+						result = last_expr.value
 					else:
 						stmts[-1] = ast.ExprStmt(expr=last_expr.value, loc=getattr(last_expr_stmt, "loc", None))
 				elif value_context:
 					stmts.pop()
-					arm_result = self.lower_expr(last_expr)
-			arm_block = self.lower_block(stmts)
+					result = last_expr
+			arm_block, arm_result = self._lower_value_block(stmts, result)
 			catch_loc = Span.from_loc(arm.loc)
 			arms.append(
 				H.HTryExprArm(
@@ -1489,11 +1503,8 @@ class AstToHIR:
 
 	def _visit_expr_UnsafeExpr(self, expr: ast.UnsafeExpr) -> H.HExpr:
 		stmts = list(expr.body)
-		result_expr = None
-		if stmts and isinstance(stmts[-1], ast.ExprStmt):
-			last = stmts.pop()
-			result_expr = self.lower_expr(last.expr)
-		body = self.lower_block(stmts)
+		result = stmts.pop().expr if stmts and isinstance(stmts[-1], ast.ExprStmt) else None
+		body, result_expr = self._lower_value_block(stmts, result)
 		if result_expr is None:
 			result_expr = H.HLiteralInt(value=0, loc=Span())
 		return H.HUnsafeExpr(body=body, result=result_expr, loc=self._as_span(getattr(expr, "loc", None)))

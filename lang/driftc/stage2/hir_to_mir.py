@@ -66,6 +66,7 @@ from lang.driftc.core.function_id import FunctionId, FunctionRefId, FunctionRefK
 from lang.driftc.core.container_ids import ARRAY_CONTAINER_ID, STRING_CONTAINER_ID
 from lang.driftc.core.span import Span
 from lang.driftc.core.types_core import (
+	ContainsRef,
 	TypeKind,
 	TypeTable,
 	TypeId,
@@ -823,8 +824,9 @@ class HIRToMIR:
 
 	def _cfg_result_subexprs(self, expr: H.HExpr):
 		"""The per-branch result expressions of a control-flow value
-		expression (ternary branches / match-arm results), unwrapping a
-		value-block arm to its trailing expression statement."""
+		expression (ternary branches / match-arm results / the value of an
+		unsafe block), unwrapping a value-block arm to its trailing
+		expression statement."""
 		if isinstance(expr, H.HTernary):
 			yield expr.then_expr
 			yield expr.else_expr
@@ -839,6 +841,9 @@ class HIRToMIR:
 				last = blk.statements[-1] if (blk is not None and blk.statements) else None
 				if last is not None and isinstance(last, H.HExprStmt):
 					yield last.expr
+			return
+		if isinstance(expr, H.HUnsafeExpr):
+			yield expr.result
 
 	def _cfg_result_type(self, expr: H.HExpr) -> TypeId:
 		"""Result type of a value-producing control-flow expression (match /
@@ -8880,10 +8885,9 @@ class HIRToMIR:
 				self.b.emit(M.LoadLocal(dest=err_again, local=error_local))
 			prev_catch_err = self._current_catch_error
 			self._current_catch_error = catch_error_local
-			self.lower_block(arm.block)
 			if arm.result is None:
 				raise RuntimeError("try/catch expression arm must produce a value")
-			arm_val = self._copy_if_ref_alias(self.lower_expr(arm.result, expected_type=try_ty), try_ty)
+			self._lower_value_block(arm.block, arm.result, temp_local, try_ty)
 			self._current_catch_error = prev_catch_err
 			if self.b.block.terminator is None and should_drop_caught_error:
 				err_done = self.b.new_temp()
@@ -8895,7 +8899,6 @@ class HIRToMIR:
 				self.b.emit(M.MoveOut(dest=binder_done, local=binder_local, ty=error_ty))
 				self._local_types[binder_done] = error_ty
 				self.b.emit(M.DropValue(value=binder_done, ty=error_ty))
-			self.b.emit(M.StoreLocal(local=temp_local, value=arm_val))
 			if self.b.block.terminator is None:
 				self.b.set_terminator(M.Goto(target=join_block.name))
 
@@ -9196,6 +9199,9 @@ class HIRToMIR:
 		if hasattr(H, "HMatchExpr") and isinstance(stmt.expr, getattr(H, "HMatchExpr")):
 			self._lower_match(stmt.expr, want_value=False)
 			return
+		if isinstance(stmt.expr, H.HUnsafeExpr):
+			self._lower_discarded_unsafe(stmt.expr)
+			return
 		val = self.lower_expr(stmt.expr)
 		expr_ty = self._infer_expr_type(stmt.expr)
 		if expr_ty is None:
@@ -9204,14 +9210,11 @@ class HIRToMIR:
 			return
 		if self._should_copy_value(expr_ty):
 			return
-		# A discarded read of storage owned elsewhere (`t;`, `h.tag;`,
-		# `unsafe { t };`) yields a view its owner still drops: nothing was
-		# produced, so nothing is dropped here.  A bare name is not a by-value
-		# use for either checker, whatever its type, so `h;` leaves `h` alone.
-		place = stmt.expr
-		while isinstance(place, H.HUnsafeExpr):
-			place = place.result
-		if val in self._ref_field_temps or isinstance(place, (H.HVar, H.HPlaceExpr)):
+		# A discarded read of storage owned elsewhere (`t;`, `h.tag;`)
+		# yields a view its owner still drops: nothing was produced, so
+		# nothing is dropped here.  A bare name is not a by-value use for
+		# either checker, whatever its type, so `h;` leaves `h` alone.
+		if val in self._ref_field_temps or isinstance(stmt.expr, (H.HVar, H.HPlaceExpr)):
 			self._ref_field_temps.discard(val)
 			return
 		self.b.emit(M.DropValue(value=val, ty=expr_ty))
@@ -9226,20 +9229,91 @@ class HIRToMIR:
 		"""
 		self.lower_block(stmt)
 
+	def _lower_value_block(self, block: H.HBlock, result: H.HExpr, result_local: str, result_ty: TypeId) -> None:
+		"""Lower `{ block; result }` and store the value in `result_local`, which owns it.
+
+		The result is evaluated in the block's scope, before the block's locals are dropped, and what is stored does not
+		depend on them: a name or field that is read is copied (spec §4.1), as at every ownership transfer.  The caller
+		takes the value out of `result_local` with `_emit_cfg_result_extract`.
+		"""
+		self._push_scope(include_params=False)
+		for stmt in block.statements:
+			self.lower_stmt(stmt)
+		if self.b.block.terminator is not None:
+			# The statements never reach the result (`{ return 1; result }`).
+			self.b.set_block(self.b.new_block("value_block_unreached"))
+		first_result_temp = len(self._scope_stack[-1])
+		value = self._lower_owning_consume(result, result_ty, destructible_moves=False)
+		self.b.emit(M.StoreLocal(local=result_local, value=value))
+		self._hand_over_result_temps(first_result_temp, result_ty)
+		if self.b.block.terminator is None:
+			self._emit_scope_cleanup_hook(scope_index=len(self._scope_stack) - 1)
+		self._pop_scope()
+
+	def _hand_over_result_temps(self, first: int, result_ty: TypeId) -> None:
+		"""Give the temporaries of a block's result, `scope[first:]`, to the surrounding scope, whose statement they belong to.
+
+		`val p = unsafe { mk_cstr().get() };` keeps the string alive as long as `val p = mk_cstr().get();` does.  The value need
+		not show that it depends on a temporary: it can be a reference, a raw pointer, or a plain handle number.  Only a
+		temporary that holds a reference itself, possibly to a local of the block, ends with the block, unless the value can
+		refer to that temporary.
+		"""
+		if len(self._scope_stack) < 2:
+			return
+		scope = self._scope_stack[-1]
+		temps = scope[first:]
+		if not self._type_can_refer(result_ty):
+			temps = [local for local in temps if self._type_table.contains_ref(self._local_types.get(local, self._unknown_type)) is not ContainsRef.YES]
+		self._scope_stack[-2].extend(temps)
+		scope[first:] = [local for local in scope[first:] if local not in temps]
+
+	def _type_can_refer(self, ty: TypeId) -> bool:
+		"""True if a value of type `ty` can hold a reference or a raw pointer, directly or anywhere inside it."""
+		if self._type_table.contains_ref(ty) is not ContainsRef.NO:
+			return True
+		# `contains_ref` does not count raw pointers.  It answered NO, so every type inside `ty` is known.
+		seen: set[TypeId] = set()
+		stack = [ty]
+		while stack:
+			part = stack.pop()
+			if part in seen:
+				continue
+			seen.add(part)
+			td = self._type_table.get(part)
+			if td.kind is TypeKind.RAW_PTR:
+				return True
+			stack.extend(td.param_types)
+			struct_inst = self._type_table.get_struct_instance(part) if td.kind is TypeKind.STRUCT else None
+			if struct_inst is not None:
+				stack.extend([*struct_inst.field_types, *struct_inst.type_args])
+			variant_inst = self._type_table.get_variant_instance(part) if td.kind is TypeKind.VARIANT else None
+			if variant_inst is not None:
+				stack.extend([*(field_ty for arm in variant_inst.arms for field_ty in arm.field_types), *variant_inst.type_args])
+		return False
+
+	def _lower_discarded_unsafe(self, expr: H.HUnsafeExpr) -> None:
+		"""Lower `unsafe { ...; result }` where nothing uses the value: the result is a statement of the block."""
+		self._push_scope(include_params=False)
+		for stmt in expr.body.statements:
+			self.lower_stmt(stmt)
+		first_result_temp = len(self._scope_stack[-1])
+		self.lower_stmt(H.HExprStmt(expr=expr.result))
+		self._hand_over_result_temps(first_result_temp, self._type_table.ensure_void())
+		if self.b.block.terminator is None:
+			self._emit_scope_cleanup_hook(scope_index=len(self._scope_stack) - 1)
+		self._pop_scope()
+
 	def _visit_expr_HUnsafeExpr(self, expr: H.HUnsafeExpr) -> "M.ValueId":
-		self.lower_block(expr.body)
-		# If the result expression is a void-returning call, lower it for
-		# side effects only and return a void value.  This avoids the
-		# "Void-returning call used in expression context" assertion when
-		# an unsafe block wraps a void extern-C call in statement position.
-		if isinstance(expr.result, H.HCall):
-			info = self._call_info_for_expr_optional(expr.result)
-			if info is None:
-				info = self._call_info_for(expr.result)
-			if info is not None and self._type_table.is_void(info.sig.user_ret_type):
-				self._lower_call(expr.result)
-				return self._void_value()
-		return self.lower_expr(expr.result)
+		result_ty = self._infer_expr_type(expr.result)
+		if result_ty is not None and self._type_table.is_void(result_ty):
+			self._lower_discarded_unsafe(expr)
+			return self._void_value()
+		result_local = f"__unsafe_tmp{self.b.new_temp()}"
+		self.b.ensure_local(result_local)
+		result_ty = self._cfg_result_type(expr)
+		self._local_types[result_local] = result_ty
+		self._lower_value_block(expr.body, expr.result, result_local, result_ty)
+		return self._emit_cfg_result_extract(result_local, allow_void=False)
 
 	def _visit_stmt_HUnsafeBlock(self, stmt: H.HUnsafeBlock) -> None:
 		self.lower_block(stmt.block)

@@ -198,6 +198,7 @@ class BorrowChecker:
 	semantic_world: Optional[Any] = None
 	call_resolutions: Optional[Mapping[int, object]] = None
 	call_info_by_callsite_id: Optional[Mapping[int, CallInfo]] = None
+	expr_types: Optional[Mapping[int, TypeId]] = None  # node id -> type of the expression
 	base_lookup: Callable[[object], Optional[PlaceBase]] = lambda hv: PlaceBase(
 		PlaceKind.LOCAL,
 		getattr(hv, "binding_id", -1) if getattr(hv, "binding_id", None) is not None else -1,
@@ -873,6 +874,7 @@ class BorrowChecker:
 			semantic_world=semantic_world,
 			call_resolutions=getattr(typed_fn, "call_resolutions", None),
 			call_info_by_callsite_id=getattr(typed_fn, "call_info_by_callsite_id", None),
+			expr_types=getattr(typed_fn, "expr_types", None),
 			base_lookup=base_lookup,
 			module_id=getattr(getattr(typed_fn, "fn_id", None), "module", None),
 			enable_auto_borrow=enable_auto_borrow,
@@ -2735,21 +2737,26 @@ class BorrowChecker:
 			before = _FlowState(place_states=dict(state.place_states), loans=set(state.loans))
 			self._visit_expr(state, expr.attempt, consume=False, escapes=False)
 			arm_ends = [_FlowState(place_states=dict(state.place_states), loans=set(state.loans))]
+			arm_locals: Set[int] = set()
 			for try_arm in expr.arms:
 				arm_state = _FlowState(place_states=dict(before.place_states), loans=set(before.loans))
+				arm_locals |= self._block_local_ids(try_arm.block)
 				if try_arm.binder is not None:
 					bids = self._binding_ids_for_name_in_block(try_arm.block, try_arm.binder)
 					if try_arm.result is not None:
 						self._collect_binding_ids_for_name_in_expr(try_arm.result, try_arm.binder, bids)
 					self._mark_binder_valid(arm_state, try_arm.binder, bids)
+					arm_locals |= bids
 				arm_end = self._run_arm(expr, try_arm.block, try_arm.result, arm_state, live_after_try, consume=consume, escapes=escapes)
 				if arm_end is not None:
 					arm_ends.append(arm_end)
+			self._check_value_outlives_locals(expr, arm_locals)
 			self._join_arms(state, arm_ends)
 			return
 		if isinstance(expr, H.HUnsafeExpr):
 			self._result_loans.pop(id(expr), None)
 			end = self._run_arm(expr, expr.body, expr.result, state, self._live_after_nested(expr), consume=consume, escapes=escapes)
+			self._check_value_outlives_locals(expr, self._block_local_ids(expr.body))
 			self._join_arms(state, [end] if end is not None else [])
 			return
 		operands = self._literal_operands(expr)
@@ -2769,6 +2776,45 @@ class BorrowChecker:
 		self._set_state(state, Place(PlaceBase(PlaceKind.LOCAL, -1, name)), PlaceState.VALID)
 		for bid in sorted(binding_ids):
 			self._set_state(state, Place(self._base_for_binding(bid) or PlaceBase(PlaceKind.LOCAL, bid, name)), PlaceState.VALID)
+
+	@staticmethod
+	def _block_local_ids(block: H.HBlock) -> Set[int]:
+		"""The bindings that end with `block`: those of its statements, also in nested blocks, but not inside expressions."""
+		nodes = iter_hir_walk(block, should_descend=lambda o: not isinstance(o, H.HExpr) and default_should_descend(o))
+		return {int(node.binding_id) for node in nodes if isinstance(node, H.HLet) and node.binding_id is not None}
+
+	def _leads_through_ref(self, place: Place) -> bool:
+		"""True if `place` lies behind a reference: `*r`, or `r.x` / `h.r.x`, where the field read dereferences `r`."""
+		for end, proj in enumerate(place.projections):
+			held_by = self._type_of_place(Place(place.base, place.projections[:end]))
+			if isinstance(proj, DerefProj) or (held_by is not None and self.type_table.get(held_by).kind is TypeKind.REF):
+				return True
+		return False
+
+	def _check_value_outlives_locals(self, owner: H.HExpr, local_ids: Set[int]) -> None:
+		"""
+		Reject a block value that borrows from the block's own locals, which are dropped when the block ends.
+
+		Judges the loans that are known for the value (`_carried_loans`).  The place must hold the referent itself: not
+		reached through a reference, and, for a reference that a call made from the place (`inside`), of a type that cannot
+		hold a reference or pointer to something else.
+		"""
+		owner_ty = self.expr_types.get(owner.node_id) if self.expr_types else None
+		if owner_ty is not None and self.type_table.contains_ref(owner_ty) is ContainsRef.NO:
+			# A plain value read through a reference: `{ val a = ...; (match 1 { default => { &a } }).n }`.
+			return
+		reported: Set[int] = set()
+		for loan in sorted(self._result_loans.get(id(owner), set()), key=lambda ln: ln.place.base.local_id):
+			base = loan.place.base
+			if base.local_id not in local_ids or base.local_id in reported or self._leads_through_ref(loan.place):
+				continue
+			if loan.inside:
+				place_ty = self._type_of_place(loan.place)
+				if place_ty is None or self._type_may_hold_ref(place_ty):
+					continue
+			reported.add(base.local_id)
+			what = "a temporary" if base.name.startswith("__") else f"'{user_facing_binding_name(base.name)}'"
+			self._diagnostic(f"the value of this block borrows {what}, which is dropped at the end of the block", loan.origin_span, code="E_BORROW_OUTLIVES_BLOCK")
 
 	def _live_after_nested(self, expr: H.HExpr) -> Set[int]:
 		"""The refs used after `expr`, by the rest of the current statement or by what follows it."""

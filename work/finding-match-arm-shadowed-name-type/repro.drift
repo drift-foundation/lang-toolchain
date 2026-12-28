@@ -1,0 +1,2 @@
+module main;
+pub fn main() nothrow -> Int { val a = 1; val g: String = match 1 { default => { val a = "a" + "b"; a } }; return g.byte_length() - 3 + a; }

@@ -1750,6 +1750,35 @@ class Checker:
 			if self.diagnostics is not None:
 				self.diagnostics.append(diag)
 
+		def _infer_block_result(self, block: "H.HBlock", result: "H.HExpr") -> Optional[TypeId]:
+			"""
+			Type of the value of `{ block; result }`: the result is typed with the locals of the block in scope.
+
+			The block's statements are only read for the types of their names; whoever walks the block reports on them.
+			"""
+			from lang.driftc import stage1 as H
+
+			outer_locals = self.locals
+			self.locals = dict(outer_locals)
+			try:
+				diagnostics, self.diagnostics = self.diagnostics, None
+				try:
+					for stmt in block.statements:
+						if not isinstance(stmt, (H.HLet, H.HLocalConst)):
+							continue
+						declared = getattr(stmt, "declared_type_expr", None)
+						if declared is not None:
+							module = getattr(getattr(self.current_fn, "signature", None), "module", None)
+							ty = self.checker._resolve_typeexpr(declared, module_id=module, type_params=self.type_param_map())
+						else:
+							ty = self._infer_expr_type(stmt.value)
+						self.locals[stmt.name] = ty
+				finally:
+					self.diagnostics = diagnostics
+				return self._infer_expr_type(result)
+			finally:
+				self.locals = outer_locals
+
 		def _infer_expr_type(self, expr: "H.HExpr") -> Optional[TypeId]:
 			"""
 			Very shallow expression type inference for call-arg checking.
@@ -2559,7 +2588,7 @@ class Checker:
 				self.report_index_subject_not_array(getattr(expr.subject, "loc", None))
 				return None
 			if hasattr(H, "HUnsafeExpr") and isinstance(expr, getattr(H, "HUnsafeExpr")):
-				return self._infer_expr_type(expr.result)
+				return self._infer_block_result(expr.body, expr.result)
 			if hasattr(H, "HTryExpr") and isinstance(expr, getattr(H, "HTryExpr")):
 				attempt_ty = self._infer_expr_type(expr.attempt)
 				if attempt_ty is not None and self.table.is_void(attempt_ty):
@@ -2652,7 +2681,7 @@ class Checker:
 							)
 						)
 						return None
-					return self._infer_expr_type(result_expr)
+					return self._infer_block_result(block, result_expr)
 
 				result_ty = attempt_ty
 

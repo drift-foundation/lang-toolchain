@@ -377,6 +377,41 @@ Pinned by `lang/tests/driver/test_ir_deterministic_across_hash_seeds.py`, which
 compiles two programs under two hash seeds and compares the IR.  No runtime
 boundary or package format changed, so `DRIFT_RT_ABI_VERSION` stays 23.
 
+### The value of an `unsafe` block or a `catch` arm is part of the block
+
+**LANGUAGE_BUG (use after free in an accepted program; valid programs rejected).**  The last expression of
+`unsafe { ...; value }` was evaluated after the block's locals had been dropped, and so was the value of a `catch` arm in
+`try expr catch { ...; value }`:
+
+- `unsafe { val g = mk("t"); g.text.byte_length() }` aborted on a freed string or read zeroed memory; a call in the value
+  got a destroyed argument.
+- `unsafe { val a = mk("a"); a }` was rejected with `unknown name 'a'` (§8.5 makes the arm's block produce the value).  If an
+  outer `a` existed, the value had the type of the outer one: a false type error, or a wrong copy.
+- `unsafe { h }` and `catch { h }` with a shareable non-Copy struct stopped the compiler with an internal error, as did
+  `unsafe { core.drop_value(move r) };`.
+- `xs.push(unsafe { s })` with a `String` named `s` freed the string twice.
+
+**Fix.**  The value is resolved, typed and computed in the scope of the block, stored as an owned value, and only then are
+the locals dropped, as in a match arm.  Name resolution (`stage1/ast_to_hir.py`, `_lower_value_block`), the second type pass
+(`checker/__init__.py`, `_infer_block_result`), the implicit `const_share` rewrite (`type_checker.py`) and the lowering
+(`stage2/hir_to_mir.py`, `_lower_value_block`) each had the block and its value apart.
+
+**Newly rejected.**  A value that borrows from a local of the block: `unsafe { val a = mk("a"); &a }`, or `&a.text`,
+`Optional::Some(&a)`, `xs.get(0)` of a local array, `&mk("a")`, and the same in a `catch` arm.  The error is `the value of
+this block borrows 'a', which is dropped at the end of the block` (`E_BORROW_OUTLIVES_BLOCK`).  A reference that an ordinary
+call returns is still not tracked, here as everywhere: `unsafe { val a = mk("a"); same(a) }` compiles and dangles.
+
+**Temporaries.**  A temporary created by the value still lives until the end of the surrounding scope, as without the block:
+in `val p = unsafe { mk_cstr().get() };` the pointer stays valid as long as `p` is in scope.  Only a temporary that itself
+holds a reference, possibly to a local of the block, now ends with the block, unless the value can hold a reference or a raw
+pointer.  A temporary of a `catch` arm that outlives the arm is not released (a leak, not new, and shared with ternary
+branches).
+
+**Migration.**  Yield the value itself instead of a reference to a block's local.  Lowering and checking only: `DRIFT_RT_ABI_VERSION` stays 23.
+
+Pinned by `lang/tests/driver/test_block_value_ownership.py` (64 programs run, 14 rejected) and the Valgrind lane over the
+same programs, `lang/tests/memcheck/test_block_value_ownership.py`.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`
