@@ -116,6 +116,9 @@ def discover_captures(
 	used_root_spans: dict[int, Span] = {}
 	used_root_names: dict[int, set[str]] = {}
 
+	# Binders of the match and catch arms around the node being walked.  A catch binder has no binding id before type
+	# checking (and none at all in a `try` expression), so a use of it is recognized by its name inside the arm.
+	arm_binder_names: list[str] = []
 	lambda_local_ids: Set[H.BindingId] = set()
 	lambda_local_names: Set[str] = set()
 	for p in lambda_expr.params:
@@ -123,13 +126,19 @@ def discover_captures(
 			lambda_local_ids.add(p.binding_id)
 		lambda_local_names.add(p.name)
 
+	# How many arms of `match` and `try` expressions are around the statement being walked.
+	arm_depth = 0
+
+	def _record_local_name(name: str) -> None:
+		# The check of the lambda body as a function reports a capture that collides with a name declared in such an arm
+		# (E_CAPTURE_NAME_COLLIDES_WITH_LOCAL).
+		if arm_depth == 0:
+			lambda_local_names.add(name)
+
 	def _record_local_from_stmt(stmt: H.HStmt) -> None:
-		if isinstance(stmt, H.HLocalConst) and stmt.binding_id is not None:
+		if isinstance(stmt, (H.HLocalConst, H.HLet)) and stmt.binding_id is not None:
 			lambda_local_ids.add(stmt.binding_id)
-			lambda_local_names.add(stmt.name)
-		if isinstance(stmt, H.HLet) and stmt.binding_id is not None:
-			lambda_local_ids.add(stmt.binding_id)
-			lambda_local_names.add(stmt.name)
+			_record_local_name(stmt.name)
 
 	def _add_usage(
 		root: H.BindingId | None,
@@ -145,7 +154,7 @@ def discover_captures(
 		mutated: bool = False,
 		matched: bool = False,
 	) -> None:
-		if root is None or root in lambda_local_ids:
+		if root is None or root in lambda_local_ids or root_name in arm_binder_names:
 			return
 		used_roots.add(int(root))
 		if int(root) not in used_root_spans:
@@ -188,8 +197,9 @@ def discover_captures(
 		return None
 
 	def _walk_projected_place(place: H.HExpr, *, usage_kind: str) -> bool:
-		"""Record the use of a place that goes on past its field chain through a dereference (`*p`, `(*p).n`), or a write to
-		one that goes on with an index (`xs[0] = 1`): it captures what the field chain names.  True when recorded."""
+		"""Record the use of a place that goes on past its field chain through a dereference (`*p`, `(*p).n`) or an index
+		(`xs[0] = 1`, `xs[0].n`, `xs[0].ys.push(1)`): it captures what the field chain names.  A canonical place that goes on
+		with an index is not recorded here.  True when recorded."""
 		whole = place_expr_from_lvalue_expr(place)
 		if whole is None or usage_kind == "move":
 			return False
@@ -199,7 +209,7 @@ def discover_captures(
 				break
 			fields.append(proj.name)
 		mutates = usage_kind in ("write", "borrow_mut", "mutated")
-		if not isinstance(whole.projections[len(fields)], H.HPlaceDeref) and not (usage_kind == "write" and not isinstance(place, H.HPlaceExpr)):
+		if not isinstance(whole.projections[len(fields)], H.HPlaceDeref) and isinstance(place, H.HPlaceExpr):
 			return False
 		_add_usage(whole.base.binding_id, fields, getattr(place, "loc", Span()), root_name=whole.base.name, read=not mutates, mutated=mutates)
 		for proj in whole.projections:
@@ -225,6 +235,9 @@ def discover_captures(
 				for proj in place.projections:
 					if isinstance(proj, H.HPlaceIndex):
 						_walk_expr(proj.index)
+			else:
+				# A part of a temporary (`f(y).n`): the uses are in the expression that makes the temporary.
+				_walk_children(place)
 			return
 		if flattened is not None:
 			root, fields, root_name = flattened
@@ -285,105 +298,59 @@ def discover_captures(
 							span=getattr(e, "loc", Span()),
 						)
 					)
+			else:
+				_walk_place_expr(e, usage_kind="mutated" if e.reborrowed_mut else "read")
 			if isinstance(e, H.HPlaceExpr):
 				for proj in e.projections:
 					if isinstance(proj, H.HPlaceIndex):
 						_walk_expr(proj.index)
 			return
-		if hasattr(H, "HUnsafeExpr") and isinstance(e, getattr(H, "HUnsafeExpr")):
-			for st in e.body.statements:
-				_walk_stmt(st)
-			_walk_expr(e.result)
-			return
-		# Traverse children
-		for child in _iter_expr_children(e):
-			_walk_expr(child)
+		_walk_children(e)
 
-	def _iter_expr_children(e: H.HExpr) -> list[H.HExpr]:
-		children: list[H.HExpr] = []
-		for field_name in getattr(e, "__dataclass_fields__", {}) or {}:
-			val = getattr(e, field_name, None)
-			if isinstance(val, H.HExpr):
-				children.append(val)
-			elif isinstance(val, list):
-				for item in val:
-					if isinstance(item, H.HExpr):
-						children.append(item)
-		return children
+	def _walk_children(node: object) -> None:
+		"""Walk everything below a node.
+
+		Only a node with a rule of its own is named in `_walk_expr` and `_walk_stmt`.  Every other child is walked, whatever
+		holds it (a match arm, an f-string hole, a keyword argument): a part of the body left out here is a use that is not
+		captured."""
+		for field_name in getattr(node, "__dataclass_fields__", {}) or {}:
+			val = getattr(node, field_name, None)
+			for child in val if isinstance(val, list) else [val]:
+				if isinstance(child, H.HExpr):
+					_walk_expr(child)
+				elif isinstance(child, H.HStmt):
+					_walk_stmt(child)
+				elif isinstance(child, (H.HMatchArm, H.HTryExprArm)):
+					_walk_expr_arm(child)
+				elif isinstance(child, (H.HNode, H.HKwArg)):
+					_walk_children(child)
+
+	def _walk_arm(arm: "H.HMatchArm | H.HTryExprArm | H.HCatchArm", binders: list[str]) -> None:
+		arm_binder_names.extend(binders)
+		_walk_children(arm)
+		del arm_binder_names[len(arm_binder_names) - len(binders):]
+
+	def _walk_expr_arm(arm: "H.HMatchArm | H.HTryExprArm") -> None:
+		nonlocal arm_depth
+		arm_depth += 1
+		if isinstance(arm, H.HMatchArm):
+			lambda_local_ids.update(arm.binder_ids)
+			_walk_arm(arm, arm.binders)
+		else:
+			_walk_arm(arm, [arm.binder] if arm.binder is not None else [])
+		arm_depth -= 1
 
 	def _walk_stmt(s: H.HStmt) -> None:
 		_record_local_from_stmt(s)
-		if isinstance(s, H.HBlock):
-			for st in s.statements:
-				_walk_stmt(st)
-		elif hasattr(H, "HUnsafeBlock") and isinstance(s, getattr(H, "HUnsafeBlock")):
-			for st in s.block.statements:
-				_walk_stmt(st)
-		elif isinstance(s, H.HExprStmt):
-			_walk_expr(s.expr)
-		elif isinstance(s, H.HLocalConst):
-			pass  # literal value, no captures
-		elif isinstance(s, H.HLet):
-			_walk_expr(s.value)
-		elif isinstance(s, H.HAssign):
+		if isinstance(s, (H.HAssign, H.HAugAssign)):
 			_walk_place_expr(s.target, usage_kind="write")
 			_walk_expr(s.value)
-		elif isinstance(s, H.HAugAssign):
-			_walk_place_expr(s.target, usage_kind="write")
-			_walk_expr(s.value)
-		elif isinstance(s, H.HIf):
-			_walk_expr(s.cond)
-			for st in s.then_block.statements:
-				_walk_stmt(st)
-			if s.else_block:
-				for st in s.else_block.statements:
-					_walk_stmt(st)
-		elif isinstance(s, H.HReturn):
-			if s.value is not None:
-				_walk_expr(s.value)
-		elif isinstance(s, H.HLoop):
-			for st in s.body.statements:
-				_walk_stmt(st)
-		elif isinstance(s, H.HTry):
-			for st in s.body.statements:
-				_walk_stmt(st)
-			for arm in s.catches:
-				# Catch-arm binders are local to the arm, not outer
-				# captures.  Pre-fix, an explicit-capture lambda
-				# enclosing `try { ... } catch ExcType(e) { ... e ... }`
-				# fired "value used in closure body is not listed in
-				# captures(...)" the moment the arm body referenced
-				# `e` — capture discovery walked the arm body without
-				# first seeding the binder name as lambda-local, so
-				# the type-checker-allocated binding_id for `e`
-				# resolved to an outer root.  Name-based seeding here
-				# matches the suppression check below
-				# (`name in lambda_local_names`).  Bug Q2, 0.31.39.
-				added_binder = False
-				if arm.binder is not None and arm.binder not in lambda_local_names:
-					lambda_local_names.add(arm.binder)
-					added_binder = True
-				for st in arm.block.statements:
-					_walk_stmt(st)
-				# Keep the binder in `lambda_local_names` even after
-				# the arm exits.  The end-of-walk suppression check
-				# at the bottom of `discover_captures` runs against
-				# the final set, and `used_root_names` accumulated
-				# during the arm walk needs the name to be present
-				# at that final check to suppress correctly.  The
-				# only practical risk would be a lambda that
-				# contains *both* an outer capture named `e` and a
-				# catch binder named `e`; Drift has no syntactic way
-				# for the post-catch lambda body to reference the
-				# shadowed outer `e` (no qualified-outer escape), so
-				# in practice the persistent registration is sound.
-				_ = added_binder  # noqa: F841 — explicit no-op for the comment above
-		elif isinstance(s, H.HThrow):
-			_walk_expr(s.value)
-		elif isinstance(s, H.HMatchExpr):
-			_walk_expr(s)
-		elif isinstance(s, H.HTryExpr):
-			_walk_expr(s)
+		elif isinstance(s, H.HCatchArm):
+			if s.binder is not None:
+				_record_local_name(s.binder)
+			_walk_arm(s, [s.binder] if s.binder is not None else [])
+		else:
+			_walk_children(s)
 
 	def _kind_from_explicit(kind: str, span: Span) -> C.HCaptureKind | None:
 		if kind == "ref":

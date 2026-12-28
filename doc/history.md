@@ -667,6 +667,35 @@ and `examples/maybe_uninit_local.drift`.  `DRIFT_RT_ABI_VERSION` stays 23.
 Pinned by `lang/tests/driver/test_consume_intrinsic_bare_operand.py` and the Valgrind lane over
 the same program, `lang/tests/memcheck/test_consume_intrinsic_bare_operand.py`.
 
+### A use inside a `for`, a `match` or an assertion of a lambda is captured
+
+**Compiler defect.**  A variable that a lambda used only inside a nested body was
+not captured, and the program was rejected:
+
+```drift
+(| | nothrow => { for x in xs { ys.push(*x); } })();   // use of uninitialized 'ys'
+```
+
+Capture discovery walked the lambda body with a list of the node kinds it knew.
+It did not go into the arms of a `match` (the body of a `for` is one), the arms
+of a `try` expression, the holes of an f-string, the arguments of a thrown error,
+or an assertion.  It also skipped what a field is read from unless that is a
+variable: `f(y).n`, `(match .. { .. }).n` and `xs[0].n` captured nothing.  It now
+walks every part of the body, so such a use is a capture like any other (spec §22.2),
+with the same capture mode and the same move and borrow rules.  In a lambda
+without a `captures(...)` list a `catch` binder is no longer taken for a variable
+of the enclosing function.
+
+Migration: a use in a nested body now counts when the capture mode is chosen, as
+it already did in an `if` or a `while`.  A lambda that moves a variable and also
+borrows it in a `match` arm gets `lambda capture mixes move and borrow/write
+uses`, and a name missing from `captures(...)` is reported as such (it was
+`use of uninitialized`).
+
+Tests: `lang/tests/driver/test_lambda_captures_in_nested_bodies.py` (immediate
+and boxed lambdas, compiled and run; use after move, borrow conflicts, unlisted
+names).
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`
