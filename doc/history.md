@@ -548,6 +548,27 @@ Pinned by `lang/tests/driver/test_receiver_placeholder.py` and, under valgrind,
 **Migration.**  None; no program that uses the form compiled before.
 `DRIFT_RT_ABI_VERSION` stays 23: no runtime boundary changed.
 
+### Mutable interface methods borrow the receiver and update it in place
+
+**LANGUAGE_BUG.** A call to an interface method declared with `self: &mut Self`
+now takes an exclusive loan, including when a lambda captures the receiver.
+Previously, `val r = &c; val k = c.bump(); return peek(r) + k;` compiled even
+though `r` kept a shared borrow live across the mutation. Interface calls also
+lost writes to small payloads stored inline because they dispatched on a copy.
+
+The checker records the receiver mode separately from the explicit arguments.
+Mutable dispatch uses the receiver's address, including for inherited methods
+and calls through `&mut Interface`. The runtime ABI stays at 23.
+
+To migrate, finish using shared references before the call. For an owned
+temporary, bind it first with `var c = mk();` and then call `c.bump()`.
+For a field such as `h.c`, use mutable storage or an `&mut H` reference.
+Declaring `var h: &H` only allows rebinding `h`. A shared reference anywhere
+in the field or index path prevents mutation, including by built-in array
+methods. Methods declared with `&Self` still allow shared reads.
+
+Regression coverage lives in `lang/tests/driver/test_interface_mut_receiver_loan.py`.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

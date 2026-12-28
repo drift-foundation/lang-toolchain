@@ -11059,45 +11059,29 @@ class HIRToMIR:
 		self._local_types[dest] = info.sig.user_ret_type
 		return dest
 
-	def _lower_iface_call(
-		self,
-		iface_expr: H.HExpr,
-		args: list[H.HExpr],
-		method_name: str,
-		info: CallInfo,
-	) -> M.ValueId | None:
-		iface_val = self.lower_expr(iface_expr)
+	def _lower_iface_call(self, expr: H.HMethodCall, info: CallInfo, recv_ty: TypeId) -> M.ValueId | None:
+		recv_def = self._type_table.get(recv_ty)
+		iface_ty = recv_def.param_types[0] if recv_def.kind is TypeKind.REF else recv_ty
+		if expr.mutates_receiver and recv_def.kind is not TypeKind.REF:
+			# An inline payload lives in the interface itself. Loading the value would mutate a copy.
+			place = place_expr_from_lvalue_expr(expr.receiver)
+			if place is None:
+				raise AssertionError("mutable interface receiver requires a place")
+			iface_val, _inner = self._lower_addr_of_place(place, is_mut=True)
+		else:
+			iface_val = self.lower_expr(expr.receiver)
 		arg_vals: list[M.ValueId] = []
-		for idx, arg in enumerate(args):
+		for idx, arg in enumerate(expr.args):
 			param_ty = info.sig.param_types[idx] if idx < len(info.sig.param_types) else None
 			arg_vals.append(self._lower_call_arg(arg, param_ty))
 		param_types = list(info.sig.param_types)
-		iface_ty = self._infer_expr_type(iface_expr)
-		if iface_ty is None:
-			raise AssertionError("interface call missing receiver type (checker bug)")
-		# Borrowed interface receivers (&Interface, &mut Interface): unwrap
-		# to the inner INTERFACE for vtable / interface-instance lookup.
-		# The lowered iface_val is a pointer to the fat pointer; LLVM
-		# `_lower_call_iface` loads through it on the way to dispatch.
-		iface_ty_def = self._type_table.get(iface_ty)
-		if iface_ty_def.kind is TypeKind.REF and iface_ty_def.param_types:
-			iface_ty = iface_ty_def.param_types[0]
-			iface_ty_def = self._type_table.get(iface_ty)
-		if iface_ty_def.kind is not TypeKind.INTERFACE:
-			raise AssertionError("interface call expects interface receiver (checker bug)")
 		iface_inst = self._type_table.get_interface_instance(iface_ty)
 		iface_base = iface_inst.base_id if iface_inst is not None else iface_ty
-		owner_base, _method_schema = self._type_table.interface_method_lookup(iface_base, method_name)
+		owner_base, _method_schema = self._type_table.interface_method_lookup(iface_base, expr.method_name)
+		slot_index = self._type_table.interface_method_vtable_slot(iface_base, owner_base, expr.method_name)
 		if owner_base != iface_base:
-			offsets = self._type_table.interface_segment_offsets(iface_base)
-			if owner_base not in offsets:
-				raise AssertionError("interface method owner not in linearization (checker bug)")
-			dest = self.b.new_temp()
-			self.b.emit(M.IfaceUpcast(dest=dest, iface=iface_val, slot_offset=offsets[owner_base]))
-			view_map = self._type_table.interface_instance_view_map(iface_ty)
-			self._local_types[dest] = view_map.get(owner_base, iface_ty)
-			iface_val = dest
-		slot_index = self._type_table.interface_method_vtable_slot(iface_base, owner_base, method_name)
+			# Dispatch from the original vtable. Upcasting the interface value here would copy inline storage.
+			slot_index += self._type_table.interface_segment_offsets(iface_base)[owner_base]
 		if info.sig.can_throw:
 			dest = self.b.new_temp()
 			self.b.emit(
@@ -11655,7 +11639,7 @@ class HIRToMIR:
 			if recv_ty is not None:
 				recv_def = self._type_table.get(recv_ty)
 				if recv_def.kind is TypeKind.INTERFACE:
-					return self._lower_iface_call(expr.receiver, expr.args, expr.method_name, info), info
+					return self._lower_iface_call(expr, info, recv_ty), info
 				# Borrowed interface receiver (&Interface, &mut Interface):
 				# dispatch through the vtable of the inner interface; the
 				# CallIface lowering at lang/codegen/llvm/llvm_codegen.py
@@ -11665,7 +11649,7 @@ class HIRToMIR:
 				if recv_def.kind is TypeKind.REF and recv_def.param_types:
 					inner_def = self._type_table.get(recv_def.param_types[0])
 					if inner_def.kind is TypeKind.INTERFACE:
-						return self._lower_iface_call(expr.receiver, expr.args, expr.method_name, info), info
+						return self._lower_iface_call(expr, info, recv_ty), info
 			return self._lower_indirect_call(expr.receiver, expr.args, info), info
 		# Arc runtime boundary — concrete-T method-call redirect.
 		#

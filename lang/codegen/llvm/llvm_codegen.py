@@ -7099,7 +7099,8 @@ class _FuncBuilder:
 		iface_val = self._map_value(instr.iface)
 		iface_llty = self.value_types.get(iface_val) or self.param_value_types.get(iface_val)
 		emit_iface_llty = self._llty(DRIFT_IFACE_TYPE)
-		if _is_ptr_type(iface_llty):
+		iface_addr = iface_val if _is_ptr_type(iface_llty) else None
+		if iface_addr is not None:
 			loaded = self._fresh("iface_val")
 			self.lines.append(f"  {loaded} = load {emit_iface_llty}, ptr {iface_val}")
 			self.value_types[loaded] = DRIFT_IFACE_TYPE
@@ -7123,14 +7124,16 @@ class _FuncBuilder:
 		is_inline = self._fresh("iface_is_inline")
 		self.lines.append(f"  {inline_bit} = and i8 {inline_flag}, 1")
 		self.lines.append(f"  {is_inline} = icmp ne i8 {inline_bit}, 0")
-		inline_tmp = self._ensure_iface_tmp_alloca()
-		self.lines.append(f"  store {emit_iface_llty} {iface_val}, ptr {inline_tmp}")
+		# A borrowed interface already has addressable inline storage, including for `&mut Self` writes.
+		if iface_addr is None:
+			iface_addr = self._ensure_iface_tmp_alloca()
+			self.lines.append(f"  store {emit_iface_llty} {iface_val}, ptr {iface_addr}")
 		inline_field = self._fresh("iface_inline_field")
 		inline_word = self._fresh("iface_inline_word")
 		inline_i8 = self._fresh("iface_inline_i8")
 		inline_storage = f"[{DRIFT_IFACE_INLINE_WORDS} x {self._llty(DRIFT_USIZE_TYPE)}]"
 		self.lines.append(
-			f"  {inline_field} = getelementptr inbounds {emit_iface_llty}, ptr {inline_tmp}, i32 0, i32 {DRIFT_IFACE_INLINE_IDX}"
+			f"  {inline_field} = getelementptr inbounds {emit_iface_llty}, ptr {iface_addr}, i32 0, i32 {DRIFT_IFACE_INLINE_IDX}"
 		)
 		self.lines.append(
 			f"  {inline_word} = getelementptr inbounds {inline_storage}, ptr {inline_field}, i32 0, i32 0"

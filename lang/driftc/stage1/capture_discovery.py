@@ -32,7 +32,7 @@ class _CaptureUsage:
 	borrow_mut: bool = False
 	move: bool = False
 	write: bool = False
-	# Receiver of a built-in mutating method (`xs.push(..)`), a `&mut T` binding passed on to a `&mut` parameter
+	# Receiver of a mutating interface or built-in method (`xs.push(..)`), a `&mut T` binding passed on to a `&mut` parameter
 	# (`bump(p)`), or a write through a dereference or an index (`*p = 1`): captured `&mut` like a write, but the body may
 	# also borrow the value elsewhere.
 	mutated: bool = False

@@ -45,6 +45,7 @@ from lang.driftc.borrow_checker import (
 	IndexProj,
 	IndexKind,
 	DerefProj,
+	Projection,
 	merge_place_state,
 	place_from_expr,
 	places_overlap,
@@ -515,7 +516,7 @@ class BorrowChecker:
 				param_offset = 0
 				params_include_receiver = False
 		if expr.mutates_receiver:
-			# A built-in method has no declaration to resolve to; it takes the receiver's loan like a declared one.
+			# Built-in and interface methods have no MethodResolution. The checker marked the mutable loan.
 			receiver_autoborrow = SelfMode.SELF_BY_REF_MUT
 		return param_types, param_offset, params_include_receiver, receiver_autoborrow
 
@@ -1017,32 +1018,23 @@ class BorrowChecker:
 		# Non-Copy value uses do not implicitly move in non-consuming positions.
 		return
 
+	def _project_type(self, ty: TypeId, proj: Projection) -> Optional[TypeId]:
+		td = self.type_table.get(ty)
+		if isinstance(proj, DerefProj) and td.kind is TypeKind.REF and td.param_types:
+			return td.param_types[0]
+		if isinstance(proj, FieldProj) and td.kind is TypeKind.STRUCT:
+			info = self.type_table.struct_field_info(ty, proj.name)
+			return info[1] if info is not None else None
+		if isinstance(proj, IndexProj) and td.kind is TypeKind.ARRAY and td.param_types:
+			return td.param_types[0]
+		return None
+
 	def _type_of_place(self, place: Place) -> Optional[TypeId]:
 		ty = self.fn_types.get(place.base)
-		if ty is None:
-			return None
 		for proj in place.projections:
-			td = self.type_table.get(ty)
-			if isinstance(proj, DerefProj):
-				if td.kind is not TypeKind.REF or not td.param_types:
-					return None
-				ty = td.param_types[0]
-				continue
-			if isinstance(proj, FieldProj):
-				if td.kind is not TypeKind.STRUCT:
-					return None
-				info = self.type_table.struct_field_info(ty, proj.name)
-				if info is None:
-					return None
-				_, field_ty, _is_pub = info
-				ty = field_ty
-				continue
-			if isinstance(proj, IndexProj):
-				if td.kind is not TypeKind.ARRAY or not td.param_types:
-					return None
-				ty = td.param_types[0]
-				continue
-			return None
+			if ty is None:
+				return None
+			ty = self._project_type(ty, proj)
 		return ty
 
 	def _is_projected_byvalue_arg(self, arg_expr: H.HExpr) -> bool:
@@ -1345,18 +1337,10 @@ class BorrowChecker:
 					else:
 						self._diagnostic(f"cannot take mutable borrow of immutable binding '{place.base.name}'", span)
 						return
-			else:
-				base_ty = None
-				if self.binding_types is not None:
-					base_ty = self.binding_types.get(place.base.local_id)
-				if base_ty is not None:
-					base_def = self.type_table.get(base_ty)
-					if base_def.kind is TypeKind.REF and not base_def.ref_mut:
-						self._diagnostic(
-							f"cannot take mutable borrow through shared reference '{place.base.name}'",
-							span,
-						)
-						return
+			# A reassignable reference binding does not grant write access to its referent.
+			if self._leads_through_ref(place, shared_only=True):
+				self._diagnostic(f"cannot take mutable borrow through shared reference while accessing '{place.base.name}'", span)
+				return
 		for loan in self._conflicting_loans(state, place):
 			if kind is LoanKind.SHARED and loan.kind is LoanKind.MUT:
 				self._diagnostic(
@@ -2501,7 +2485,7 @@ class BorrowChecker:
 					if kind_to_use is None and receiver_autoborrow is not None:
 						kind_to_use = LoanKind.MUT if receiver_autoborrow is SelfMode.SELF_BY_REF_MUT else LoanKind.SHARED
 					if expr.mutates_receiver and self._state_for(state, recv_place) is not PlaceState.VALID:
-						# A moved built-in receiver is reported as a use after move, like any other use of it.
+						# A moved receiver is reported as a use after move, like any other use of it.
 						self._visit_expr(state, expr.receiver, consume=False, escapes=False)
 						if self._state_for(state, recv_place) is not PlaceState.VALID:
 							kind_to_use = None
@@ -2837,12 +2821,22 @@ class BorrowChecker:
 		nodes = iter_hir_walk(block, should_descend=lambda o: not isinstance(o, H.HExpr) and default_should_descend(o))
 		return {int(node.binding_id) for node in nodes if isinstance(node, H.HLet) and node.binding_id is not None}
 
-	def _leads_through_ref(self, place: Place) -> bool:
-		"""True if `place` lies behind a reference: `*r`, or `r.x` / `h.r.x`, where the field read dereferences `r`."""
-		for end, proj in enumerate(place.projections):
-			held_by = self._type_of_place(Place(place.base, place.projections[:end]))
-			if isinstance(proj, DerefProj) or (held_by is not None and self.type_table.get(held_by).kind is TypeKind.REF):
-				return True
+	def _leads_through_ref(self, place: Place, *, shared_only: bool = False) -> bool:
+		"""Check each reference crossed to reach the place, including implicit field and index dereferences."""
+		if not shared_only and any(isinstance(proj, DerefProj) for proj in place.projections):
+			return True
+		ty = self.fn_types.get(place.base)
+		for proj in place.projections:
+			if ty is None:
+				return False
+			td = self.type_table.get(ty)
+			if td.kind is TypeKind.REF:
+				if not shared_only or not td.ref_mut:
+					return True
+				# Follow &mut to check later hops, e.g. v.h.c where v: &mut View and v.h: &H.
+				if not isinstance(proj, DerefProj) and td.param_types:
+					ty = td.param_types[0]
+			ty = self._project_type(ty, proj)
 		return False
 
 	def _check_value_outlives_locals(self, owner: H.HExpr, local_ids: Set[int]) -> None:

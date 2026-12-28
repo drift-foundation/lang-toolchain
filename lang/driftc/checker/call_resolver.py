@@ -2375,6 +2375,14 @@ def resolve_method_call(ctx: MethodResolverContext, expr: object, *, expected_ty
 		param_types = []
 		for param in method_schema.params:
 			if param.name == "self":
+				# Interface CallInfo contains only explicit arguments. Keep the receiver mode on the call for
+				# capture discovery, borrow checking and dispatch through the original storage.
+				expr.mutates_receiver = param.type_expr.name == "&mut"
+				if expr.mutates_receiver:
+					can_mutate = recv_def.ref_mut if recv_def.kind is TypeKind.REF else _receiver_can_mut_borrow(expr.receiver, _receiver_place(expr.receiver), recv_ty)
+					if not can_mutate:
+						diagnostics.append(_tc_diag(message=f"{schema.name}.{expr.method_name}() requires a mutable receiver", severity="error", span=getattr(expr, "loc", Span())))
+						return MethodCallResult(ctx.unknown_ty, None)
 				continue
 			param_types.append(ctx.type_table._eval_generic_type_expr(param.type_expr, type_args, module_id=ctx.type_table.interface_bases.get(owner_id).module_id if ctx.type_table.interface_bases.get(owner_id) is not None else schema.module_id))
 		# Phase 1 v3 of terminal-`throws`: interface methods declared with the
