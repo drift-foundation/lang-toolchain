@@ -217,6 +217,11 @@ from lang.driftc.traits.world import (
 	TraitWorld,
 	TypeKey,
 	normalize_type_key,
+	REQUIRE_NOT_A_TRAIT_CODE,
+	collect_trait_is as _all_trait_atoms,
+	names_interface,
+	names_type_param,
+	not_a_trait_message,
 	trait_key_from_expr,
 	type_key_from_typeid,
 )
@@ -851,8 +856,7 @@ class TypeChecker:
 		# (iface_base, target_type_id) pairs with a NON-generic
 		# `implement Iface for Target` — populated by
 		# `validate_interface_impls`, mirroring codegen's vtable index
-		# (`_build_interface_impl_index`) and the trait solver's phase-1
-		# interface proving. Bases with any generic impl are tracked
+		# (`_build_interface_impl_index`). Bases with any generic impl are tracked
 		# separately so implements-verification DEFERS for them (no
 		# impl-applicability solver for interfaces yet).
 		# Keys are CANONICAL type-key strings (`type_table.type_key_string`),
@@ -862,6 +866,10 @@ class TypeChecker:
 		# string keys as its canonical identity.
 		self._iface_impl_pairs: set[tuple[str, str]] = set()
 		self._iface_generic_impl_bases: set[str] = set()
+		# Subset of `_iface_impl_pairs` whose `implement` header carries a
+		# `require` clause.  `Arc.as_interface` refuses these: nothing proves
+		# the condition for an interface impl.
+		self._iface_conditional_impl_pairs: set[tuple[str, str]] = set()
 		self._iface_impl_relation_seeded: bool = False
 		# Binding ids (params and locals) share a single id-space.
 		self._next_binding_id: int = 1
@@ -1836,8 +1844,7 @@ class TypeChecker:
 		coercions (borrowed views + owned-upcast verification). Non-generic
 		impls yield an exact (iface_base, target_type_id) pair; generic
 		impls mark the base as defer-verify (no impl-applicability solver
-		for interfaces yet) — same posture as codegen's vtable index and
-		the trait solver's phase-1 interface proving."""
+		for interfaces yet) — same posture as codegen's vtable index."""
 		if impl.trait_expr is None:
 			return
 		trait_ty = resolved_trait_ty
@@ -1857,15 +1864,19 @@ class TypeChecker:
 			return
 		if getattr(impl, "impl_type_params", None):
 			self._iface_generic_impl_bases.add(self._iface_rel_key(iface_base))
-		elif inst is not None and getattr(inst, "type_args", None):
+			return
+		if inst is not None and getattr(inst, "type_args", None):
 			# Concrete impl of a GENERIC INTERFACE INSTANCE
 			# (`implement Sink<Int> for Box`): key on the exact instance
 			# so `&Box` widens to `&Sink<Int>` but NEVER to
 			# `&Sink<String>` — collapsing to the base here would be a
 			# cross-instance soundness hole.
-			self._iface_impl_pairs.add((self._iface_rel_key(trait_ty), self._iface_rel_key(impl.target_type_id)))
+			pair = (self._iface_rel_key(trait_ty), self._iface_rel_key(impl.target_type_id))
 		else:
-			self._iface_impl_pairs.add((self._iface_rel_key(iface_base), self._iface_rel_key(impl.target_type_id)))
+			pair = (self._iface_rel_key(iface_base), self._iface_rel_key(impl.target_type_id))
+		self._iface_impl_pairs.add(pair)
+		if getattr(impl, "require_expr", None) is not None:
+			self._iface_conditional_impl_pairs.add(pair)
 
 	def _ensure_iface_impl_relation(self) -> None:
 		"""Lazily seed the implements relation from the semantic world's
@@ -5275,7 +5286,6 @@ class TypeChecker:
 					default_module=env.default_module,
 					default_package=env.default_package,
 					module_packages=env.module_packages,
-					type_param_subst=subst,
 				)
 				trait_args = tuple(
 					_resolve_trait_arg(a) for a in (getattr(atom.trait, "args", []) or [])
@@ -5448,7 +5458,6 @@ class TypeChecker:
 					default_module=env.default_module,
 					default_package=env.default_package,
 					module_packages=env.module_packages,
-					type_param_subst=subst,
 				)
 				def _resolve_trait_arg(arg: parser_ast.TypeExpr) -> TypeKey:
 					if not getattr(arg, "args", None):
@@ -10907,6 +10916,8 @@ class TypeChecker:
 					_arc_sig = signatures_by_id.get(_arc_fn_id) if _arc_fn_id is not None and signatures_by_id is not None else None
 					if _arc_sig is not None and bool(getattr(_arc_sig, "is_intrinsic", False)):
 						_arc_intrinsic_kind = getattr(_arc_sig, "intrinsic_kind", None)
+						if _arc_intrinsic_kind is IntrinsicKind.ARC_AS_INTERFACE and not _check_arc_as_interface(expr, method_res.return_type):
+							return record_expr(expr, self._unknown)
 						if _arc_intrinsic_kind is not None:
 							method_res = MethodCallResult(
 								method_res.return_type,
@@ -12766,6 +12777,61 @@ class TypeChecker:
 						)
 			return inferred
 
+		def _reject_non_trait_guard(guard: parser_ast.TraitExpr) -> bool:
+			# A guard names traits only, like `require` (§5.7, §6.7).  Without
+			# this an interface would silently select the `else` branch.
+			rejected = False
+			for atom in _all_trait_atoms(guard):
+				if names_type_param(atom.trait, type_param_map):
+					kind = "a type parameter"
+				elif names_interface(atom.trait, self.type_table, default_module=current_module_name):
+					kind = "an interface"
+				else:
+					continue
+				rejected = True
+				diagnostics.append(_tc_diag(message=not_a_trait_message("if", atom, kind), code=REQUIRE_NOT_A_TRAIT_CODE, severity="error", span=Span.from_loc(getattr(atom, "loc", None))))
+			return rejected
+
+		def _check_arc_as_interface(expr: H.HMethodCall, result_ty: TypeId) -> bool:
+			# `a.as_interface<type I>()` (a: Arc<T>) is well-formed iff T
+			# implements I (§6.16.1 item 2).  This is the only gate: lowering
+			# builds the T-as-I vtable from the types recorded here, there is no
+			# runtime fallback, and the declaration carries no `require`.
+			#
+			# In a generic template T or I may still be a type parameter; the
+			# instantiated body is checked again with the concrete types.
+			recv_ty = expr_types.get(expr.receiver.node_id)
+			_, src_args = _struct_base_and_args(_unwrap_ref_type(recv_ty)) if recv_ty is not None else (None, None)
+			_, dst_args = _struct_base_and_args(result_ty)
+			if not src_args or not dst_args:
+				raise AssertionError("Arc.as_interface: receiver or result is not an Arc instance (compiler invariant)")
+			concrete_ty = _dealias_zero_param_type(src_args[0])
+			iface_ty = _dealias_zero_param_type(dst_args[0])
+			if self._unknown in (concrete_ty, iface_ty):
+				return False  # already diagnosed where the type was written
+			if self.type_table.has_typevar(concrete_ty) or self.type_table.has_typevar(iface_ty):
+				return True
+			concrete_name = self._pretty_type_name(concrete_ty, current_module=current_module_name)
+			iface_name = self._pretty_type_name(iface_ty, current_module=current_module_name)
+			span = getattr(expr, "loc", Span())
+			if self.type_table.get(iface_ty).kind is not TypeKind.INTERFACE:
+				diagnostics.append(_tc_diag(message=f"`as_interface` target '{iface_name}' is not an interface", code="E_AS_INTERFACE_TARGET", severity="error", span=span))
+				return False
+			if self.type_table.get(concrete_ty).kind is TypeKind.INTERFACE:
+				# An `Arc<Interface>` is itself a view: its payload type is erased,
+				# so there is no `T` to build a vtable for, whatever implements what.
+				diagnostics.append(_tc_diag(message=f"`Arc<{concrete_name}>` is already an interface view: '{concrete_name}' is an interface, not a concrete type that implements '{iface_name}' (required by `as_interface<type {iface_name}>()`)", code="E_REQUIREMENT_NOT_SATISFIED", severity="error", span=span))
+				return False
+			self._ensure_iface_impl_relation()
+			pair = (self._iface_rel_key(iface_ty), self._iface_rel_key(concrete_ty))
+			if pair in self._iface_impl_pairs and pair not in self._iface_conditional_impl_pairs:
+				return True
+			hint = ""
+			if pair in self._iface_conditional_impl_pairs:
+				hint = " unconditionally; an `implement` header with a `require` clause does not prove a view yet"
+			diagnostics.append(_tc_diag(message=f"'{concrete_name}' does not implement interface '{iface_name}'{hint} (required by `as_interface<type {iface_name}>()`)", code="E_REQUIREMENT_NOT_SATISFIED", severity="error", span=span))
+			return False
+
 		def type_stmt(stmt: H.HStmt) -> None:
 			nonlocal catch_depth
 			nonlocal unsafe_context
@@ -13530,6 +13596,8 @@ class TypeChecker:
 			elif isinstance(stmt, H.HIf):
 				if isinstance(stmt.cond, H.HTraitExpr):
 					parser_expr = _trait_expr_to_parser(stmt.cond)
+					if _reject_non_trait_guard(parser_expr):
+						return
 					guard_key = _guard_key(stmt.cond)
 					if type_param_map:
 						parser_expr = _resolve_trait_subjects_for_type_params(parser_expr, type_param_map)

@@ -337,8 +337,8 @@ pub struct Foo {
 	pub n: Int
 }
 
-// Foo does NOT implement Unrelated — the `require T is I` clause
-// on `Arc<T>.as_interface<I>()` must reject this at typecheck.
+// Foo does NOT implement Unrelated — `Arc<T>.as_interface<I>()`
+// must reject this at typecheck.
 
 pub fn main() nothrow -> Int {
 	val f = conc.arc(Foo(n = 1));
@@ -430,8 +430,7 @@ def test_drop_order_destructor_runs_exactly_once(tmp_path: Path) -> None:
 
 def test_as_interface_rejected_when_require_fails(tmp_path: Path) -> None:
 	"""Regression #4: concrete that does NOT implement the target
-	interface must be rejected at typecheck with the `require T is I`
-	unsatisfied diagnostic.  No runtime artifact.
+	interface must be rejected at typecheck.  No runtime artifact.
 
 	This check already passes under Stage 1 compile-time gating — it
 	is kept here so the full Stage 3 regression set is colocated."""

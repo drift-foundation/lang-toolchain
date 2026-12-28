@@ -3299,7 +3299,13 @@ def resolve_method_call(ctx: MethodResolverContext, expr: object, *, expected_ty
 					if world is None:
 						filtered_candidates.append(cand)
 						continue
-					if receiver_args and isinstance(req_expr, parser_ast.TraitIs):
+					sig_local = ctx.signatures_by_id.get(cand.fn_id) if cand.fn_id is not None and ctx.signatures_by_id is not None else None
+					if sig_local is None:
+						sig_local = _sig_from_decl_template(ctx, cand, current_module_name)
+					own_params = {key for tp in (getattr(sig_local, "type_params", None) or []) for key in (tp.id, tp.name)}
+					if receiver_args and isinstance(req_expr, parser_ast.TraitIs) and (_subject_name(req_expr.subject) or req_expr.subject) not in own_params:
+						# Shortcut for an impl-level clause.  A clause on the method's own
+						# parameter says nothing about the receiver's type arguments.
 						_req_key = trait_key_from_expr(req_expr.trait, default_module=ctx.current_module_name, default_package=ctx.default_package, module_packages=ctx.module_packages)
 						if getattr(_req_key, "name", None) == "Copy" and ctx.type_table.is_copy(receiver_args[0]):
 							filtered_candidates.append(cand)
@@ -3308,9 +3314,6 @@ def resolve_method_call(ctx: MethodResolverContext, expr: object, *, expected_ty
 					subjects: set[object] = set()
 					_collect_trait_subjects(req_expr, subjects)
 					subst: dict[object, object] = {}
-					sig_local = ctx.signatures_by_id.get(cand.fn_id) if cand.fn_id is not None and ctx.signatures_by_id is not None else None
-					if sig_local is None:
-						sig_local = _sig_from_decl_template(ctx, cand, current_module_name)
 					impl_subst_req = None
 					if sig_local and receiver_args is not None:
 						impl_params = list(getattr(sig_local, "impl_type_params", []) or [])
@@ -3331,25 +3334,23 @@ def resolve_method_call(ctx: MethodResolverContext, expr: object, *, expected_ty
 					inferred_recv_ty = _infer_receiver_arg_type(self_mode_for_infer, recv_ty, receiver_is_lvalue=receiver_is_lvalue, receiver_can_mut_borrow=receiver_can_mut_borrow)
 					arg_types_with_recv = [inferred_recv_ty] + list(arg_types)
 					if sig_local and getattr(sig_local, "type_params", None) and receiver_args is not None:
-						type_params = list(getattr(sig_local, "type_params", []) or [])
-						for idx, tp in enumerate(type_params):
-							if idx < len(receiver_args) and (tp.id in subjects or tp.name in subjects):
-								if ctx.type_table.has_typevar(receiver_args[idx]):
-									continue
-								key = _normalize_type_key(type_key_from_typeid(ctx.type_table, receiver_args[idx]))
-								subst[tp.id] = key
-								subst[tp.name] = key
-						if sig_local is not None and getattr(sig_local, "type_params", None):
-							inst_res = ctx.instantiate_sig_with_subst(sig=sig_local, arg_types=arg_types_with_recv, expected_type=expected_type, explicit_type_args=type_arg_ids, allow_infer=True, diag_span=call_type_args_span, call_kind="method", call_name=expr.method_name, receiver_type=inferred_recv_ty)
-							if getattr(inst_res, "subst", None) is not None:
-								inst_args = list(getattr(inst_res.subst, "args", []) or [])
-								for idx, tp in enumerate(list(getattr(sig_local, "type_params", []) or [])):
-									if idx < len(inst_args) and tp.id not in subst and tp.name not in subst:
-										if ctx.type_table.has_typevar(inst_args[idx]):
-											continue
-										key = _normalize_type_key(type_key_from_typeid(ctx.type_table, inst_args[idx]))
-										subst[tp.id] = key
-										subst[tp.name] = key
+						# The method's own type parameters come from the method's
+						# instantiation, never from the receiver's type arguments
+						# (those bind the impl's parameters above, and are applied to
+						# the signature first so that they do not block inference).
+						inst_sig = sig_local
+						if impl_subst_req is not None and sig_local.param_type_ids is not None and sig_local.return_type_id is not None:
+							inst_sig = replace(sig_local, param_type_ids=[apply_subst(p, impl_subst_req, ctx.type_table) for p in sig_local.param_type_ids], return_type_id=apply_subst(sig_local.return_type_id, impl_subst_req, ctx.type_table))
+						inst_res = ctx.instantiate_sig_with_subst(sig=inst_sig, arg_types=arg_types_with_recv, expected_type=expected_type, explicit_type_args=type_arg_ids, allow_infer=True, diag_span=call_type_args_span, call_kind="method", call_name=expr.method_name, receiver_type=inferred_recv_ty)
+						if getattr(inst_res, "subst", None) is not None:
+							inst_args = list(getattr(inst_res.subst, "args", []) or [])
+							for idx, tp in enumerate(list(getattr(sig_local, "type_params", []) or [])):
+								if idx < len(inst_args):
+									if ctx.type_table.has_typevar(inst_args[idx]):
+										continue
+									key = _normalize_type_key(type_key_from_typeid(ctx.type_table, inst_args[idx]))
+									subst[tp.id] = key
+									subst[tp.name] = key
 					if sig_local and sig_local.param_names:
 						for idx, pname in enumerate(sig_local.param_names):
 							if pname in subst:
@@ -7451,12 +7452,9 @@ def resolve_call_expr(
 				if sig_local and getattr(sig_local, "type_params", None) and inst_subst is not None:
 					type_params = list(getattr(sig_local, "type_params", []) or [])
 					# Bind every instantiated type parameter, not just
-					# those that appear as require-clause subjects.  A
-					# type parameter can also appear on the trait side
-					# of `T is I` (as a bound-to-caller interface), and
-					# the solver needs its binding in `subst` to
-					# substitute the trait key correctly via
-					# `trait_key_from_expr(..., type_param_subst=subst)`.
+					# those that appear as require-clause subjects: a
+					# type parameter can also appear as a trait argument
+					# (`F is core.Fn1<A, R>`).
 					for idx, tp in enumerate(type_params):
 						if idx < len(inst_subst.args):
 							key = _normalize_type_key(type_key_from_typeid(ctx.type_table, inst_subst.args[idx]))

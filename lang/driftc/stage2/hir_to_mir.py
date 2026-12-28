@@ -11586,11 +11586,10 @@ class HIRToMIR:
 		# carries the concrete-T implementation (see `doc/history.md`
 		# 2026-04-18, fat `Arc<Interface>` 0.28.0/ABI 10).
 		#
-		# ARC_AS_INTERFACE is intentionally NOT redirected here —
-		# its runtime lowering ships in Stage 3.  Stage 2 only gates
-		# it at compile time via `require T is I`; positive calls
-		# would still hit the assert below (acceptable since no
-		# stdlib or test exercises a positive as_interface call).
+		# ARC_AS_INTERFACE is intentionally NOT redirected here — it has
+		# its own op (`_lower_arc_as_interface_op`).  The type checker
+		# records the INTRINSIC target only after validating that T
+		# implements I (`_check_arc_as_interface`).
 		if info.target.kind is CallTargetKind.INTRINSIC:
 			_arc_intrinsic = info.target.intrinsic
 			_ARC_HELPER_KINDS = (

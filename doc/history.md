@@ -91,6 +91,63 @@ One implementation, `TmpSession` in `lang/test_support/drift_tmp.py`; none
 of that code ships in the deployed toolchain.  Tests:
 `lang/test_support/tests/test_tmp_session_cleanup.py`.
 
+### `require` names traits only; `Arc.as_interface` validates "T implements I" itself
+
+**LANGUAGE_BUG: `require T is I` accepted an interface.**  The specification lets a clause
+name a trait and calls `T is Interface` invalid (§5.5, §5.6, §6.7).  The compiler proved such a
+clause from `implement I for T`, and the bound then did nothing: `x.speak()` or widening `x` to
+`&I` in the body failed later, at the use.
+
+- `require X is I` with an interface is rejected at the clause (`E-REQUIRE-NOT-A-TRAIT`), once,
+  whether or not the declaration is used: function, method, struct, trait and `implement`
+  header, inside `and` / `or` / `not`, through a type alias (generic ones included), and for an
+  interface from another module or package.  "`require T is Speaker`: 'Speaker' is an interface. `require` takes
+  traits; dynamic dispatch goes through `&Speaker` / `Arc<Speaker>` values (§6.7)".
+- A type parameter on the right of `is` (`fn f<T, I>(x: T) require T is I`) is rejected the same
+  way.  It stands for a type, never for a trait, and only an interface argument ever satisfied it.
+- A trait guard `if T is I` over an interface or a type parameter is rejected with the same code
+  (§5.7: a guard names traits).
+- The solver no longer proves interfaces: `TraitWorld.interfaces`,
+  `interface_impls_by_iface_target`, the linker and package-import code that filled them, and
+  the substitution of type parameters into the trait side of a clause are deleted.  The rule
+  that `core.CallbackN<..>` satisfies `core.FnN<..>` stays: there the bound is a trait and only
+  the subject is an interface value (`fn f<F>(cb: F) require F is core.Fn1<Int, Int>`).
+- `Arc<T>.as_interface<type I>()` has no `require` clause (§6.16.1 item 2, reworded).  The type
+  checker validates at each call that `T` implements `I`, from the implements relation that
+  interface coercions already use, and records the intrinsic call only then.  Otherwise:
+  "'Cat' does not implement interface 'Speaker' (required by `as_interface<type Speaker>()`)",
+  code `E_REQUIREMENT_NOT_SATISFIED` as before.  A target that is not an interface
+  is `E_AS_INTERFACE_TARGET`.  Accepted calls behave as before.
+- In a generic function the call is validated for each instantiation, so
+  `fn face<T, I>(a: &Arc<T>) nothrow -> Arc<I> { return a.as_interface<type I>(); }` needs no bound.
+- Three `as_interface` calls changed verdict.  Two crashed the compiler and are now rejected:
+  `as_interface<type Sink<String>>()` on a type that implements only `Sink<Int>`, and a view taken
+  of an `Arc<Speaker>` that is already a view, when `implement Listener for Speaker` exists (it has
+  no concrete payload type).  A target given by context
+  (`val s: Arc<Speaker> = a.as_interface();`) was refused and now works.
+- Fixed with it, both in a method's own `require` clause.  Its trait was not resolved through an
+  import alias (`import iface as i; ... fn m<U>(..) require U is i.Show` was refuted at every call).
+  And on a generic receiver the method's type parameter was proved as the receiver's type argument:
+  with `implement<T> Box<T> { fn m<U>(self: &Box<T>, x: &U) .. require U is Show }`,
+  `Box<Dog>.m(cat)` was accepted because `Dog` is `Show`, and `Box<Cat>.m(dog)` was refused.
+- Pinned by `lang/tests/driver/test_require_interface_impl.py` (every position, guards, rejected
+  and accepted `as_interface` calls, method clauses on generic receivers, compile-and-run,
+  interfaces from a package) and `lang/tests/traits/test_names_interface.py` (aliases).
+  `lang/tests/driver/test_method_type_param_require.py` pinned the type-parameter form as
+  accepted and now pins its rejection.
+
+**Migration.**  "`require T is I` with an interface is now an error; use a trait bound, or take
+`&I`."  Per site:
+- the body calls the interface's methods on the value: take `&I` (or `Arc<I>`) instead of a
+  generic `T`, or declare a `trait` with those methods, implement it and bound on that;
+- the clause only guarded an `as_interface` call: delete it, the call checks itself;
+- `require T is I` with `I` a type parameter: delete it; nothing can satisfy it;
+- a call newly refused with `E_REQUIREMENT_NOT_SATISFIED` on a generic receiver passed an argument
+  that does not implement the trait the method asks for: implement it, or drop the clause.
+
+The only in-tree clause over an interface was `as_interface`'s own.  Rebuild packages with 0.40.0.
+No runtime boundary changed, so `DRIFT_RT_ABI_VERSION` stays 23.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

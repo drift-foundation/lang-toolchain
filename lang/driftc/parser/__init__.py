@@ -10,7 +10,7 @@ from pathlib import Path
 from dataclasses import replace
 import hashlib
 import os
-from typing import Callable, Dict, Tuple, Optional, List, TYPE_CHECKING
+from typing import Callable, Dict, Iterable, Tuple, Optional, List, TYPE_CHECKING
 
 from lark.exceptions import UnexpectedInput
 
@@ -2368,6 +2368,7 @@ def parse_drift_files_to_hir(
 		diagnostics=diagnostics,
 		package_id=package_id,
 	)
+	_reject_non_trait_requires(prog, module_id=module_id, type_table=table, diagnostics=diags)
 	requires_by_fn, requires_by_struct = _collect_requires_for_module(table, module_id)
 	origins = {fn_id: path for fn_id in func_hirs.keys()}
 	module = ModuleLowered(
@@ -4063,7 +4064,10 @@ def parse_drift_workspace_to_hir(
 			if isinstance(st, parser_ast.ExprStmt):
 				_resolve_types_in_expr(st.value)
 			if isinstance(st, parser_ast.IfStmt):
-				_resolve_types_in_expr(st.condition)
+				if isinstance(st.condition, parser_ast.TraitExpr):
+					_resolve_trait_expr_in_file(path, file_aliases, st.condition)
+				else:
+					_resolve_types_in_expr(st.condition)
 				_resolve_types_in_block(path, file_aliases, st.then_block)
 				if st.else_block is not None:
 					_resolve_types_in_block(path, file_aliases, st.else_block)
@@ -4195,6 +4199,7 @@ def parse_drift_workspace_to_hir(
 					for p in getattr(mfn, "params", []) or []:
 						_resolve_type_expr_in_file(path, file_aliases, p.type_expr)
 					_resolve_type_expr_in_file(path, file_aliases, getattr(mfn, "return_type", None))
+					_resolve_trait_expr_in_file(path, file_aliases, getattr(mfn, "require", None).expr if getattr(mfn, "require", None) is not None else None)
 					_resolve_types_in_block(path, file_aliases, mfn.body)
 			for s in getattr(prog, "structs", []) or []:
 				_resolve_trait_expr_in_file(path, file_aliases, getattr(s, "require", None).expr if getattr(s, "require", None) is not None else None)
@@ -4664,6 +4669,9 @@ def parse_drift_workspace_to_hir(
 			updated_sig = replace(sig, name=display_name, is_exported_entrypoint=is_exported)
 			all_sigs[fn_id] = updated_sig
 			module_sigs[fn_id] = updated_sig
+
+	for mid, prog in merged_programs.items():
+		_reject_non_trait_requires(prog, module_id=mid, type_table=shared_type_table, diagnostics=diagnostics)
 
 	# Attach impl metadata after lowering so downstream phases can build
 	# the global impl index without rescanning signatures.
@@ -5397,6 +5405,58 @@ def parse_drift_workspace_to_hir(
 	shared_type_table.set_source_manager(source_manager)
 	_set_active_source_manager(prev_source_manager)
 	return modules, shared_type_table, exc_catalog, module_exports, deps, diagnostics
+
+
+def _reject_non_trait_requires(
+	prog: parser_ast.Program,
+	*,
+	module_id: str,
+	type_table: TypeTable,
+	diagnostics: list[Diagnostic],
+) -> None:
+	"""
+	`require` names traits only: reject a clause whose right-hand side is an
+	interface, or a type parameter (which stands for a type, never a trait).
+
+	Runs once every module is lowered, so that `type_table` holds the interfaces
+	and type aliases (private ones included) of all of them; those of packages
+	are linked into it before any source is parsed.  Walks the parsed
+	declarations, so every position is covered exactly once, whether or not
+	anything instantiates or calls the declaration: function, method, struct,
+	trait and `implement` header.
+	"""
+	from lang.driftc.traits.world import REQUIRE_NOT_A_TRAIT_CODE, collect_trait_is, names_interface, names_type_param, not_a_trait_message, trait_key_from_expr, unknown_trait_message
+
+	local_aliases = {a.name for a in getattr(prog, "type_aliases", []) or []}
+
+	def _check(clause: parser_ast.RequireClause | None, type_params: Iterable[str]) -> None:
+		if clause is None:
+			return
+		params = set(type_params)
+		for atom in collect_trait_is(clause.expr):
+			te = atom.trait
+			if names_type_param(te, params):
+				kind = "a type parameter"
+			elif names_interface(te, type_table, default_module=module_id):
+				kind = "an interface"
+			else:
+				if getattr(te, "module_id", None) in (None, module_id) and getattr(te, "module_alias", None) is None and te.name in local_aliases:
+					key = trait_key_from_expr(te, default_module=module_id, default_package=type_table.package_id, module_packages=type_table.module_packages)
+					diagnostics.append(_p_diag(message=unknown_trait_message(key), severity="error", span=Span.from_loc(getattr(atom, "loc", None))))
+				continue
+			diagnostics.append(_p_diag(message=not_a_trait_message("require", atom, kind), code=REQUIRE_NOT_A_TRAIT_CODE, severity="error", span=Span.from_loc(getattr(atom, "loc", None))))
+
+	for fn in getattr(prog, "functions", []) or []:
+		_check(getattr(fn, "require", None), getattr(fn, "type_params", []) or [])
+	for s in getattr(prog, "structs", []) or []:
+		_check(getattr(s, "require", None), getattr(s, "type_params", []) or [])
+	for tr in getattr(prog, "traits", []) or []:
+		_check(getattr(tr, "require", None), getattr(tr, "type_params", []) or [])
+	for impl in getattr(prog, "implements", []) or []:
+		impl_params = list(getattr(impl, "type_params", []) or [])
+		_check(getattr(impl, "require", None), impl_params)
+		for fn in getattr(impl, "methods", []) or []:
+			_check(getattr(fn, "require", None), impl_params + list(getattr(fn, "type_params", []) or []))
 
 
 def _lower_parsed_program_to_hir(
@@ -6732,6 +6792,7 @@ def parse_drift_to_hir(
 		package_id=package_id,
 	)
 	module_id = getattr(prog, "module", None) or "main"
+	_reject_non_trait_requires(prog, module_id=module_id, type_table=table, diagnostics=diags)
 	requires_by_fn, requires_by_struct = _collect_requires_for_module(table, module_id)
 	module = ModuleLowered(
 		module_id=module_id,

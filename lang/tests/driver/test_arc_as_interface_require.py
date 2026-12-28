@@ -1,14 +1,9 @@
 # vim: set noexpandtab: -*- indent-tabs-mode: t -*-
 """
-Stage 1 regression: `Arc<T>.as_interface<I>()` is declared as an
-`@intrinsic` method with `require T is I`.  In Stage 1 its lowering
-is not yet implemented — the purpose of this test is to pin the
-compile-time soundness gate so Stage 3 can safely add the runtime
-without losing the negative-case diagnostic.
-
-Positive calls intentionally omitted at this stage: they would
-typecheck and then fail at MIR/LLVM lowering with an unhelpful
-"missing intrinsic lowering" message.  Those land in Stage 3.
+`Arc<T>.as_interface<I>()` is an `@intrinsic` method without a `require`
+clause: the compiler validates "T implements I" itself at each call
+(spec §6.16.1 item 2).  This pins the negative case.  The full set of
+rejected and accepted calls is in `test_require_interface_impl.py`.
 
 See `doc/history.md` 2026-04-18 (fat `Arc<Interface>` 0.28.0,
 ABI 10) for the full cutover context.
@@ -80,17 +75,12 @@ def test_arc_as_interface_rejects_unimplemented_interface(
 	tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
 	"""Compile-time gate: `arc.as_interface<type I>()` on an `Arc<T>`
-	where T does not implement I must be rejected via the standard
-	`require T is I` diagnostic path (`E_REQUIREMENT_NOT_SATISFIED`),
-	not as 'unknown method' or 'missing intrinsic' or any other
-	shape.  This pins the soundness gate regardless of whether the
-	runtime lowering is implemented yet.
+	where T does not implement I must be rejected with
+	`E_REQUIREMENT_NOT_SATISFIED`, not as 'unknown method' or 'missing
+	intrinsic' or any other shape.
 
-	The diagnostic must name the substituted target interface
-	(Speaker), not the declaration-local method-type-param `I` — the
-	method-level substitution fix makes the require solver see
-	Speaker at the call site.  If the message still says `...I`
-	somewhere, method-level substitution regressed.
+	The diagnostic must name the target interface of the call
+	(Speaker), not the declaration-local method-type-param `I`.
 	"""
 	rc, payload = _run_driftc_json(tmp_path, _NEGATIVE_AS_INTERFACE_UNSATISFIED, capsys)
 	diagnostics = payload.get("diagnostics", [])

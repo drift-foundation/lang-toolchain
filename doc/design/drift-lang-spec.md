@@ -2059,12 +2059,11 @@ value and not a second owned control block.
    `implement Ij for T` blocks. Interface implementations do not conflict
    unless method signatures do.
 
-2. **Conversion is permitted iff `T` implements `I`.** The expression
-   `a.as_interface<type I>()` (where `a: Arc<T>`) is well-formed if and
-   only if `T` implements `I`. The compiler enforces this through the
-   `require T is I` clause on the method; a call where `T` does not
-   implement `I` is rejected at compile time with a `require`-unsatisfied
-   diagnostic. There is no runtime fallback.
+2. **Conversion is permitted iff `T` implements `I`.** The expression `a.as_interface<type I>()` (where
+   `a: Arc<T>`) is well-formed if and only if `T` implements `I`. The compiler validates this at compile time
+   for each call of the intrinsic; a call where `T` does not implement `I` is rejected with a diagnostic naming
+   `T` and `I`. There is no runtime fallback. `as_interface` has no `require` clause: `require` names traits
+   only (§6.7).
 
 3. **No payload copy or move.** The concrete payload is not copied, moved,
    or reconstructed by the conversion. The `Arc<Interface>` view reads and

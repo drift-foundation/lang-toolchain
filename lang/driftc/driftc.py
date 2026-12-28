@@ -11948,50 +11948,6 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 				world.impls_by_trait.setdefault(trait_key, []).append(impl_id)
 				world.impls_by_target_head.setdefault(head_key, []).append(impl_id)
 				world.impls_by_trait_target.setdefault((trait_key, head_key), []).append(impl_id)
-				# If `trait_key` names a real INTERFACE type (verified
-				# against the consumer's type table, not just inferred
-				# from absence of trait metadata), ALSO register the
-				# impl in the interface-impl index so `require T is I`
-				# queries in generic code (e.g.
-				# `Arc<T>.as_interface<I>()`'s clause) can prove it
-				# across the package boundary.  Without this,
-				# `merge_trait_worlds`'s post-merge reclassification
-				# misses external interface impls because
-				# `world.interfaces` is empty for packages.
-				#
-				# Gate: confirm via `type_table.get_nominal(INTERFACE,
-				# module, name)` — the type table registers interface
-				# nominals as `TypeKind.INTERFACE`.  A bare
-				# `trait_key in external_missing_traits` check would
-				# also fire for *actually-missing* traits (e.g. a
-				# genuine package-metadata gap), silently re-routing
-				# them through the interface solver and masking the
-				# underlying metadata bug.
-				_is_iface = type_table.get_nominal(
-					kind=TypeKind.INTERFACE,
-					module_id=trait_key.module,
-					name=trait_key.name,
-				) is not None
-				if _is_iface:
-					from lang.driftc.traits.world import InterfaceDef as _InterfaceDef, InterfaceImplRef as _InterfaceImplRef
-					if trait_key not in world.interfaces:
-						world.interfaces[trait_key] = _InterfaceDef(
-							key=trait_key,
-							name=trait_key.name,
-							loc=getattr(impl, "loc", None),
-						)
-					world.interface_impls_by_iface_target.setdefault(
-						(trait_key, head_key), []
-					).append(
-						_InterfaceImplRef(
-							iface=trait_key,
-							target=target_key,
-							target_head=head_key,
-							type_params=tuple(getattr(impl, "impl_type_params", []) or ()),
-							require_expr=getattr(impl, "require_expr", None),
-							loc=getattr(impl, "loc", None),
-						)
-					)
 			for fn_id, fn_key in external_template_keys_by_fn_id.items():
 				req_expr = external_template_requires_by_key.get(fn_key)
 				if req_expr is None:

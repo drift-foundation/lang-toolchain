@@ -312,7 +312,7 @@ implement<T> Arc<T> {
 	/// atomically increments the strong count and returns a fat
 	/// handle carrying the `T`-as-`I` vtable over the same `ArcBox`.
 	///
-	/// Permitted only when `T` implements `I` (enforced via the
-	/// `require T is I` clause).
-	@intrinsic pub fn as_interface<I>(self: &Arc<T>) nothrow -> Arc<I> require T is I;
+	/// Permitted only when `T` implements `I`: the compiler validates
+	/// this at each call and rejects the call otherwise.
+	@intrinsic pub fn as_interface<I>(self: &Arc<T>) nothrow -> Arc<I>;
 }
