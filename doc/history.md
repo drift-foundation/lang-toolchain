@@ -580,6 +580,50 @@ value, not a second one".  No compiler change in 0.41.0; no migration.
 - Pinned by the e2e case `immediate_lambda_borrowed_condition_and_field`: a captured `Bool` in every condition
   position, also when the body changes it, and field reads through `captures(&t)` and `captures(&mut t)`.
 
+### A generic function's escaping callback is checked in every instance
+
+**Compiler bug (dangling reference).**  A boxed callback that leaves its
+function may not capture a reference, or a value that holds one
+(`E_ESCAPE_REF_CAPTURE`).  The check ran on functions as written only.  In
+
+```drift
+fn keep<T>(x: T) nothrow -> core.Callback0<Int> {
+	return core.callback0(| | captures(move x) nothrow => { return 42; });
+}
+```
+
+the type of `x` is not known there, so `keep<type &Handle>(&h)` compiled and
+returned a callback holding a pointer into a dead frame.  Now the check also
+runs on the body of every instance, with the same exemptions as in plain code:
+a callback that is only called where it was made, or passed to a parameter
+that does not keep it, may still capture a reference.  That parameter may
+belong to a generic function of a package: whether it keeps the callback is
+then proven on the instance that is called.
+
+The error is at the capture inside the generic function, which may be in a
+package.  A note for each call that led to the instance follows it:
+
+```
+klib.drift:6:95: error: boxed callback captures a reference value and escapes its defining scope; ... [E_ESCAPE_REF_CAPTURE]
+main.drift:5:101: note: 'keep' is instantiated here with <Ref<Handle>>
+```
+
+Instances are made by a full build (`-o`, `--emit-ir` or `--emit-package`)
+only.  A check-only run of `driftc` still reports none of the errors that
+depend on a type argument.
+
+Migration: a call rejected now let a callback carry a reference out of the
+function that made it, which plain code could not do.  Give the generic
+function an owned value (or an `Arc`), or pass the reference when the callback
+is called.
+
+Known limit, unchanged: outside the body of an instance, a callback that
+captures a reference is still rejected when it is passed to a generic function
+of a package, even if that function does not keep it.  This concerns plain
+code and callbacks made inside another lambda.
+
+Tests: `lang/tests/driver/test_generic_capture_escape.py`.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

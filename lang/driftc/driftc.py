@@ -201,7 +201,7 @@ from lang.driftc.parser import parse_drift_to_hir, parse_drift_files_to_hir, par
 from lang.driftc.module_lowered import flatten_modules
 from lang.driftc.type_resolver import resolve_program_signatures
 from lang.driftc.core.type_resolve_common import resolve_opaque_type
-from lang.driftc.type_checker import TypeChecker, ThunkKind
+from lang.driftc.type_checker import TypeChecker, TypedFn, ThunkKind
 from lang.driftc.method_registry import CallableRegistry, CallableSignature, CallableTemplateSignature, Visibility, SelfMode
 from lang.driftc.impl_index import GlobalImplIndex, ImplMeta, find_impl_method_conflicts, find_param_mode_overload_conflicts
 from lang.driftc.trait_index import GlobalTraitImplIndex, GlobalTraitIndex, validate_trait_scopes
@@ -4827,6 +4827,9 @@ def compile_stubbed_funcs(
 
 		inst_cache: dict[InstantiationKey, InstantiationHandle] = {}
 		inst_queue: deque[InstantiationHandle] = deque()
+		pending_capture_checks: list[TypedFn] = []
+		# First place that asked for each instance: (instance, caller, callsite id or None, node id or None). Diagnostics only.
+		inst_requested_by: dict[FunctionId, tuple[InstantiationHandle, FunctionId, int | None, int | None]] = {}
 
 		def _request_instantiation(template_key: FunctionKey, type_args: tuple[TypeId, ...]) -> InstantiationHandle:
 			key = _inst_key(template_key, tuple(type_args))
@@ -5079,8 +5082,9 @@ def compile_stubbed_funcs(
 						if isinstance(csid, int):
 							arc_helper_inst_fn_by_callsite[(caller_fn_id, csid)] = _helper_handle.fn_id
 					continue
-				_request_instantiation(template_key, type_args)
-			for inst in list(inst_map_by_node.values()):
+				_inst_handle = _request_instantiation(template_key, type_args)
+				inst_requested_by.setdefault(_inst_handle.fn_id, (_inst_handle, caller_fn_id, csid, None))
+			for node_id, inst in list(inst_map_by_node.items()):
 				type_args = tuple(getattr(inst, "type_args", ()) or ())
 				if not type_args:
 					continue
@@ -5099,7 +5103,8 @@ def compile_stubbed_funcs(
 							continue
 						_request_instantiation(_helper_key, type_args)
 					continue
-				_request_instantiation(template_key, type_args)
+				_inst_handle = _request_instantiation(template_key, type_args)
+				inst_requested_by.setdefault(_inst_handle.fn_id, (_inst_handle, caller_fn_id, None, node_id))
 
 		for _fn_id, typed_fn in sorted(typed_fns_by_id.items(), key=lambda kv: function_symbol(kv[0])):
 			_queue_instantiations(_fn_id, typed_fn)
@@ -5344,6 +5349,8 @@ def compile_stubbed_funcs(
 							type_diags.append(diag)
 							existing.add(key)
 				typed_fns_by_id[inst_fn_id] = inst_result.typed_fn
+				if not _has_error(inst_result.diagnostics):
+					pending_capture_checks.append(inst_result.typed_fn)
 				_queue_instantiations(inst_fn_id, inst_result.typed_fn)
 				handle.status = "emitted"
 
@@ -6032,6 +6039,107 @@ def compile_stubbed_funcs(
 		if borrow_diags:
 			_assert_all_phased(borrow_diags, context="borrowcheck")
 			checked.diagnostics.extend(borrow_diags)
+
+	def _prove_instance_params() -> tuple[dict[FunctionId, FnSignature], dict[FunctionId, dict[int, object]]]:
+		"""Prove on the instances which callable parameters they do not keep.
+
+		A template from a package has no typed body of its own, so the analysis of the source bodies has no proof for it;
+		each of its instances has one. Returns the signatures with the levels known so far plus those of every instance,
+		and for each instance its call resolutions with a call to a template redirected to the instance it calls. The
+		SemanticWorld is only read: the analysis would drop the levels of all other functions there."""
+		from lang.driftc.borrow_checker import EscapeLevel
+		sigs = dict(_nonretaining_sigs if _nonretaining_sigs is not None else signatures_by_id)
+		if semantic_world is not None:
+			sigs = {fid: replace(sig, param_escape_level=semantic_world.get_signature_annotation(fid, "param_escape_level")) for fid, sig in sigs.items()}
+		instances = {handle.fn_id: typed_fns_by_id[handle.fn_id] for handle in inst_cache.values() if handle.status == "emitted" and handle.fn_id in typed_fns_by_id}
+		resolutions_by_fn: dict[FunctionId, dict[int, object]] = {}
+		for inst_id, typed_fn in instances.items():
+			resolutions = dict(typed_fn.call_resolutions)
+			for node_id, node in _collect_call_nodes_by_id(typed_fn.body).items():
+				res = resolutions.get(node_id)
+				decl = res.decl if isinstance(res, MethodResolution) else res
+				callee_id = getattr(decl, "fn_id", None)
+				inst = typed_fn.instantiations_by_callsite_id.get(getattr(node, "callsite_id", None)) or typed_fn.instantiations_by_node_id.get(node_id)
+				if callee_id is None or inst is None or not inst.type_args or function_keys_by_fn_id.get(callee_id) != inst.target_key:
+					continue
+				if any(lvl in (EscapeLevel.THREAD, EscapeLevel.STATIC) for lvl in getattr(sigs.get(callee_id), "param_escape_level", None) or ()):
+					continue  # an explicit annotation says it keeps the callback
+				handle = inst_cache.get(_inst_key(inst.target_key, tuple(inst.type_args)))
+				if handle is None or handle.fn_id not in instances:
+					continue
+				decl = replace(decl, fn_id=handle.fn_id)
+				resolutions[node_id] = replace(res, decl=decl) if isinstance(res, MethodResolution) else decl
+			resolutions_by_fn[inst_id] = resolutions
+		views = {inst_id: replace(typed_fn, call_resolutions=resolutions_by_fn[inst_id]) for inst_id, typed_fn in instances.items()}
+		return analyze_non_retaining_params(views, sigs, type_table=shared_type_table), resolutions_by_fn
+
+	def _instantiation_notes(fn_id: FunctionId) -> list[Diagnostic]:
+		"""Notes leading from an instance to the source call that asked for it, through any generic callers."""
+		from lang.driftc.stage1.node_ids import iter_hir_walk
+		notes: list[Diagnostic] = []
+		seen: set[FunctionId] = set()
+		while fn_id in inst_requested_by and fn_id not in seen:
+			seen.add(fn_id)
+			handle, caller_id, csid, node_id = inst_requested_by[fn_id]
+			caller = typed_fns_by_id.get(caller_id)
+			site = None
+			for node in iter_hir_walk(caller.body) if caller is not None else ():
+				if (csid is not None and getattr(node, "callsite_id", None) == csid) or (node_id is not None and getattr(node, "node_id", None) == node_id):
+					# A call through a module alias has no location of its own; its parts do.
+					site = next((span for part in iter_hir_walk(node) if (span := Span.from_loc(getattr(part, "loc", None))).line is not None), None)
+					break
+			where = "here"
+			if site is None:
+				# A function reference has no location of its own: name the function that holds it.
+				where = "in this function"
+				site = Span.from_loc(getattr(signatures_by_id.get(caller_id), "loc", None))
+			args = ", ".join(type_checker._pretty_type_name(t, current_module=caller_id.module) for t in handle.type_args)
+			notes.append(Diagnostic(message=f"'{handle.template_key.name}' is instantiated {where} with <{args}>", severity="note", phase="typecheck", span=site))
+			fn_id = caller_id
+		return notes
+
+	def _validate_instance_captures(diags: list[Diagnostic]) -> None:
+		"""Check the captures of boxed callbacks in the instances type-checked since the last call.
+
+		A captured `T` can first become a reference in an instance: in the template the check has no answer for it. The
+		check runs on the instance's body, with the same non-retaining proofs as a source body. Only if that rejects are
+		the parameters of the instances proven too, and the instance checked again with those proofs: they are complete
+		where a helper is a template from a package. An error in one template is reported once, followed by the notes of
+		every instance that has it."""
+		found: dict[tuple, list[Diagnostic]] = {}
+		proofs: tuple[dict[FunctionId, FnSignature], dict[FunctionId, dict[int, object]]] | None = None
+		for instance in pending_capture_checks:
+			res = validate_lambdas_non_retaining(
+				instance.body,
+				signatures_by_id=_nonretaining_sigs if _nonretaining_sigs is not None else signatures_by_id,
+				call_resolutions=instance.call_resolutions,
+				binding_types=instance.binding_types,
+				type_table=shared_type_table,
+				semantic_world=semantic_world,
+			)
+			if res.diagnostics:
+				if proofs is None:
+					proofs = _prove_instance_params()
+				res = validate_lambdas_non_retaining(
+					instance.body,
+					signatures_by_id=proofs[0],
+					call_resolutions=proofs[1][instance.fn_id],
+					binding_types=instance.binding_types,
+					type_table=shared_type_table,
+				)
+			reported: set[tuple] = set()
+			for diag in res.diagnostics:
+				key = (diag.severity, diag.code, diag.message, diag.span.file, diag.span.line, diag.span.column)
+				group = found.setdefault(key, [diag])
+				if key not in reported:
+					reported.add(key)
+					group.extend(_instantiation_notes(instance.fn_id))
+		pending_capture_checks.clear()
+		for group in found.values():
+			diags.extend(group)
+
+	if not _has_error(checked.diagnostics):
+		_validate_instance_captures(checked.diagnostics)
 	if any(d.severity == "error" for d in checked.diagnostics):
 		if return_checked:
 			if return_ssa:
@@ -7728,6 +7836,10 @@ def compile_stubbed_funcs(
 	_pre_lambda_drain_fids = set(mir_funcs_by_id.keys())
 	_drain_instantiations()
 	def _synthesize_late_drained_fns() -> None:
+		# Lambda bodies can request fresh instances after the main check.
+		_validate_instance_captures(type_diags)
+		if _has_error(type_diags[type_diag_len:]):
+			return
 		# Callable because the captureless-lambda drain below re-runs it:
 		# specs type-checked during that drain queue instantiations whose
 		# wrappers/fn_infos need the same synthesis.  Idempotent — every
