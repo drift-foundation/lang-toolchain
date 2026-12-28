@@ -1,0 +1,4 @@
+module main;
+import std.core as core;
+fn words(a: String) nothrow -> Array<String> { var xs: Array<String> = []; xs.push(a + "1"); xs.push(a + "2"); return move xs; }
+pub fn main() nothrow -> Int { val n = words("a").len; return n - 2; }

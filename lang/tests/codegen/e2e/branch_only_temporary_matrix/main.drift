@@ -1,0 +1,139 @@
+// A temporary made in one branch of an expression only is released once on every way out of the scope around the expression.
+// Temporary x position; the runner counts allocations, since most of these temporaries have no destructor to watch.
+// Each cell runs with both conditions, to the end of the function (out 0), to an early return (1) and to a throw (2).
+// The exit code is the number of the first cell with a wrong value.
+module main;
+import std.core as core;
+import std.concurrent as conc;
+
+struct Res { n: Int, name: String }
+implement core.Destructible for Res { pub fn destroy(self: Res) nothrow -> Void { return; } }
+struct Tag { pub text: String }
+implement core.Copy for Tag {}
+struct Holder { pub tag: Tag, other: String }
+pub error Failed { note: String }
+
+fn str(n: Int) nothrow -> String { return f"s{n}!"; }
+fn res(n: Int) nothrow -> Res { return Res(n = 3, name = str(n)); }
+fn holder(n: Int) nothrow -> Holder { return Holder(tag = Tag(text = str(n)), other = str(n)); }
+fn words(n: Int) nothrow -> Array<String> { var xs: Array<String> = []; xs.push(str(n)); return move xs; }
+fn opt(n: Int) nothrow -> Optional<String> { return Optional::Some(str(n)); }
+fn opt_len(o: &Optional<String>) nothrow -> Int { return match o { Some(s) => { s.byte_length() }, None => { 0 } }; }
+fn text_len(t: Tag) nothrow -> Int { return t.text.byte_length(); }
+fn some(v: Int) -> Int { if v < 0 { throw Failed(note = str(1)); } return v; }
+
+fn string_then(k: Bool, out: Int) -> Int { val g = k ? str(1).byte_length() : 0; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn string_else(k: Bool, out: Int) -> Int { val g = k ? 0 : str(1).byte_length(); if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn string_nested(k: Bool, out: Int) -> Int { val g = k ? (some(0) == 0 ? str(1).byte_length() : 1) : 0; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn string_and(k: Bool, out: Int) -> Int { val g = (k and str(1).byte_length() == 3) ? 1 : 0; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn string_or(k: Bool, out: Int) -> Int { val g = (k or str(1).byte_length() == 3) ? 1 : 0; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn string_attempt_after_throw(k: Bool, out: Int) -> Int { val g = try some(k ? 0 - 1 : 0) + str(1).byte_length() catch { 7 }; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn string_attempt_before_throw(k: Bool, out: Int) -> Int { val g = try str(1).byte_length() + some(k ? 0 - 1 : 0) catch { 7 }; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn string_catch(k: Bool, out: Int) -> Int { val g = try some(k ? 0 - 1 : 0) catch { str(1).byte_length() }; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+
+fn destructible_field_then(k: Bool, out: Int) -> Int { val g = k ? res(1).n : 0; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn destructible_field_else(k: Bool, out: Int) -> Int { val g = k ? 0 : res(1).n; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn destructible_field_nested(k: Bool, out: Int) -> Int { val g = k ? (some(0) == 0 ? res(1).n : 1) : 0; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn destructible_field_and(k: Bool, out: Int) -> Int { val g = (k and res(1).n == 3) ? 1 : 0; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn destructible_field_or(k: Bool, out: Int) -> Int { val g = (k or res(1).n == 3) ? 1 : 0; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn destructible_field_attempt_after_throw(k: Bool, out: Int) -> Int { val g = try some(k ? 0 - 1 : 0) + res(1).n catch { 7 }; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn destructible_field_attempt_before_throw(k: Bool, out: Int) -> Int { val g = try res(1).n + some(k ? 0 - 1 : 0) catch { 7 }; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn destructible_field_catch(k: Bool, out: Int) -> Int { val g = try some(k ? 0 - 1 : 0) catch { res(1).n }; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+
+fn copy_field_of_struct_then(k: Bool, out: Int) -> Int { val g = k ? text_len(holder(1).tag) : 0; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn copy_field_of_struct_else(k: Bool, out: Int) -> Int { val g = k ? 0 : text_len(holder(1).tag); if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn copy_field_of_struct_nested(k: Bool, out: Int) -> Int { val g = k ? (some(0) == 0 ? text_len(holder(1).tag) : 1) : 0; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn copy_field_of_struct_and(k: Bool, out: Int) -> Int { val g = (k and text_len(holder(1).tag) == 3) ? 1 : 0; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn copy_field_of_struct_or(k: Bool, out: Int) -> Int { val g = (k or text_len(holder(1).tag) == 3) ? 1 : 0; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn copy_field_of_struct_attempt_after_throw(k: Bool, out: Int) -> Int { val g = try some(k ? 0 - 1 : 0) + text_len(holder(1).tag) catch { 7 }; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn copy_field_of_struct_attempt_before_throw(k: Bool, out: Int) -> Int { val g = try text_len(holder(1).tag) + some(k ? 0 - 1 : 0) catch { 7 }; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn copy_field_of_struct_catch(k: Bool, out: Int) -> Int { val g = try some(k ? 0 - 1 : 0) catch { text_len(holder(1).tag) }; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+
+fn arc_then(k: Bool, out: Int) -> Int { val g = k ? conc.arc(res(1)).get().n : 0; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn arc_else(k: Bool, out: Int) -> Int { val g = k ? 0 : conc.arc(res(1)).get().n; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn arc_nested(k: Bool, out: Int) -> Int { val g = k ? (some(0) == 0 ? conc.arc(res(1)).get().n : 1) : 0; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn arc_and(k: Bool, out: Int) -> Int { val g = (k and conc.arc(res(1)).get().n == 3) ? 1 : 0; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn arc_or(k: Bool, out: Int) -> Int { val g = (k or conc.arc(res(1)).get().n == 3) ? 1 : 0; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn arc_attempt_after_throw(k: Bool, out: Int) -> Int { val g = try some(k ? 0 - 1 : 0) + conc.arc(res(1)).get().n catch { 7 }; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn arc_attempt_before_throw(k: Bool, out: Int) -> Int { val g = try conc.arc(res(1)).get().n + some(k ? 0 - 1 : 0) catch { 7 }; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn arc_catch(k: Bool, out: Int) -> Int { val g = try some(k ? 0 - 1 : 0) catch { conc.arc(res(1)).get().n }; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+
+fn array_element_then(k: Bool, out: Int) -> Int { val g = k ? words(1)[0].byte_length() : 0; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn array_element_else(k: Bool, out: Int) -> Int { val g = k ? 0 : words(1)[0].byte_length(); if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn array_element_nested(k: Bool, out: Int) -> Int { val g = k ? (some(0) == 0 ? words(1)[0].byte_length() : 1) : 0; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn array_element_and(k: Bool, out: Int) -> Int { val g = (k and words(1)[0].byte_length() == 3) ? 1 : 0; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn array_element_or(k: Bool, out: Int) -> Int { val g = (k or words(1)[0].byte_length() == 3) ? 1 : 0; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn array_element_attempt_after_throw(k: Bool, out: Int) -> Int { val g = try some(k ? 0 - 1 : 0) + words(1)[0].byte_length() catch { 7 }; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn array_element_attempt_before_throw(k: Bool, out: Int) -> Int { val g = try words(1)[0].byte_length() + some(k ? 0 - 1 : 0) catch { 7 }; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn array_element_catch(k: Bool, out: Int) -> Int { val g = try some(k ? 0 - 1 : 0) catch { words(1)[0].byte_length() }; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+
+fn variant_then(k: Bool, out: Int) -> Int { val g = k ? opt_len(opt(1)) : 0; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn variant_else(k: Bool, out: Int) -> Int { val g = k ? 0 : opt_len(opt(1)); if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn variant_nested(k: Bool, out: Int) -> Int { val g = k ? (some(0) == 0 ? opt_len(opt(1)) : 1) : 0; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn variant_and(k: Bool, out: Int) -> Int { val g = (k and opt_len(opt(1)) == 3) ? 1 : 0; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn variant_or(k: Bool, out: Int) -> Int { val g = (k or opt_len(opt(1)) == 3) ? 1 : 0; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn variant_attempt_after_throw(k: Bool, out: Int) -> Int { val g = try some(k ? 0 - 1 : 0) + opt_len(opt(1)) catch { 7 }; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn variant_attempt_before_throw(k: Bool, out: Int) -> Int { val g = try opt_len(opt(1)) + some(k ? 0 - 1 : 0) catch { 7 }; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+fn variant_catch(k: Bool, out: Int) -> Int { val g = try some(k ? 0 - 1 : 0) catch { opt_len(opt(1)) }; if out == 1 { return g; } return some(out == 2 ? 0 - 1 : g); }
+
+fn cells(k: Bool, out: Int) nothrow -> Int {
+	if (try string_then(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 3 : 0)) { return 1; }
+	if (try string_else(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 0 : 3)) { return 2; }
+	if (try string_nested(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 3 : 0)) { return 3; }
+	if (try string_and(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 1 : 0)) { return 4; }
+	if (try string_or(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 1 : 1)) { return 5; }
+	if (try string_attempt_after_throw(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 7 : 3)) { return 6; }
+	if (try string_attempt_before_throw(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 7 : 3)) { return 7; }
+	if (try string_catch(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 3 : 0)) { return 8; }
+	if (try destructible_field_then(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 3 : 0)) { return 9; }
+	if (try destructible_field_else(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 0 : 3)) { return 10; }
+	if (try destructible_field_nested(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 3 : 0)) { return 11; }
+	if (try destructible_field_and(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 1 : 0)) { return 12; }
+	if (try destructible_field_or(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 1 : 1)) { return 13; }
+	if (try destructible_field_attempt_after_throw(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 7 : 3)) { return 14; }
+	if (try destructible_field_attempt_before_throw(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 7 : 3)) { return 15; }
+	if (try destructible_field_catch(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 3 : 0)) { return 16; }
+	if (try copy_field_of_struct_then(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 3 : 0)) { return 17; }
+	if (try copy_field_of_struct_else(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 0 : 3)) { return 18; }
+	if (try copy_field_of_struct_nested(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 3 : 0)) { return 19; }
+	if (try copy_field_of_struct_and(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 1 : 0)) { return 20; }
+	if (try copy_field_of_struct_or(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 1 : 1)) { return 21; }
+	if (try copy_field_of_struct_attempt_after_throw(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 7 : 3)) { return 22; }
+	if (try copy_field_of_struct_attempt_before_throw(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 7 : 3)) { return 23; }
+	if (try copy_field_of_struct_catch(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 3 : 0)) { return 24; }
+	if (try arc_then(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 3 : 0)) { return 25; }
+	if (try arc_else(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 0 : 3)) { return 26; }
+	if (try arc_nested(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 3 : 0)) { return 27; }
+	if (try arc_and(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 1 : 0)) { return 28; }
+	if (try arc_or(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 1 : 1)) { return 29; }
+	if (try arc_attempt_after_throw(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 7 : 3)) { return 30; }
+	if (try arc_attempt_before_throw(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 7 : 3)) { return 31; }
+	if (try arc_catch(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 3 : 0)) { return 32; }
+	if (try array_element_then(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 3 : 0)) { return 33; }
+	if (try array_element_else(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 0 : 3)) { return 34; }
+	if (try array_element_nested(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 3 : 0)) { return 35; }
+	if (try array_element_and(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 1 : 0)) { return 36; }
+	if (try array_element_or(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 1 : 1)) { return 37; }
+	if (try array_element_attempt_after_throw(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 7 : 3)) { return 38; }
+	if (try array_element_attempt_before_throw(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 7 : 3)) { return 39; }
+	if (try array_element_catch(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 3 : 0)) { return 40; }
+	if (try variant_then(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 3 : 0)) { return 41; }
+	if (try variant_else(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 0 : 3)) { return 42; }
+	if (try variant_nested(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 3 : 0)) { return 43; }
+	if (try variant_and(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 1 : 0)) { return 44; }
+	if (try variant_or(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 1 : 1)) { return 45; }
+	if (try variant_attempt_after_throw(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 7 : 3)) { return 46; }
+	if (try variant_attempt_before_throw(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 7 : 3)) { return 47; }
+	if (try variant_catch(k, out) catch { 9 }) != (out == 2 ? 9 : (k ? 3 : 0)) { return 48; }
+	return 0;
+}
+
+pub fn main() nothrow -> Int {
+	var round = 0;
+	while round < 6 {
+		val failed = cells(round % 2 == 0, round / 2);
+		if failed != 0 { return failed; }
+		round = round + 1;
+	}
+	return 0;
+}

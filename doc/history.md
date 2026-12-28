@@ -448,6 +448,31 @@ path.  Move the value after the last call that can throw, lend it (`&T`
 parameter), or assign a new value before the use.  `DRIFT_RT_ABI_VERSION` stays
 23.
 
+### A temporary made in one branch of an expression only is destroyed
+
+**LANGUAGE_BUG (leak, compiler crash).**  A temporary is destroyed at the end of
+the scope it is made in (§3.6).  One made on some paths only never was: in a
+ternary branch, the right operand of `and` / `or`, a `catch` arm of a `try`
+expression, or a `try` attempt after a call that can throw.
+`val n = k ? make().n : 0;` leaked what `make()` returned, and its `destroy` did
+not run.  `while i < n and f(make()) { ... }` did not compile at all ("destructible
+plan contract failure") if the temporary has a destructor.
+
+**Root cause.**  Whether such a temporary exists is known only at run time, which
+takes a drop flag, and `drop_flags` gave none to compiler-made locals.  Now a
+compiler-made local gets one when the end of its scope can be reached both with
+and without it.  LLVM lowering no longer needs to have seen the store to a local
+before a load from it.
+
+**Release note.**  Destructors that were skipped now run, at the end of the
+enclosing scope, in reverse order with the other locals.  `DRIFT_RT_ABI_VERSION`
+stays 23.
+
+Pinned by the e2e fixtures `branch_only_temporary_destroyed`,
+`branch_only_temporary_in_loop_condition` and `branch_only_temporary_matrix` (run by
+`lang/tests/driver/test_branch_only_temporary.py`) and by
+`lang/tests/stage2/test_drop_flags_branch_only_temporary.py`.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

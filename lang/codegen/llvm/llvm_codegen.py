@@ -3518,6 +3518,13 @@ class _FuncBuilder:
 			# is a real `load` from the local's alloca slot.
 			if instr.local in self.addr_taken_locals:
 				store_llty = self.local_storage_types.get(instr.local)
+				# The slot's type normally comes from the first emitted store.
+				# A flag-guarded scope-end drop is not dominated by one: the
+				# exit of `while c and f(make())` is emitted before the block
+				# that stores the temporary.  The local's declared type gives
+				# the same slot.
+				if store_llty is None and self.type_table is not None and instr.local in self.func.local_types:
+					store_llty = self._llvm_storage_type_for_typeid(self.func.local_types[instr.local])
 				if store_llty is None:
 					raise NotImplementedError(
 						f"LLVM codegen v1: cannot load from address-taken local '{instr.local}' without a known type"

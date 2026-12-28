@@ -1,0 +1,26 @@
+// `while a and f(make())`: the right operand's temporary is made in some rounds only.  Each round destroys its own before
+// the next one, also in the round that ends the loop.  `borrow_in_rhs` did not compile before.
+module main;
+import std.core as core;
+import std.console as console;
+
+struct Res { n: Int, name: String }
+implement core.Destructible for Res { pub fn destroy(self: Res) nothrow -> Void { console.println("  drop " + self.name); } }
+
+fn res(name: String) nothrow -> Res { return Res(n = name.byte_length(), name = name + ""); }
+fn len(r: &Res) nothrow -> Int { return r.n; }
+
+fn borrow_in_rhs() nothrow -> Int { var i = 0; while i < 3 and len(res(f"c{i}")) == 2 { i = i + 1; console.println("  round"); } return i; }
+fn unconditional() nothrow -> Int { var i = 0; while len(res(f"c{i}")) + i < 4 { i = i + 1; console.println("  round"); } return i; }
+fn field_in_rhs() nothrow -> Int { var i = 0; while i < 3 and res(f"f{i}").n == 2 { i = i + 1; console.println("  round"); } return i; }
+fn ended_by_rhs() nothrow -> Int { var i = 0; while i < 9 and len(res(f"e{i}")) + i < 4 { i = i + 1; console.println("  round"); } return i; }
+
+fn show(name: String, n: Int) nothrow -> Void { console.println(name + f"={n}"); }
+
+pub fn main() nothrow -> Int {
+	show("borrow_in_rhs", borrow_in_rhs());
+	show("field_in_rhs", field_in_rhs());
+	show("ended_by_rhs", ended_by_rhs());
+	show("unconditional", unconditional());
+	return 0;
+}

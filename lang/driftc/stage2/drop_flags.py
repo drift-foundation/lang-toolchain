@@ -25,7 +25,9 @@ What this pass does:
     loop body where the cleanup hook is mid-function, not at
     Return; zero-storage-SAFE types — variants, arrays — emit
     unguarded in cleanup_authoring and never need a flag via this
-    criterion).
+    criterion).  A compiler-internal temporary is tracked on (b)
+    alone: stored in one branch of an expression, it is path-dependent
+    at its scope's hook although nothing moves it.
   - Allocate a Bool flag local for each tracked local.
   - Init flag at function entry: `true` for params (live at entry),
     `false` for declared locals (uninitialized at entry).
@@ -100,27 +102,26 @@ def insert_drop_flags(
 		all_locals.append(name)
 	flag_for: Dict[str, str] = {}
 	for name in all_locals:
-		# Skip compiler-internal locals (HIR→MIR-generated `__` names such as
-		# `__match_scrut_tmp*`, `__try_err*`, intermediate diagnostic temps,
-		# etc.) — flag plumbing for them produces MIR downstream passes do not
-		# expect (e.g. address-taken-without-known-type in LLVM codegen).
+		# Compiler-internal locals (HIR→MIR-generated `__` names such as
+		# `__borrow_tmp*`, `__field_src_*`, `__idx_tmp*`, `__match_scrut_tmp*`,
+		# `__try_err*`) are held to a stricter rule than source locals: only
+		# criterion (2b) below admits them, and it needs no user move.
 		#
-		# EXCEPT `__match_binder_*`: a `var` match binder is a real, typed,
-		# user-assignable destructible local, so valid source can conditionally
-		# move it and then OVERWRITE it (e.g. `match h { Case(var r) => { if b
-		# { sink(move r); } r = fresh(); ... } }`) — genuinely PathDependent at
-		# the overwrite, which the site-4 authority requires a drop flag for.
-		# This is proper compiler SUPPORT (proven by the guarded-site-4
-		# lowering driver test), not a source-side workaround.
+		# HIR→MIR registers an owned temporary for the scope around the
+		# statement (spec §3.6: "dropped at scope end, exactly once") but
+		# stores it where the expression is evaluated.  In one branch of a
+		# ternary, in the attempt or a `catch` arm of a `try` expression, or
+		# after a call that can throw into such a `try`, that is one path
+		# only, so the scope's `CleanupHook` sees `PathDependent` although
+		# nothing ever moves the temporary.  Being a hook candidate IS the
+		# registration, so the hook is where the flag decides.  Internal
+		# locals that no hook owns never get a flag.
 		#
-		# The allowlist is scoped to `__match_binder_*` — the ONLY internal
-		# prefix valid source is DEMONSTRABLY able to drive into a
-		# PathDependent-at-overwrite site-4 shape (a `var` binder conditionally
-		# moved then overwritten; proven end-to-end by the guarded-site-4
-		# lowering driver test).  `__borrow_tmp*` and every other `__` temp are
-		# left to the general skip rather than allow-listed on speculation.
-		if name.startswith("__") and not name.startswith("__match_binder_"):
-			continue
+		# `__match_binder_*` counts as a source local: a `var` match binder is
+		# user-assignable, so valid source can conditionally move it and then
+		# overwrite it (`match h { Case(var r) => { if b { sink(move r); } r =
+		# fresh(); ... } }`), which only the full criteria (2c) admit.
+		is_internal = name.startswith("__") and not name.startswith("__match_binder_")
 		ty = func.local_types.get(name)
 		if ty is None:
 			continue
@@ -141,14 +142,20 @@ def insert_drop_flags(
 		# (String/struct) that genuinely need flags.
 		if zero_storage_drop_safe(ty, type_table):
 			continue
-		# Trigger criteria.  Criterion (1) is mandatory; EITHER (2a)
-		# OR (2b) must also hold.
+		if is_internal:
+			if not _has_zero_storage_unsafe_path_dependent_at_cleanup_hook(ledger=ledger, func=func, type_table=type_table, drop_policy=drop_policy, local_name=name):
+				continue
+			flag_for[name] = _allocate_flag_name(name, all_locals + list(flag_for.values()))
+			continue
+		# Trigger criteria for source locals.  Criterion (1) is mandatory;
+		# one of (2a), (2b), (2c) must also hold.
 		#
 		#   (1) The local has at least one USER `move L` expression
 		#       (a MoveOut whose dest is consumed by something OTHER
 		#       than an immediately-following DropValue).  Without a
-		#       user move, the local is never PathDependent — every
-		#       reachable cleanup site sees Live.
+		#       user move, a source local is never PathDependent: its
+		#       declaration dominates every cleanup site of its scope,
+		#       so each of them sees Live.
 		#
 		#   (2a) FUNCTION-EXIT carrier (the original bucket-6 class).
 		#       The local is potentially live at the pre-terminator

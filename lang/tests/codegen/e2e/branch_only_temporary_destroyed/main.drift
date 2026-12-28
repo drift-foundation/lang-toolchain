@@ -1,0 +1,119 @@
+// A temporary made in one branch of an expression only is destroyed once, at the end of the scope around the expression
+// (spec 3.6), and only on the path that made it.  `Res` prints when it is destroyed.  Every shape runs with both conditions.
+module main;
+import std.core as core;
+import std.concurrent as conc;
+import std.console as console;
+
+struct Res { n: Int, name: String }
+implement core.Destructible for Res { pub fn destroy(self: Res) nothrow -> Void { console.println("  drop " + self.name); } }
+struct Tag { pub text: String }
+implement core.Copy for Tag {}
+struct Holder { pub tag: Tag, res: Res }
+pub error Failed { note: String }
+
+fn res(name: String) nothrow -> Res { return Res(n = name.byte_length(), name = name + ""); }
+fn holder(name: String) nothrow -> Holder { return Holder(tag = Tag(text = name + "_tag"), res = res(name)); }
+fn len(r: &Res) nothrow -> Int { return r.n; }
+fn name_of(r: &Res) nothrow -> &String { return &r.name; }
+fn sum(a: Int, r: &Res) nothrow -> Int { return a + r.n; }
+fn pass(n: Int) nothrow -> Int { return n; }
+fn some(v: Int) -> Int { if v < 0 { throw Failed(note = "neg"); } return v; }
+fn boom(name: String, bad: Bool) -> Res { if bad { throw Failed(note = "x"); } return res(name); }
+
+fn tern_then(k: Bool) nothrow -> Int { val g = k ? res("t").n : 0; console.println("  after"); return g; }
+fn tern_else(k: Bool) nothrow -> Int { val g = k ? 0 : res("e").n; console.println("  after"); return g; }
+fn tern_both(k: Bool) nothrow -> Int { val g = k ? res("a").n : res("bb").n; console.println("  after"); return g; }
+fn tern_borrow(k: Bool) nothrow -> Int { val g = k ? len(res("t")) : 0; console.println("  after"); return g; }
+fn tern_nested(k: Bool, j: Bool) nothrow -> Int { val g = k ? (j ? res("in").n : len(res("mid"))) : 0; console.println("  after"); return g; }
+fn tern_copy(k: Bool) nothrow -> Int { val g = k ? holder("h").tag : Tag(text = "u"); console.println("  after " + g.text); return g.text.byte_length(); }
+fn tern_arg(k: Bool) nothrow -> Int { return pass(k ? res("arg").n : 0); }
+fn tern_ref(k: Bool) nothrow -> Int { val o = res("o"); val r: &String = k ? name_of(res("tmp")) : &o.name; console.println("  after " + *r); return r.byte_length(); }
+fn and_rhs(k: Bool) nothrow -> Int { val g = k and res("and").n == 3; console.println("  after"); return g ? 1 : 0; }
+fn or_rhs(k: Bool) nothrow -> Int { val g = k or len(res("or")) == 2; console.println("  after"); return g ? 1 : 0; }
+fn try_ok(k: Bool) nothrow -> Int { val g = try boom("at", k).n catch { 0 }; console.println("  after"); return g; }
+fn try_catch(k: Bool) nothrow -> Int { val g = try some(k ? 0 - 1 : 1) catch { res("ca").n }; console.println("  after"); return g; }
+fn try_catch_named(k: Bool) nothrow -> Int { val g = try some(k ? 0 - 1 : 1) catch Failed(e) { len(res("cn")) } catch { 0 }; console.println("  after"); return g; }
+fn try_after_call(k: Bool) nothrow -> Int { val g = try sum(some(k ? 0 - 1 : 1), res("ta")) catch { 0 }; console.println("  after"); return g; }
+fn try_before_call(k: Bool) nothrow -> Int { val g = try sum(len(res("tb")), res("tc")) + some(k ? 0 - 1 : 1) catch { 0 }; console.println("  after"); return g; }
+fn thrower(k: Bool, bad: Bool) -> Int { val g = k ? res("th").n : 0; val h = some(bad ? 0 - 1 : 1); console.println("  after"); return g + h; }
+fn unwound(k: Bool, bad: Bool) nothrow -> Int { return try thrower(k, bad) catch { 100 }; }
+fn early(k: Bool, out: Bool) nothrow -> Int { val g = k ? res("ear").n : 0; if out { return g; } console.println("  after"); return 0 - g; }
+fn looped() nothrow -> Int {
+	var i = 0; var t = 0;
+	while i < 5 {
+		i = i + 1;
+		t = t + (i % 2 == 1 ? res(f"loop{i}").n : 0);
+		if i == 2 { continue; }
+		if i == 5 { break; }
+		console.println("  round");
+	}
+	return t;
+}
+fn nested_block(k: Bool) nothrow -> Int { val o = res("outer"); var g = 0; if o.n > 0 { val l = res("local"); g = k ? res("tmp").n : l.n; console.println("  inner"); } console.println("  after"); return g; }
+fn order(k: Bool) nothrow -> Int { val a = res("a"); val g = k ? res("t1").n : 0; val b = res("b"); val h = k ? 0 : res("t2").n; console.println("  after"); return g + h; }
+fn arc_tmp(k: Bool) nothrow -> Int { val g = k ? conc.arc(res("arc")).get().n : 0; console.println("  after"); return g; }
+fn lambda(k: Bool) nothrow -> Int { val f = | j: Bool | => { val g = j ? res("lam").n : 0; console.println("  in"); return g; }; return f(k); }
+fn index(k: Bool) nothrow -> Int { var xs: Array<Tag> = []; xs.push(Tag(text = "x" + "y")); val g = k ? xs[0] : Tag(text = "u"); return g.text.byte_length(); }
+fn text(k: Bool) nothrow -> Int { val g = k ? ("a" + "b").byte_length() : 0; return g; }
+fn arms(o: Optional<Int>, k: Bool) nothrow -> Int { val g = match o { Some(v) => { k ? res("arm").n : v }, None => { 0 } }; console.println("  after"); return g; }
+fn words(a: String) nothrow -> Array<String> { var xs: Array<String> = []; xs.push(a + "1"); xs.push(a + "2"); return move xs; }
+fn opt(a: String) nothrow -> Optional<Res> { return Optional::Some(res(a)); }
+fn count(xs: &Array<String>) nothrow -> Int { return xs.len; }
+fn ref_or(r: &String, v: Int) -> &String { if v < 0 { throw Failed(note = "neg"); } return r; }
+fn arr(k: Bool) nothrow -> Int { val g = k ? words("a")[0].byte_length() : 0; val h = k ? 0 : count(words("b")); val i = k ? words("cc")[1].byte_length() : 0; console.println("  after"); return g + h + i; }
+fn scrut(k: Bool) nothrow -> Int { val g = k ? (match opt("s") { Some(r) => { r.n }, None => { 0 } }) : 0; console.println("  after"); return g; }
+fn index_in_try(k: Bool) nothrow -> Int { val g = try words("w")[k ? 1 : 0].byte_length() + res("index_in_try").n catch { 0 }; console.println("  after"); return g; }
+fn typed(k: Bool) -> Int { val g = try some(k ? 0 - 1 : 1) + res("ty").n catch Failed(e) { some(0 - 2) + res("cx").n }; console.println("  after"); return g; }
+fn typed_outer(k: Bool) nothrow -> Int { return try typed(k) catch { 50 }; }
+pub error Other { note: String }
+fn unmatched(k: Bool) -> Int { val a = k ? res("un").n : 0; val g = try sum(1, res("um")) + some(k ? 0 - 1 : 1) catch Other(e) { 1 }; console.println("  after"); return g + a; }
+fn unmatched_outer(k: Bool) nothrow -> Int { return try unmatched(k) catch { 60 }; }
+fn catch_ref(k: Bool) nothrow -> Int { val o = res("o"); val r: &String = try ref_or(o.name, k ? 0 - 1 : 1) catch { name_of(res("ctmp")) }; console.println("  after " + *r); return r.byte_length(); }
+fn assign(k: Bool) nothrow -> Int { var g = 0; g = k ? len(res("as")) : 0; g += k ? res("as2").n : 0; console.println("  after"); return g; }
+
+fn show(name: String, n: Int) nothrow -> Void { console.println(name + f"={n}"); }
+
+pub fn main() nothrow -> Int {
+	var i = 0;
+	while i < 2 {
+		val k = i == 0;
+		show("tern_then", tern_then(k));
+		show("tern_else", tern_else(k));
+		show("tern_both", tern_both(k));
+		show("tern_borrow", tern_borrow(k));
+		show("tern_nested", tern_nested(true, k));
+		show("tern_nested_off", tern_nested(false, k));
+		show("tern_copy", tern_copy(k));
+		show("tern_arg", tern_arg(k));
+		show("tern_ref", tern_ref(k));
+		show("and_rhs", and_rhs(k));
+		show("or_rhs", or_rhs(k));
+		show("try_ok", try_ok(k));
+		show("try_catch", try_catch(k));
+		show("try_catch_named", try_catch_named(k));
+		show("try_after_call", try_after_call(k));
+		show("try_before_call", try_before_call(k));
+		show("unwound", unwound(k, true));
+		show("unwound_ok", unwound(k, false));
+		show("early", early(k, true));
+		show("early_no", early(k, false));
+		show("nested_block", nested_block(k));
+		show("order", order(k));
+		show("arc_tmp", arc_tmp(k));
+		show("lambda", lambda(k));
+		show("index", index(k));
+		show("text", text(k));
+		show("arms", arms(Optional::Some(7), k));
+		show("arr", arr(k));
+		show("scrut", scrut(k));
+		show("index_in_try", index_in_try(k));
+		show("typed_outer", typed_outer(k));
+		show("unmatched_outer", unmatched_outer(k));
+		show("catch_ref", catch_ref(k));
+		show("assign", assign(k));
+		i = i + 1;
+	}
+	show("looped", looped());
+	return 0;
+}

@@ -1,0 +1,9 @@
+module main;
+import std.core as core;
+import std.console as console;
+struct Res { n: Int, name: String }
+implement core.Destructible for Res { pub fn destroy(self: Res) nothrow -> Void { console.println("drop " + self.name); } }
+fn opt(a: String) nothrow -> Optional<Res> { return Optional::Some(Res(n = 1, name = a + "")); }
+fn has(o: &Optional<Res>) nothrow -> Bool { return match o { Some(r) => { true }, None => { false } }; }
+fn go(k: Bool) nothrow -> Int { val g = k ? has(opt("v")) : false; console.println("after"); return g ? 1 : 0; }
+pub fn main() nothrow -> Int { return go(false); }

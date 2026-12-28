@@ -1,0 +1,6 @@
+{
+  "alloc_track_no_leak_if_enabled": true,
+  "description": "Temporaries made in one branch only (String, Destructible struct, Copy field of a struct, Arc, Array, variant) in ternary branches, and/or operands, try attempts and catch arms, leaving the scope at its end, by return and by a throw: no allocation is left and nothing is freed twice.",
+  "exit_code": 0,
+  "stdout": ""
+}

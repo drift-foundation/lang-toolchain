@@ -1,0 +1,6 @@
+{
+  "alloc_track_no_leak_if_enabled": true,
+  "description": "A temporary in the right operand of a `while` condition is destroyed once per round that made it, before the next round; borrow, field read, condition ended by either operand, and the unconditional form. The borrow form used to stop the compiler.",
+  "exit_code": 0,
+  "stdout": "  round\n  drop c0\n  round\n  drop c1\n  round\n  drop c2\nborrow_in_rhs=3\n  round\n  drop f0\n  round\n  drop f1\n  round\n  drop f2\nfield_in_rhs=3\n  round\n  drop e0\n  round\n  drop e1\n  drop e2\nended_by_rhs=2\n  round\n  drop c0\n  round\n  drop c1\n  drop c2\nunconditional=2\n"
+}
