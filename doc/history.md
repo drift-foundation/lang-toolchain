@@ -296,6 +296,54 @@ attribute without a selection or with `--sanitize=none`; the `DRIFT_ASAN=1`
 alias instrumenting like the flag; attribute placement on every define-line
 shape; the VirtualThread program clean over ten runs.
 
+### No failure in nothrow code is silent
+
+An error that cannot propagate ends the process.  Until now `drift_error_raise`,
+the runtime function it ends in, discarded the error and called `abort()`: exit
+134 and an empty stderr.  The error is now printed first:
+
+```
+nothrow function pick failed at main@main.drift:4
+fatal error: std.err:IndexError {"container_id":"std.containers:Array","index":7}
+  <stacktrace unavailable in normal build; rebuild with DRIFT_DEBUG=1 for backtraces>
+```
+
+The `fatal error` line is the event name and the params JSON.  A `context` line
+follows when the function has `^`-captured locals.  A debug build prints the
+symbolized stack, as a failed `assert` does.  The first line, the source location,
+is printed for an element read (`xs[i]`).  A borrow (`&xs[i]`), an indexed store
+(`xs[i] = v`) and the standard library's raw buffers are checked inside the
+runtime, which is not told the location; they print the other lines.  Which
+failures are fatal did not change, and neither did the signal they end with.
+
+Other fatal paths that ended without a message now name what failed:
+- a virtual thread stack that cannot be allocated (for example an oversized
+  `ExecutorPolicyBuilder.stack_bytes`), and the main virtual thread itself;
+- out of memory while allocating a `String`, a C string or byte copy, or an error
+  object;
+- a failed write to stdout in `lang.thread.console_write` / `console_writeln`;
+- an internal zlib failure or a failed allocation in `std.codec` gzip;
+- a `String` refcount underflow and a failed number-to-string conversion.
+
+### Size overflow is reported
+
+- `std.text.repeat(s, n)` computed `s.byte_length() * n` unchecked; a product over
+  `Int` gave a buffer of the wrong size and a silent abort.  It now aborts with
+  `text.repeat: result size overflows Int`.  Still `nothrow`, same signature, and
+  ordinary results are unchanged.
+- `std.containers.hash_map_with_capacity` and `hash_set_with_capacity` (the shared
+  `HashMap` capacity computation): a huge capacity wrapped, which either reserved
+  nothing or never returned.  It now aborts with
+  `HashMap: requested capacity overflows Int`.
+
+Pinned by `lang/tests/driver/test_nothrow_failures_loud.py`.
+
+**Migration.**  None for code that does not fail.  A test or supervisor that matched
+on an empty stderr after exit 134 sees the diagnostic instead.  A
+`hash_map_with_capacity` call that passed a number above a twentieth of the largest
+`Int` (461168601842738790 on 64 bits) as "no limit" must pass a real estimate.  No
+runtime signature or layout changed, so `DRIFT_RT_ABI_VERSION` stays 23.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

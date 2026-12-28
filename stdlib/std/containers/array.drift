@@ -904,11 +904,17 @@ pub fn hash_map<K, V>() nothrow -> HashMap<K, V> {
 	return hash_map_with_builder<type K, V, hash.DefaultBuildHasher>(hash.default_build_hasher());
 }
 
+// Largest `Int` of the target, which is 32 or 64 bits wide.
+fn _int_max() nothrow -> Int {
+	return cast<Int>((cast<Uint>(0) - cast<Uint>(1)) / cast<Uint>(2));
+}
+
 /// Constructs an empty `HashMap<K, V>` with capacity reserved for at
 /// least `cap` entries.
 ///
 /// **Parameters:**
-/// - `cap` — minimum capacity to reserve.
+/// - `cap` — minimum capacity to reserve.  Aborts with a diagnostic if the
+///   table size it needs overflows `Int`.
 ///
 /// **See also:** `hash_map`.
 pub fn hash_map_with_capacity<K, V>(cap: Int) nothrow -> HashMap<K, V>
@@ -1103,6 +1109,9 @@ implement<K, V, B> HashMapCore<K, V, B>
 		if need < 0 {
 			need = 0;
 		}
+		// The load-factor arithmetic below stays under `20 * need`; past this
+		// bound it would wrap, giving a too-small table or an endless loop.
+		assert(need <= _int_max() / 20, "HashMap: requested capacity overflows Int");
 		var new_cap = cap0;
 		if cap0 == 0 {
 			new_cap = 8;

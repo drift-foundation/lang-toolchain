@@ -80,6 +80,13 @@ enum {
  * handle failures are never debug-only. */
 _Noreturn void drift_contract_fail(const char *what);
 
+/* Prints the caller's stack to stderr (symbolized in the debug-style
+ * variant, one hint line in the normal one).  Defined in
+ * posix/assert_runtime.c; runtime-internal, never called by compiled
+ * Drift code.  Shared by the fatal paths that print a trace before
+ * abort(): drift_assert_loc and drift_error_raise. */
+void drift_debug_print_stacktrace(void);
+
 /* The canonical empty-String singleton (ABI-22 symbol).  Every
  * source-level empty String ({0-length literal, empty constructor
  * results, empty concat}) resolves to this ONE runtime-owned immortal

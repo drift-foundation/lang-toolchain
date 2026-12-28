@@ -2,7 +2,7 @@
 
 void drift_build_argv(DriftArrayString *out, int argc, char **argv) {
 	if (!out) {
-		abort();
+		drift_contract_fail("drift_build_argv: NULL output array");
 	}
 	out->len = (drift_isize)argc;
 	out->cap = (drift_isize)argc;

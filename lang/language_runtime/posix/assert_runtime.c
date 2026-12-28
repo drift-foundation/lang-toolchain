@@ -43,7 +43,7 @@
 extern void drift_alloc_report_now(void) __attribute__((weak));
 
 #ifndef DRIFT_RT_MODE_DEBUG
-static void drift_debug_print_stacktrace(void) {
+void drift_debug_print_stacktrace(void) {
 	/* Normal lane: backtrace symbolization is omitted to keep libdw /
 	 * libunwind / libelf out of the production binary's dependency
 	 * closure.  Operators see a single stable line that points at the
@@ -53,7 +53,7 @@ static void drift_debug_print_stacktrace(void) {
 		"rebuild with DRIFT_DEBUG=1 for backtraces>\n");
 }
 #else
-static void drift_debug_print_stacktrace(void) {
+void drift_debug_print_stacktrace(void) {
 #if !DRIFT_HAVE_LIBUNWIND
 	fprintf(stderr, "  <stacktrace unavailable>\n");
 	return;

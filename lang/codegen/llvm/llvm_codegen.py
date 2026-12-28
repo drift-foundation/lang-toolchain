@@ -4268,7 +4268,18 @@ class _FuncBuilder:
 		elif isinstance(instr, ErrorRaise):
 			self.module.needs_error_runtime = True
 			err_val = self._map_value(instr.error)
+			site = self._error_raise_site(instr)
+			if site is not None:
+				# The raise signature has no room for a location, and the
+				# error's context array holds `^`-captured frames only, so
+				# the site is printed here, on the failing branch.  The
+				# helper takes ownership of the (static) literal.
+				self.module.needs_console_runtime = True
+				site_val = self._emit_string_literal_value(site)
+				self.lines.append(f"  call void @drift_console_eprint({DRIFT_STRING_TYPE} {site_val})")
 			self.lines.append(f"  call void @drift_error_raise({DRIFT_ERROR_PTR} {err_val})")
+			# Keep the debug line on the raise itself, not on the site literal.
+			self._attach_dbg(len(self.lines) - 1, instr)
 		elif isinstance(instr, ErrorEvent):
 			dest = self._map_value(instr.dest)
 			err_val = self._map_value(instr.error)
@@ -4426,6 +4437,19 @@ class _FuncBuilder:
 		self.lines.append(f"  {tmp0} = insertvalue {DRIFT_STRING_TYPE} zeroinitializer, {self._llty(DRIFT_INT_TYPE)} {size}, 0")
 		self.lines.append(f"  {dest} = insertvalue {DRIFT_STRING_TYPE} {tmp0}, ptr {ptr}, 1")
 		self.value_types[dest] = DRIFT_STRING_TYPE
+
+	def _error_raise_site(self, instr: ErrorRaise) -> str | None:
+		"""Message line naming the source location of an ErrorRaise.
+
+		`None` when the instruction carries no source span.  The file is
+		spelled `<module>@<basename>`, as in assertion messages, so the text
+		does not depend on where the sources were built.
+		"""
+		span = getattr(instr, "span", None)
+		if span is None or not span.file or not span.line:
+			return None
+		fn_id = self.func.fn_id
+		return f"nothrow function {function_symbol(fn_id)} failed at {fn_id.module}@{os.path.basename(span.file)}:{span.line}\n"
 
 	def _emit_string_literal_value(self, value: str, *, dest_name: str = "") -> str:
 		utf8_bytes = value.encode("utf-8")

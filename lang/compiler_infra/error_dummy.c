@@ -1,4 +1,5 @@
 #include "error_dummy.h"
+#include <limits.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -10,6 +11,7 @@
 struct DriftError* drift_error_new_dummy(drift_error_code_t code, struct DriftString event_fqn, struct DriftString key, struct DriftString payload) {
     struct DriftError* err = malloc(sizeof(struct DriftError));
     if (!err) {
+        fprintf(stderr, "drift_error_new: out of memory (bytes=%zu)\n", sizeof(struct DriftError));
         abort();
     }
     err->code = code;
@@ -85,8 +87,37 @@ void drift_error_release(struct DriftError* err) {
     free(err);
 }
 
+// Prints a runtime-owned String.  Event names and canonical JSON contain
+// no NUL (JSON escapes control characters), so `%.*s` prints them whole.
+static int drift_error_print_len(struct DriftString s) {
+    drift_isize len = drift_string_len(s);
+    return len > INT_MAX ? INT_MAX : (int)len;
+}
+
+extern void drift_alloc_report_now(void) __attribute__((weak));
+
+// An error reached a point it cannot propagate from (a nothrow function
+// with no enclosing try, or a noreturn runtime check).  The process ends
+// here, so everything the error carries is printed first: event, params,
+// and the `^`-captured context frames if there are any.  The error has no
+// source location; compiled code prints the raise site just before this
+// call.
 void drift_error_raise(struct DriftError* err) {
-    (void)err;
+    if (!err) {
+        fprintf(stderr, "fatal error: <no error object>\n");
+    } else {
+        fprintf(stderr, "fatal error: %.*s %.*s\n",
+            drift_error_print_len(err->event_fqn), (const char *)drift_string_data(err->event_fqn),
+            drift_error_print_len(err->params_json), (const char *)drift_string_data(err->params_json));
+        if (drift_string_len(err->context_json) > 2) {
+            fprintf(stderr, "  context: %.*s\n",
+                drift_error_print_len(err->context_json), (const char *)drift_string_data(err->context_json));
+        }
+    }
+    drift_debug_print_stacktrace();
+    if (drift_alloc_report_now) {
+        drift_alloc_report_now();
+    }
     abort();
 }
 

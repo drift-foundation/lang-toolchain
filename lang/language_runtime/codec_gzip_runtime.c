@@ -15,6 +15,7 @@
  */
 #include "codec_runtime.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <zlib.h>
@@ -48,10 +49,9 @@ void drift_codec_copy_bytes(uint8_t *dst, const uint8_t *src, size_t len) {
 }
 
 /* Internal — abort with a useful prefix when libz says something
- * impossible-by-construction happened. */
+ * impossible-by-construction happened, or an allocation failed. */
 static void drift_codec_abort(const char *fn, int zret) {
-	(void)fn;
-	(void)zret;
+	fprintf(stderr, "drift_codec_gzip: internal failure in %s (zlib code %d)\n", fn, zret);
 	abort();
 }
 

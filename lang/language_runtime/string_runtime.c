@@ -20,6 +20,13 @@ _Noreturn void drift_contract_fail(const char *what) {
 	abort();
 }
 
+/* Allocation failure: same message shape as drift_alloc_array. */
+static _Noreturn void drift_string_oom(const char *fn, size_t bytes) {
+	fprintf(stderr, "%s: out of memory (bytes=%zu)\n", fn, bytes);
+	fflush(stderr);
+	abort();
+}
+
 /* ── The canonical empty singleton (ABI-22 symbol) ────────────────── */
 
 __attribute__((visibility("hidden")))
@@ -153,7 +160,7 @@ static DriftRcBytes *drift_string_alloc_block(drift_isize len) {
 	size_t total = sizeof(DriftRcBytes) + (size_t)len + 1;
 	DriftRcBytes *blk = (DriftRcBytes *)malloc(total);
 	if (!blk) {
-		abort();
+		drift_string_oom("drift_string_alloc", total);
 	}
 	atomic_store_explicit(&blk->strong, 1, memory_order_relaxed);
 	atomic_store_explicit(&blk->flags, 0, memory_order_relaxed);
@@ -200,7 +207,7 @@ DriftString drift_string_from_int64(int64_t v) {
 	char buf[32];
 	int n = snprintf(buf, sizeof(buf), "%lld", (long long)v);
 	if (n < 0) {
-		abort();
+		drift_contract_fail("Int formatting failed");
 	}
 	return drift_string_from_utf8_bytes(buf, (drift_isize)n);
 }
@@ -210,7 +217,7 @@ DriftString drift_string_from_uint64(uint64_t v) {
 	char buf[32];
 	int n = snprintf(buf, sizeof(buf), "%llu", (unsigned long long)v);
 	if (n < 0) {
-		abort();
+		drift_contract_fail("Uint formatting failed");
 	}
 	return drift_string_from_utf8_bytes(buf, (drift_isize)n);
 }
@@ -228,7 +235,7 @@ DriftString drift_string_from_f64(double v) {
 	char buf[64];
 	int n = d2s_buffered_n(v, buf);
 	if (n <= 0) {
-		abort();
+		drift_contract_fail("Float formatting failed");
 	}
 	return drift_string_from_utf8_bytes(buf, (drift_isize)n);
 }
@@ -332,7 +339,7 @@ void drift_string_release(DriftString s) {
 	}
 	uint64_t prev = atomic_fetch_sub_explicit(&s.storage->strong, 1, memory_order_release);
 	if (prev == 0) {
-		abort(); /* underflow — unconditional, as B0 */
+		drift_contract_fail("String refcount underflow"); /* unconditional, as B0 */
 	}
 	if (drift_str_trace_on) {
 		drift_str_trace_event("release", s.storage,
@@ -363,7 +370,7 @@ char *drift_string_to_cstr(DriftString s) {
 	size_t len = (size_t)s.len;
 	char *buf = (char *)malloc(len + 1);
 	if (!buf) {
-		abort();
+		drift_string_oom("drift_string_to_cstr", len + 1);
 	}
 	if (len > 0) {
 		memcpy(buf, drift_string_bytes_mut(s), len);
@@ -467,7 +474,7 @@ char *drift_string_to_owned_cstr(const DriftString *s, drift_isize *nul_index_ou
 	size_t len = (size_t)s->len;
 	char *buf = (char *)malloc(len + 1);
 	if (!buf) {
-		abort();
+		drift_string_oom("drift_string_to_owned_cstr", len + 1);
 	}
 	if (len > 0) {
 		memcpy(buf, s->storage + 1, len);
@@ -484,7 +491,7 @@ char *drift_string_to_owned_cstr_unchecked(const DriftString *s) {
 	size_t len = (size_t)s->len;
 	char *buf = (char *)malloc(len + 1);
 	if (!buf) {
-		abort();
+		drift_string_oom("drift_string_to_owned_cstr_unchecked", len + 1);
 	}
 	if (len > 0) {
 		memcpy(buf, s->storage + 1, len);
@@ -505,7 +512,7 @@ DriftCBytes drift_string_to_owned_cbytes(const DriftString *s) {
 	size_t len = (size_t)s->len;
 	unsigned char *buf = (unsigned char *)malloc(len + 1);
 	if (!buf) {
-		abort();
+		drift_string_oom("drift_string_to_owned_cbytes", len + 1);
 	}
 	if (len > 0) {
 		memcpy(buf, s->storage + 1, len);

@@ -1200,6 +1200,15 @@ release_poll:
 }
 #endif
 
+/* Ends the process for a virtual thread whose memory could not be
+ * allocated.  Going on would write through the missing pointer, so the
+ * process dies by SIGSEGV; raise it directly, after the caller printed
+ * why.  abort() only backs up a handler that returns. */
+static _Noreturn void drift_vt_die_segv(void) {
+	raise(SIGSEGV);
+	abort();
+}
+
 static void *drift_exec_worker(void *arg) {
 	DriftExec *exec = (DriftExec *)arg;
 	drift_exec_tls = exec;
@@ -1360,10 +1369,14 @@ static void *drift_exec_worker(void *arg) {
 				vt->stack = (char *)map + page_sz;
 				vt->stack_is_mmap = 1;
 			}
-			if (vt->stack) {
-				vt->valgrind_stack_id = VALGRIND_STACK_REGISTER(
-					vt->stack, (char *)vt->stack + vt->stack_size);
+			if (!vt->stack) {
+				/* Nothing can report this failure: the submitter already
+				 * returned and the task has no stack to run on. */
+				fprintf(stderr, "drift_exec_worker: cannot allocate a virtual thread stack (bytes=%zu)\n", vt->stack_size);
+				drift_vt_die_segv();
 			}
+			vt->valgrind_stack_id = VALGRIND_STACK_REGISTER(
+				vt->stack, (char *)vt->stack + vt->stack_size);
 			vt->ctx_ready = 1;
 			if (drift_valgrind_mode) {
 				getcontext(&vt->ctx_uc);
@@ -3886,6 +3899,11 @@ int64_t drift_run_main_on_vt(int64_t (*user_main)(void)) {
 	 * stack-allocated structs.  Spawned child VTs keep the executor's
 	 * default (256 KiB) unless overridden. */
 	uint64_t root_vt = drift_thread_spawn(&cb, exec);
+	if (!root_vt) {
+		/* drift_thread_spawn already ran user main inline. */
+		fprintf(stderr, "drift_run_main_on_vt: out of memory creating the main virtual thread\n");
+		drift_vt_die_segv();
+	}
 	((DriftVt *)root_vt)->stack_size = 8388608;  /* 8 MiB */
 	drift_exec_submit(exec, root_vt);
 

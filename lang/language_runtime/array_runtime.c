@@ -195,9 +195,10 @@ drift_isize drift_bounds_check_params_json_build(
 	return (drift_isize)(cursor - out_buf);
 }
 
-// Bounds check failure helper; for now, print and abort.
+// Bounds check failure helper: builds the IndexError and hands it to
+// drift_error_raise, which prints it and aborts.
 /* drift-owned-string-audit: allow consumed-by-noreturn-callee -- container_id
- * Ends in abort() via the diagnostic-throw path; cleanup never fires
+ * Ends in abort() via drift_error_raise; cleanup never fires
  * on a noreturn frame, and the process dies before any leak matters.
  * Ownership of the container_id stake transfers in from the caller
  * (typically drift_bounds_check) and is implicitly consumed here. */

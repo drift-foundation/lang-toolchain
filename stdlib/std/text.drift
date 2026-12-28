@@ -985,7 +985,14 @@ pub fn remove(s: &String, target: &String) nothrow -> String {
 	return replace(s, target, empty);
 }
 
+// Largest `Int` of the target, which is 32 or 64 bits wide.
+fn _int_max() nothrow -> Int {
+	return cast<Int>((cast<Uint>(0) - cast<Uint>(1)) / cast<Uint>(2));
+}
+
 /// Returns `s` repeated `n` times. Returns `""` if `n <= 0`.
+///
+/// Aborts with a diagnostic if the result size (`s.byte_length() * n`) overflows `Int`.
 pub fn repeat(s: &String, n: Int) nothrow -> String {
 	if n <= 0 {
 		return "";
@@ -994,6 +1001,7 @@ pub fn repeat(s: &String, n: Int) nothrow -> String {
 	if sn == 0 {
 		return "";
 	}
+	assert(n <= _int_max() / sn, "text.repeat: result size overflows Int");
 	val total = sn * n;
 	var buf = io.buffer(total);
 	var k = 0;
