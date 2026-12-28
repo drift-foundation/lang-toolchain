@@ -71,25 +71,26 @@ def collect_used_type_keys(
 	typed_fns: Dict[FunctionId, object],
 	type_table: object,
 	signatures: Dict[FunctionId, object],
-) -> Set[TypeKey]:
-	used: Set[TypeKey] = set()
+) -> Dict[TypeKey, None]:
+	"""The type keys used by the signatures and typed bodies, in first-use order (dict used as an ordered set)."""
+	used: Dict[TypeKey, None] = {}
 	for sig in signatures.values():
 		for tid in getattr(sig, "param_type_ids", []) or []:
 			if tid is None:
 				continue
-			used.add(type_key_from_typeid(type_table, tid))
+			used[type_key_from_typeid(type_table, tid)] = None
 		ret = getattr(sig, "return_type_id", None)
 		if ret is not None:
-			used.add(type_key_from_typeid(type_table, ret))
+			used[type_key_from_typeid(type_table, ret)] = None
 	for typed_fn in typed_fns.values():
 		for tid in getattr(typed_fn, "binding_types", {}).values():
 			if tid is None:
 				continue
-			used.add(type_key_from_typeid(type_table, tid))
+			used[type_key_from_typeid(type_table, tid)] = None
 		for tid in getattr(typed_fn, "expr_types", {}).values():
 			if tid is None:
 				continue
-			used.add(type_key_from_typeid(type_table, tid))
+			used[type_key_from_typeid(type_table, tid)] = None
 	return used
 
 

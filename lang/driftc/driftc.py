@@ -1625,17 +1625,17 @@ def _emit_codegen(
 	return _ir_text
 
 
-def _called_funcs_in_mir(fn: M.MirFunc) -> set[FunctionId]:
-	"""Return the set of function IDs directly referenced by MIR instructions."""
-	calls: set[FunctionId] = set()
+def _called_funcs_in_mir(fn: M.MirFunc) -> dict[FunctionId, None]:
+	"""Return the function IDs directly referenced by MIR instructions, in first-reference order (dict used as an ordered set)."""
+	calls: dict[FunctionId, None] = {}
 	for block in fn.blocks.values():
 		for instr in block.instructions:
 			if isinstance(instr, M.Call):
-				calls.add(instr.fn_id)
+				calls[instr.fn_id] = None
 			elif isinstance(instr, M.ConstructIface):
-				calls.add(instr.fn_ref.fn_id)
+				calls[instr.fn_ref.fn_id] = None
 			elif isinstance(instr, M.FnPtrConst):
-				calls.add(instr.fn_ref.fn_id)
+				calls[instr.fn_ref.fn_id] = None
 	return calls
 
 
@@ -1671,8 +1671,9 @@ def _discover_and_synthesize_wrappers(
 				elif callee not in mir_pool and callee in wrapper_target_by_id and callee not in wrappers_needed:
 					wrappers_needed.add(callee)
 					changed = True
-	# Synthesize MIR bodies for discovered wrappers.
-	for wrap_id in wrappers_needed:
+	# Synthesize MIR bodies for discovered wrappers, in a stable order: it becomes
+	# the order of the definitions in the emitted IR.
+	for wrap_id in sorted(wrappers_needed, key=function_symbol):
 		if wrap_id in mir_pool:
 			continue
 		wrap_sig = wrapper_sigs.get(wrap_id)
@@ -4189,7 +4190,7 @@ def compile_stubbed_funcs(
 					if hasattr(missing_trait, "module") and hasattr(missing_trait, "name"):
 						trait_index.mark_missing(missing_trait)
 			if external_missing_impl_modules and trait_impl_index is not None:
-				for module_id in external_missing_impl_modules:
+				for module_id in sorted(external_missing_impl_modules):
 					trait_impl_index.mark_missing_module(module_ids.setdefault(module_id, len(module_ids)))
 			trait_scope_by_module = {}
 			all_trait_keys: list[object] | None = None
@@ -8628,7 +8629,7 @@ def compile_stubbed_funcs(
 				f"(collectors={set(_audit_collectors)}, c1={set(_dc1contrib)})"
 			)
 		if _completeness_err is not None:
-			_mismatch_fn = next(iter(_fn_set), None)
+			_mismatch_fn = next(iter(mir_funcs_by_id), None)
 			_append_boundary_contract_diag(
 				checked,
 				phase="destructible_plan",
@@ -12656,7 +12657,7 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 							_stdlib_src_mods.add(_sm)
 				_pkg_visible = _pkg_siblings | prelude_modules | _all_pkg_mods | _stdlib_src_mods
 				visible_module_names_by_name[pkg_mod] = set(_pkg_visible)
-				visibility_provenance_by_name[pkg_mod] = {m: (pkg_mod, m) for m in _pkg_visible}
+				visibility_provenance_by_name[pkg_mod] = {m: (pkg_mod, m) for m in sorted(_pkg_visible)}
 				pkg_visible_ids = []
 				for m in sorted(_pkg_visible):
 					pkg_visible_ids.append(module_ids.setdefault(m, len(module_ids)))
@@ -12670,7 +12671,7 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 					break
 		for mod_name in sorted(all_mods):
 			visible_module_names_by_name[mod_name] = set(all_mods)
-			visibility_provenance_by_name[mod_name] = {m: (mod_name, m) for m in all_mods}
+			visibility_provenance_by_name[mod_name] = {m: (mod_name, m) for m in sorted(all_mods)}
 			visible_ids_list = []
 			for m in sorted(all_mods):
 				visible_ids_list.append(module_ids.setdefault(m, len(module_ids)))
@@ -12748,7 +12749,7 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 	for impl in semantic_world.external_impl_metas:
 		if getattr(impl, "trait_key", None) is not None:
 			global_trait_impl_index.add_impl(impl=impl, type_table=semantic_world.type_table, module_ids=module_ids)
-	for module_id in external_missing_impl_modules:
+	for module_id in sorted(external_missing_impl_modules):
 		global_trait_impl_index.mark_missing_module(module_ids.setdefault(module_id, len(module_ids)))
 	global_trait_impl_index.module_names_by_id = {
 		mod_id: name for name, mod_id in module_ids.items() if name is not None
@@ -13208,17 +13209,16 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 		semantic_world.type_table.finalize_variants()
 	if linked_world is not None and require_env is not None:
 		used_types = collect_used_type_keys(typed_fns, semantic_world.type_table, signatures_by_id)
-		used_by_module: dict[str, set] = {}
-		used_unknown: set = set()
+		used_by_module: dict[str, dict] = {}
+		used_unknown: dict = {}
 		for ty in used_types:
 			mod = getattr(ty, "module", None)
 			if mod is None:
-				used_unknown.add(ty)
+				used_unknown[ty] = None
 				continue
-			used_by_module.setdefault(mod, set()).add(ty)
+			used_by_module.setdefault(mod, {})[ty] = None
 		for module_name in linked_world.trait_worlds.keys():
-			module_used = set(used_by_module.get(module_name, set()))
-			module_used.update(used_unknown)
+			module_used = {**used_by_module.get(module_name, {}), **used_unknown}
 			visible_modules = visible_module_names_by_name.get(module_name, {module_name})
 			res = enforce_struct_requires(
 				linked_world,
@@ -14322,9 +14322,8 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 		_reachable_mir = {fid: fn for fid, fn in src_mir.items() if fid in _reachable}
 		_reachable_ssa = {fid: fn for fid, fn in ssa_src.items() if fid in _reachable}
 		_all_fn_infos: dict[FunctionId, FnInfo] = {}
-		for fn_id in _reachable:
-			info = checked_src.fn_infos_by_id.get(fn_id)
-			if info is not None:
+		for fn_id, info in checked_src.fn_infos_by_id.items():
+			if fn_id in _reachable and info is not None:
 				_all_fn_infos[fn_id] = info
 		for fn_id, sig in external_signatures_by_id.items():
 			if fn_id in _reachable and fn_id not in _all_fn_infos:

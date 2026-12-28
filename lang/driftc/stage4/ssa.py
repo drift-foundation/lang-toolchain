@@ -192,20 +192,22 @@ class MirToSSA:
 		dom_info = DominatorAnalysis().compute(func)
 		df_info = DominanceFrontierAnalysis().compute(func, dom_info)
 
+		block_index = {b: i for i, b in enumerate(func.blocks)}
+
 		# Predecessor map for incoming edges.
-		preds: Dict[str, set[str]] = {b: set() for b in func.blocks}
+		preds: Dict[str, dict[str, None]] = {b: {} for b in func.blocks}
 		for bname, block in func.blocks.items():
 			# Central MIR CFG-successor contract (stage2/cfg.py).
 			for succ_name in _cfg.terminator_successors(block.terminator):
-				preds[succ_name].add(bname)
+				preds[succ_name][bname] = None
 
 		# Definition sites and values per local.
-		def_sites: Dict[str, set[str]] = {}
+		def_sites: Dict[str, dict[str, None]] = {}
 		def_values: Dict[str, Dict[str, str]] = {}
 		for bname, block in func.blocks.items():
 			for instr in block.instructions:
 				if isinstance(instr, StoreLocal):
-					def_sites.setdefault(instr.local, set()).add(bname)
+					def_sites.setdefault(instr.local, {})[bname] = None
 					def_values.setdefault(instr.local, {})[bname] = instr.value
 
 		placed: set[tuple[str, str]] = set()  # (local, block) pairs with φ already placed
@@ -216,7 +218,7 @@ class MirToSSA:
 			worklist = list(blocks_with_def)
 			while worklist:
 				b = worklist.pop()
-				for y in df_info.df.get(b, set()):
+				for y in sorted(df_info.df.get(b, ()), key=block_index.__getitem__):
 					if (local, y) in placed:
 						continue
 					# Build incoming map from predecessors; default to the local name if unknown.
@@ -239,11 +241,11 @@ class MirToSSA:
 
 	def _has_backedge(self, func: MirFunc) -> bool:
 		"""Detect backedges (cycles) via DFS; used to reject loops for now."""
-		succs: Dict[str, set[str]] = {b: set() for b in func.blocks}
+		succs: Dict[str, dict[str, None]] = {b: {} for b in func.blocks}
 		for bname, block in func.blocks.items():
 			# Central MIR CFG-successor contract (stage2/cfg.py).
 			for succ_name in _cfg.terminator_successors(block.terminator):
-				succs[bname].add(succ_name)
+				succs[bname][succ_name] = None
 
 		# Iterative DFS with an explicit work stack. The recursive form here
 		# (`def dfs(node)` with `dfs(s)` inside) overflowed Python's
@@ -328,17 +330,19 @@ class MirToSSA:
 				elif isinstance(instr, MoveFromRef):
 					addr_taken.add(instr.local)
 
+		block_index = {b: i for i, b in enumerate(func.blocks)}
+
 		# CFG maps
-		preds: Dict[str, set[str]] = {b: set() for b in func.blocks}
-		succs: Dict[str, set[str]] = {b: set() for b in func.blocks}
+		preds: Dict[str, dict[str, None]] = {b: {} for b in func.blocks}
+		succs: Dict[str, dict[str, None]] = {b: {} for b in func.blocks}
 		for bname, block in func.blocks.items():
 			# Central MIR CFG-successor contract (stage2/cfg.py).
 			for succ_name in _cfg.terminator_successors(block.terminator):
-				preds[succ_name].add(bname)
-				succs[bname].add(succ_name)
+				preds[succ_name][bname] = None
+				succs[bname][succ_name] = None
 
 		# Definition sites and values per local.
-		def_sites: Dict[str, set[str]] = {}
+		def_sites: Dict[str, dict[str, None]] = {}
 		def_values: Dict[str, Dict[str, str]] = {}
 		use_sites: Dict[str, set[str]] = {}
 		for bname, block in func.blocks.items():
@@ -346,7 +350,7 @@ class MirToSSA:
 				if isinstance(instr, StoreLocal):
 					if instr.local in addr_taken:
 						continue
-					def_sites.setdefault(instr.local, set()).add(bname)
+					def_sites.setdefault(instr.local, {})[bname] = None
 					def_values.setdefault(instr.local, {})[bname] = instr.value
 				elif isinstance(instr, LoadLocal):
 					if instr.local in addr_taken:
@@ -370,7 +374,7 @@ class MirToSSA:
 			worklist = list(def_blocks)
 			while worklist:
 				b = worklist.pop()
-				for y in df_info.df.get(b, set()):
+				for y in sorted(df_info.df.get(b, ()), key=block_index.__getitem__):
 					if (local, y) in placed:
 						continue
 					phi = Phi(dest=local, incoming={})
@@ -378,14 +382,14 @@ class MirToSSA:
 					func.blocks[y].instructions.insert(0, phi)
 					placed.add((local, y))
 					if y not in def_blocks:
-						def_blocks.add(y)
+						def_blocks[y] = None
 						worklist.append(y)
 
 		# Dominator-tree children.
-		children: Dict[str, set[str]] = {b: set() for b in func.blocks}
+		children: Dict[str, dict[str, None]] = {b: {} for b in func.blocks}
 		for b, i in dom_info.idom.items():
 			if i is not None:
-				children[i].add(b)
+				children[i][b] = None
 
 		# SSA renaming stacks/counters.
 		counters: Dict[str, int] = {}

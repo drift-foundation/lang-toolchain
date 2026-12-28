@@ -282,7 +282,7 @@ def load_trust_store_json(path: Path) -> TrustStore:
 	# keys are not present (e.g. a kid revoked from an upstream policy
 	# the local store never imported).
 	for ns, roles in roles_by_namespace.items():
-		for kid in roles.authors:
+		for kid in sorted(roles.authors):
 			if kid not in keys_by_kid:
 				raise ValueError(
 					f"trust store namespace {ns!r}: 'authors' references "
@@ -291,7 +291,7 @@ def load_trust_store_json(path: Path) -> TrustStore:
 					f"declared; otherwise the verifier cannot validate "
 					f"signatures by that kid."
 				)
-		for kid in roles.certifiers:
+		for kid in sorted(roles.certifiers):
 			if kid not in keys_by_kid:
 				raise ValueError(
 					f"trust store namespace {ns!r}: 'certifiers' references "
@@ -359,7 +359,7 @@ def merge_trust_stores(primary: TrustStore, secondary: TrustStore) -> TrustStore
 
 	merged_ns: dict[str, NamespaceRoles] = {}
 	all_namespaces = set(primary.roles_by_namespace) | set(secondary.roles_by_namespace)
-	for ns in all_namespaces:
+	for ns in sorted(all_namespaces):
 		p = primary.roles_by_namespace.get(ns)
 		s = secondary.roles_by_namespace.get(ns)
 		authors = (p.authors if p else frozenset()) | (s.authors if s else frozenset())

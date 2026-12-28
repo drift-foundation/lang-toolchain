@@ -846,7 +846,7 @@ def _validate_guarded_site4_emission(
 			pos[id(ins)] = (bn, i)
 			occ[id(ins)] = occ.get(id(ins), 0) + 1
 
-	for sid in g_ids:
+	for sid in guarded_site4:
 		store_obj, local, ty, flag_local = guarded_site4[sid]
 		drop = authored[sid][0]
 		# 1) store survives exactly once.

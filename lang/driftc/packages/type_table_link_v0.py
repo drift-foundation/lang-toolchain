@@ -850,7 +850,7 @@ def import_type_tables_and_build_typeid_maps(pkg_tt_objs: list[Mapping[str, Any]
 	# does not infer providers from schemas/TypeDefs.
 	module_providers: dict[str, str] = {}
 	for pkg in pkgs:
-		provided = {(k, mid, name) for (k, mid, name) in pkg.provided_nominals}
+		provided = sorted(pkg.provided_nominals, key=lambda p: (p[1], p[2], p[0].name))
 		if pkg.canonical_keys is None:
 			raise ValueError(
 				f"package '{pkg.package_id}' missing canonical_keys; "

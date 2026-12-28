@@ -173,6 +173,11 @@ class Loan:
 	by_iterator: bool = False
 
 
+def _loan_source_order(loan: Loan) -> tuple[int, int, int, int, int]:
+	"""Sort key over everything a diagnostic prints about a loan; `_FlowState.loans` is a set, so its own order is arbitrary."""
+	return (loan.origin_span.line or 0, loan.origin_span.column or 0, -1 if loan.ref_binding_id is None else loan.ref_binding_id, loan.kind.value, int(loan.max_escape))
+
+
 @dataclass
 class BorrowChecker:
 	"""
@@ -621,7 +626,7 @@ class BorrowChecker:
 			msg = "closure captures borrowed value which cannot escape its original scope"
 		notes = []
 		capture_ids = self._captured_loan_binding_ids(lam)
-		for loan in state.loans:
+		for loan in sorted(state.loans, key=_loan_source_order):
 			if loan.ref_binding_id in capture_ids and loan.max_escape < required:
 				name = self.binding_names.get(loan.ref_binding_id, "?") if self.binding_names else "?"
 				notes.append(f"captured borrow of `{name}` restricts escape level to {loan.max_escape.name}")
@@ -1166,8 +1171,8 @@ class BorrowChecker:
 		return False
 
 	def _conflicting_loans(self, state: _FlowState, place: Place) -> List[Loan]:
-		"""The active loans that a use of `place` can conflict with."""
-		return [ln for ln in state.loans if not ln.by_iterator and self._places_overlap(place, ln.place)]
+		"""The active loans that a use of `place` can conflict with, in source order: diagnostics report the first one."""
+		return sorted((ln for ln in state.loans if not ln.by_iterator and self._places_overlap(place, ln.place)), key=_loan_source_order)
 
 	def _places_overlap(self, a: Place, b: Place) -> bool:
 		"""

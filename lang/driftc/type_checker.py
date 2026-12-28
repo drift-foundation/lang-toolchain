@@ -6926,7 +6926,7 @@ class TypeChecker:
 		locals: List[LocalId] = []
 		param_binding_ids: dict[str, int] = {}
 		if param_types:
-			wanted = set(param_types.keys())
+			wanted = param_types.keys()
 			if preseed_scope_bindings:
 				for name in wanted:
 					bid = preseed_scope_bindings.get(name)

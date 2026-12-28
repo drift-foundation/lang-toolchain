@@ -344,6 +344,39 @@ on an empty stderr after exit 134 sees the diagnostic instead.  A
 `Int` (461168601842738790 on 64 bits) as "no limit" must pass a real estimate.  No
 runtime signature or layout changed, so `DRIFT_RT_ABI_VERSION` stays 23.
 
+### The emitted IR no longer depends on Python's string-hash seed
+
+**LANGUAGE_BUG (toolchain determinism).**  Compiling the same sources twice gave
+different LLVM IR, and so different binaries: the order of phi operands and the SSA
+name suffixes changed from build to build (about 10,000 diff lines for a
+125,000-line program).  Program behaviour was not affected, but a build could not
+be identified by its hash.  Reported by PushCoin on 0.38.0.
+
+**Cause.**  Python randomizes string hashes per process, and SSA construction
+(`stage4/ssa.py`) iterated sets of block names: definition sites, dominance
+frontiers, successors and dominator-tree children.  The order in which it walked
+the dominator tree decided the suffixes and the order of the phi operands.
+
+**Fix.**  SSA construction keeps those collections in block order.  The other
+places where a set's order could reach an output now use a stable order too: the
+definition order of synthesized wrappers and the function table in package-consumer
+builds, module numbering for packages without impl metadata, source files with
+identical content, the export tables, and which conflicting borrow, import cycle,
+alias cycle or unmet struct requirement a diagnostic reports first.  The compiler
+does not set or require `PYTHONHASHSEED`.
+
+**What still differs between two builds.**  The build-info document carries a UTC
+time stamp, in the `.drift_build_info` section and in the string behind
+`std.meta.build_info()`.  To compare two IR files, drop those lines.
+
+**Visible change.**  When a use conflicts with several active borrows, the
+diagnostic now always names the one created first in the source; before, it could
+name a different one in each run.
+
+Pinned by `lang/tests/driver/test_ir_deterministic_across_hash_seeds.py`, which
+compiles two programs under two hash seeds and compares the IR.  No runtime
+boundary or package format changed, so `DRIFT_RT_ABI_VERSION` stays 23.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

@@ -2506,13 +2506,14 @@ def parse_drift_workspace_to_hir(
 		_set_active_source_manager(prev_source_manager)
 		return {}, table, {}, {}, {}, [_p_diag(message="no input files", severity="error")]
 
-	def _sort_key_for_path(path: Path) -> tuple[str]:
+	# Path breaks the tie between files with identical bytes.
+	def _sort_key_for_path(path: Path) -> tuple[str, str]:
 		try:
 			data = path.read_bytes()
 		except OSError:
 			data = b""
 		digest = hashlib.sha256(data).hexdigest()
-		return (digest,)
+		return (digest, str(path))
 
 	paths = sorted({p.resolve() for p in paths}, key=_sort_key_for_path)
 	# Deterministic-output normalization for test harnesses (the historical
@@ -3250,15 +3251,15 @@ def parse_drift_workspace_to_hir(
 		exports_consts_by_module[mid] = exported_consts
 		exports_traits_by_module[mid] = exported_traits
 		star_reexports_by_module[mid] = star_reexports
-		exported_const_origins_by_module[mid] = {n: (mid, n) for n in exported_consts}
+		exported_const_origins_by_module[mid] = {n: (mid, n) for n in sorted(exported_consts)}
 		exported_type_origins_by_module[mid] = {
-			"structs": {n: (mid, n) for n in exported_types.get("structs") or set()},
-			"variants": {n: (mid, n) for n in exported_types.get("variants") or set()},
-			"exceptions": {n: (mid, n) for n in exported_types.get("exceptions") or set()},
-			"interfaces": {n: (mid, n) for n in exported_types.get("interfaces") or set()},
-			"aliases": {n: (mid, n) for n in exported_types.get("aliases") or set()},
+			"structs": {n: (mid, n) for n in sorted(exported_types.get("structs") or set())},
+			"variants": {n: (mid, n) for n in sorted(exported_types.get("variants") or set())},
+			"exceptions": {n: (mid, n) for n in sorted(exported_types.get("exceptions") or set())},
+			"interfaces": {n: (mid, n) for n in sorted(exported_types.get("interfaces") or set())},
+			"aliases": {n: (mid, n) for n in sorted(exported_types.get("aliases") or set())},
 		}
-		exported_trait_origins_by_module[mid] = {n: (mid, n) for n in exported_traits}
+		exported_trait_origins_by_module[mid] = {n: (mid, n) for n in sorted(exported_traits)}
 		reexported_value_targets_by_module[mid] = {}
 		reexported_type_targets_by_module[mid] = {"structs": {}, "variants": {}, "exceptions": {}, "interfaces": {}, "aliases": {}}
 		reexported_const_targets_by_module[mid] = {}
@@ -4244,7 +4245,7 @@ def parse_drift_workspace_to_hir(
 			vis.add(n)
 			stack.append(n)
 			onstack.add(n)
-			for m in deps.get(n, set()):
+			for m in sorted(deps.get(n, set())):
 				if m not in merged_programs:
 					continue
 				if m not in vis:
@@ -6007,7 +6008,7 @@ def _lower_parsed_program_to_hir(
 				)
 				return
 			visiting.add(name)
-			for dep in alias_graph.get(name, set()):
+			for dep in sorted(alias_graph.get(name, set())):
 				_visit(dep, stack + [name])
 			visiting.remove(name)
 			visited.add(name)
