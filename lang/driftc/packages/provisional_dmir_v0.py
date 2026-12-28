@@ -35,6 +35,37 @@ from lang.driftc.core.function_key import FunctionKey, function_key_to_obj
 from lang.driftc.traits.world import TraitKey
 
 
+# The one payload format this compiler writes and reads.  The manifest writer
+# (`driftc --emit-package`), the module payload writer
+# (`encode_module_payload_v0`) and the reader's check (`payload_refusal`) all
+# take the kind and the number from here.  Before 1.0 there is no second
+# reader: a payload with any other version is refused, and the package must be
+# rebuilt.  Raise the number whenever the encoded payload changes, which
+# includes any change to the HIR dataclasses or to the names inside them
+# (`hir_funcs` and the generic templates carry HIR as it is).
+#
+# 3: `HTryExprArm.binder_id`; `match` arm binders are named
+#    `__match_binder_.<N>_<source>` (`core/internal_names.py`).  A version-2
+#    payload has them as `__match_binder_<N>_<source>`, which this compiler
+#    takes for source names.
+PAYLOAD_KIND: str = "provisional-dmir"
+PAYLOAD_VERSION: int = 3
+
+
+def payload_refusal(payload_kind: object, payload_version: object) -> str | None:
+	"""Why this compiler cannot read a module payload, or None if it can.
+
+	The text names the kind and version found and the version required.
+	"""
+	if payload_kind == PAYLOAD_KIND and type(payload_version) is int and payload_version == PAYLOAD_VERSION:
+		return None
+	return (
+		f"unsupported package payload (payload_kind {payload_kind!r}, payload_version {payload_version!r}); "
+		f"this compiler reads only payload_kind {PAYLOAD_KIND!r}, payload_version {PAYLOAD_VERSION}: "
+		f"rebuild the package with this compiler"
+	)
+
+
 def _float64_bits_hex(value: float) -> str:
 	"""Encode a Python float as IEEE754 bits for deterministic JSON."""
 	bits = struct.unpack("<Q", struct.pack("<d", value))[0]
@@ -1828,8 +1859,8 @@ def encode_module_payload_v0(
 	trait_meta_obj = list(trait_metadata or [])
 	impl_headers_obj = list(impl_headers or [])
 	return {
-		"payload_kind": "provisional-dmir",
-		"payload_version": 2,
+		"payload_kind": PAYLOAD_KIND,
+		"payload_version": PAYLOAD_VERSION,
 		"unstable_format": True,
 		"module_id": module_id,
 		"exports": {

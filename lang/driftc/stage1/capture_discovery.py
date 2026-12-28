@@ -12,6 +12,7 @@ def _cap_diag(*args, **kwargs):
 		kwargs["phase"] = "typecheck"
 	return Diagnostic(*args, **kwargs)
 
+from lang.driftc.core.internal_names import match_binder_source_name
 from lang.driftc.core.span import Span
 from lang.driftc.core.types_core import TypeKind
 from lang.driftc.stage1 import closures as C
@@ -117,7 +118,7 @@ def discover_captures(
 	used_root_names: dict[int, set[str]] = {}
 
 	# Binders of the match and catch arms around the node being walked.  A catch binder has no binding id before type
-	# checking (and none at all in a `try` expression), so a use of it is recognized by its name inside the arm.
+	# checking, when stage 1 discovers captures, so a use of it is recognized by its name inside the arm.
 	arm_binder_names: list[str] = []
 	lambda_local_ids: Set[H.BindingId] = set()
 	lambda_local_names: Set[str] = set()
@@ -480,7 +481,9 @@ def discover_captures(
 			if use is None:
 				continue
 			if use.write or use.borrow_mut or use.mutated:
+				# The source spelling: a `match` arm binder has an invented name.
 				name = explicit_names.get(root_id, "value")
+				name = match_binder_source_name(name) or name
 				span = use.span if use.span != Span() else cap.span
 				diags.append(
 					_cap_diag(

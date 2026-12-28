@@ -10,15 +10,17 @@ At this stage we normalize HIR into canonical forms expected by stage2:
 
 from __future__ import annotations
 
+from typing import Iterable
+
 from . import hir_nodes as H
 from .borrow_materialize import BorrowMaterializeRewriter
-from .node_ids import assign_node_ids, assign_callsite_ids, validate_callsite_ids
+from .node_ids import assign_node_ids, assign_callsite_ids, validate_callsite_ids, iter_hir_walk
 from .place_canonicalize import PlaceCanonicalizeRewriter
 from lang.driftc.core.span import Span
 
 
 
-def _assign_missing_binding_ids(block: H.HBlock) -> None:
+def _assign_missing_binding_ids(block: H.HBlock, reserved_ids: Iterable[int] = ()) -> None:
 	"""
 	Assign binding ids to normalized temps introduced without ids.
 
@@ -175,6 +177,20 @@ def _assign_missing_binding_ids(block: H.HBlock) -> None:
 				_scan_block(stmt.block)
 
 	_scan_block(block)
+	# The scan above follows the forms it names and no others (not an `assert`,
+	# not a capture list, not the binder of a `match` or `catch` arm).  A new
+	# id must differ from EVERY id the block carries and from the ids of the
+	# function's parameters, which may be named nowhere in the body or only in
+	# a place the scan does not reach: a temporary with a parameter's id is
+	# that parameter to every later pass, and the block is written to packages
+	# as it leaves here.
+	for obj in iter_hir_walk(block):
+		for present in (getattr(obj, "binding_id", None), getattr(obj, "binder_id", None), *(obj.binder_ids if isinstance(obj, H.HMatchArm) else ())):
+			if isinstance(present, int) and present > max_id:
+				max_id = present
+	for reserved in reserved_ids:
+		if isinstance(reserved, int) and reserved > max_id:
+			max_id = reserved
 	next_id = max_id + 1
 
 	scope_stack: list[dict[str, int]] = [{}]
@@ -343,7 +359,7 @@ def normalize_hir(block: H.HBlock) -> H.HBlock:
 	# User-source `DiagnosticValue::*` was already rejected at the
 	# parser/checker boundary (Slice 7a `E_DV_PUBLIC_REMOVED`), and
 	# stdlib has no such usage either.
-	_assign_missing_binding_ids(block)
+	_assign_missing_binding_ids(block, (param_binding_ids or {}).values())
 	# Ensure stable per-function NodeIds for typed side tables.
 	assign_node_ids(block, start=1)
 	assign_callsite_ids(block, start=0)

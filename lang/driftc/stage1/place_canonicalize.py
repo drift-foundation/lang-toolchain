@@ -125,6 +125,7 @@ class PlaceCanonicalizeRewriter:
 					binder=arm.binder,
 					block=self.rewrite_block(arm.block),
 					loc=arm.loc,
+					binder_id=arm.binder_id,
 				)
 				for arm in stmt.catches
 			]
@@ -316,6 +317,7 @@ class PlaceCanonicalizeRewriter:
 						block=arm_block,
 						result=arm_result,
 						loc=arm.loc,
+						binder_id=arm.binder_id,
 					)
 				)
 			return [], H.HTryExpr(attempt=attempt, arms=new_arms, loc=expr.loc)

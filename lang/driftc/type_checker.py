@@ -1311,6 +1311,19 @@ class TypeChecker:
 				walk_stmt(stmt)
 
 		walk_block(body)
+		# The walk above follows the statement and expression forms it names
+		# and no others (`assert` is not among them).  This one visits every
+		# node, so the counter starts above EVERY id the body carries: a
+		# fresh id must never be one that is already in the HIR.
+		for obj in iter_hir_walk(body):
+			bump(obj)
+			arm_id = getattr(obj, "binder_id", None)
+			if isinstance(arm_id, int) and arm_id > max_id:
+				max_id = arm_id
+			if isinstance(obj, H.HMatchArm):
+				for arm_binder_id in obj.binder_ids:
+					if isinstance(arm_binder_id, int) and arm_binder_id > max_id:
+						max_id = arm_binder_id
 		self._next_binding_id = max_id + 1
 
 	def _format_ctor_signature_list(
@@ -2556,6 +2569,18 @@ class TypeChecker:
 			max_preseed = max(preseed_binding_types)
 			if self._next_binding_id <= max_preseed:
 				self._next_binding_id = max_preseed + 1
+		# The parameters' DECLARED binding ids: the map the caller supplies,
+		# else the one stage 1 recorded on the function's block.  They are
+		# RESERVED here, before any fresh id is allocated: a parameter that the
+		# body never reads has no `HVar` for `_seed_binding_id_counter` to see,
+		# so a fresh id for a catch binder or a temporary could otherwise be
+		# the parameter's own.  Two bindings with one id share every side
+		# table, and MIR lowering gives them one slot.
+		declared_param_ids: Mapping[str, int] | None = preseed_scope_bindings if preseed_scope_bindings else getattr(body, "param_binding_ids", None)
+		for reserved_ids in (preseed_scope_bindings, declared_param_ids):
+			for reserved in (reserved_ids or {}).values():
+				if isinstance(reserved, int) and self._next_binding_id <= reserved:
+					self._next_binding_id = reserved + 1
 		if callable_registry is not None:
 			# Fill ONLY missing callsite ids; trust the unique ids already
 			# assigned upstream (parse / normalize via assign_callsite_ids +
@@ -3433,9 +3458,9 @@ class TypeChecker:
 				base_name = None
 				if hasattr(H, "HPlaceExpr") and isinstance(place_expr, getattr(H, "HPlaceExpr")):
 					if isinstance(place_expr.base, H.HVar):
-						base_name = place_expr.base.name
+						base_name = user_facing_binding_name(place_expr.base.name)
 				elif isinstance(place_expr, H.HVar):
-					base_name = place_expr.name
+					base_name = user_facing_binding_name(place_expr.name)
 				has_deref = any(isinstance(p, DerefProj) for p in place.projections)
 				if not has_deref:
 					if place.base.local_id is None:
@@ -4444,7 +4469,7 @@ class TypeChecker:
 				_implicit_const_share_marks.add(int(expr.node_id))
 				return
 			# G4: route binder name through user_facing_binding_name so
-			# the internal `__match_binder_<n>_<src>` form never leaks
+			# the internal `__match_binder_.<n>_<src>` form never leaks
 			# into copy diagnostics for match-arm binders.
 			user_name = user_facing_binding_name(name) if name else name
 			if copy_status is None:
@@ -6927,14 +6952,31 @@ class TypeChecker:
 		param_binding_ids: dict[str, int] = {}
 		if param_types:
 			wanted = param_types.keys()
-			if preseed_scope_bindings:
+			if declared_param_ids:
 				for name in wanted:
-					bid = preseed_scope_bindings.get(name)
+					bid = declared_param_ids.get(name)
 					if bid is not None:
 						param_binding_ids[name] = bid
 			else:
+				# No declaration map (HIR decoded from a package, a lambda
+				# body, hand-built HIR): a parameter's id is the id of a read
+				# of its name that is NOT a binding declared inside the body.
+				# A nested `val e` that shadows an unread parameter `e` is a
+				# binding of its own; taking its id for the parameter's made
+				# the two share one identity and one MIR slot.
+				declared_in_body: set[int] = set()
+				for _decl in iter_hir_walk(body):
+					if isinstance(_decl, (H.HLet, H.HLocalConst, H.HParam)) and _decl.binding_id is not None:
+						declared_in_body.add(int(_decl.binding_id))
+					elif isinstance(_decl, H.HMatchArm):
+						declared_in_body.update(int(b) for b in _decl.binder_ids)
+					elif isinstance(_decl, (H.HCatchArm, H.HTryExprArm)) and _decl.binder_id is not None:
+						declared_in_body.add(int(_decl.binder_id))
+				# A reference to a parameter is an `HVar` or an entry of a
+				# capture list (`captures(copy e)`): the entry carries the
+				# captured binding's id and may be its only use.
 				def _scan_param_binds(obj: object) -> None:
-					if isinstance(obj, H.HVar) and obj.binding_id is not None and obj.name in wanted:
+					if isinstance(obj, (H.HVar, H.HExplicitCapture)) and obj.binding_id is not None and obj.name in wanted and int(obj.binding_id) not in declared_in_body:
 						prev = param_binding_ids.get(obj.name)
 						if prev is None or obj.binding_id < prev:
 							param_binding_ids[obj.name] = obj.binding_id
@@ -6953,6 +6995,10 @@ class TypeChecker:
 							_scan_param_binds(v)
 
 				_scan_param_binds(body)
+		# Whatever the source of a parameter's id, no fresh id may equal it.
+		for reserved in param_binding_ids.values():
+			if isinstance(reserved, int) and self._next_binding_id <= reserved:
+				self._next_binding_id = reserved + 1
 		self_binding_id = param_binding_ids.get("self")
 		self_param_allows_mut_borrow = False
 		if self_binding_id is not None and sig is not None:
@@ -7980,6 +8026,27 @@ class TypeChecker:
 									root_id = scope[cap.name]
 									cap.binding_id = root_id
 									break
+						elif cap.name is not None:
+							# A capture names the binding that is in scope where
+							# the lambda stands, as a read of the name does
+							# (`HVar` above).  The id stage 1 recorded is older
+							# than the bindings the checker itself brings into
+							# scope: in `catch e { (| | captures(copy e) ...) }`
+							# stage 1 knew no binder and recorded an outer `e`.
+							# The lambda's own scope (the last one) is skipped:
+							# it holds the lambda's parameters and earlier
+							# captures, not what the capture list can name.
+							for scope in reversed(scope_bindings[:-1]):
+								if cap.name not in scope:
+									continue
+								scoped_id = scope[cap.name]
+								scoped_name = binding_names.get(scoped_id)
+								if scoped_name is not None and scoped_name != cap.name:
+									continue
+								if scoped_id != root_id:
+									root_id = scoped_id
+									cap.binding_id = scoped_id
+								break
 						if root_id is None:
 							continue
 						capture_kinds[int(root_id)] = cap.kind
@@ -8047,7 +8114,7 @@ class TypeChecker:
 									except Exception:
 										is_copy = False
 									# Diagnostic-name hygiene: `cap.name` may be the
-									# internal `__match_binder_<N>_<source>` form when
+									# internal `__match_binder_.<N>_<source>` form when
 									# the lambda lives inside a match-arm body and the
 									# capture references an arm binder (rewritten by
 									# `_rename_expr`'s HLambda branch in
@@ -10076,7 +10143,7 @@ class TypeChecker:
 							span = getattr(diag, "span", None)
 							if span is not None and span.file is None and span.line is None and span.column is None:
 								diag.notes.append(f"in '{function_symbol(fn_id)}'")
-								diag.notes.append(f"borrow base '{place.base.name}' (binding_id={place.base.local_id})")
+								diag.notes.append(f"borrow base '{user_facing_binding_name(place.base.name)}' (binding_id={place.base.local_id})")
 							diagnostics.append(diag)
 					# Detect a deref projection anywhere in the place and validate the corresponding
 					# reference expression is `&mut`.
@@ -10443,7 +10510,7 @@ class TypeChecker:
 							_implements_share = False
 						if not _implements_share:
 							_ty_name = self.type_table.get(_share_root_ty).name or f"typeid={_share_root_ty}"
-							_disp_name = _share_root_name or "x"
+							_disp_name = user_facing_binding_name(_share_root_name) if _share_root_name else "x"
 							_is_copy = False
 							try:
 								_is_copy = bool(self.type_table.copy_status(_share_root_ty))
@@ -10704,19 +10771,15 @@ class TypeChecker:
 							binding_types[bid] = self._error
 							binding_names[bid] = arm.binder
 							binding_mutable[bid] = False
-							# NOTE: no binder_id recording here — HTryExprArm
-							# deliberately carries none.  Expression-form
-							# arms are DEMONSTRABLY UNAFFECTED by the
-							# sibling-name identity defect: the borrow
-							# checker's name-keyed catch-entry marking is a
-							# STATEMENT-form (HTry CFG) path only, and the
-							# expression-form sibling-name pin in
-							# test_catch_binder_sibling_name_reuse.py
-							# compiles and runs green without any identity
-							# plumbing.  If expression-form arms ever grow a
-							# catch-entry marking path, extend HTryExprArm
-							# with binder_id THEN.
 							binding_place_kind[bid] = PlaceKind.LOCAL
+							# Record the binder's binding identity ON THE ARM,
+							# as the statement form does: MIR lowering names
+							# the binder's slot from it.  Without it lowering
+							# had to find the id by scanning the arm for a use
+							# of the name, which found none for an unused
+							# binder and none inside `throw`, so the binder
+							# shared the slot of whatever else had its name.
+							arm.binder_id = bid
 							# Slice 7a (0.31.62, 2026-05-05): expression-form
 							# `try expr catch X(e) { ... e.field ... }` must
 							# register the typed-catch binder so HField on `e`

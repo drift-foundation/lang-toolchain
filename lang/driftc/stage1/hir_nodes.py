@@ -341,7 +341,7 @@ class HExplicitCapture(HNode):
 	a `match` arm and explicitly captures one of the arm binders,
 	`lower_match`'s alpha-rename pass (`_rename_expr` HLambda branch
 	in `ast_to_hir.py`) rewrites the capture `name` to the internal
-	`__match_binder_<N>_<source>` form and propagates the binder's
+	`__match_binder_.<N>_<source>` form and propagates the binder's
 	persistent `binding_id` (allocated by `lower_match` BEFORE the arm
 	block is lowered) to keep the capture, the body's `HVar`, and the
 	synthesized `share_value`'s subject all referring to the same
@@ -474,6 +474,12 @@ class HTryExprArm:
 
 	The block must ultimately produce a value (checked later); control-flow
 	statements are not allowed in expression-form catch arms.
+
+	binder_id: the binder's BINDING IDENTITY, as on `HCatchArm`: set by the
+	    type checker when it allocates the arm-scoped binding, and carried
+	    by every pass that rebuilds the arm.  MIR lowering names the
+	    binder's slot from it, so a binder that the arm never reads, or
+	    that has the name of another binding, still gets its own slot.
 	"""
 
 	event_fqn: Optional[str]
@@ -481,6 +487,7 @@ class HTryExprArm:
 	block: "HBlock"
 	result: Optional[HExpr]
 	loc: Span = field(default_factory=Span)
+	binder_id: Optional[BindingId] = None
 
 
 @dataclass
@@ -640,11 +647,13 @@ class HCatchArm(HStmt):
 	event_fqn: canonical FQN of the exception/event to match (None = catch-all)
 	binder: local name to bind the Error to inside the arm (None = no binder)
 	binder_id: the binder's BINDING IDENTITY, set by the type checker
-	    when it allocates the arm-scoped binding.  Downstream passes
-	    (borrow checker catch-entry initialization) must use THIS, not
-	    the source name: sibling arms may reuse the same source name
-	    (`catch A(e) {} catch B(e) {}`), and name-keyed lookups resolve
-	    to the wrong arm's binding (the "uninitialized 'e'" defect).
+	    when it allocates the arm-scoped binding, and carried by every
+	    pass that rebuilds the arm.  Downstream passes (borrow checker
+	    catch-entry initialization, the slot name in MIR lowering) must
+	    use THIS, not the source name: sibling arms may reuse the same
+	    source name (`catch A(e) {} catch B(e) {}`), and name-keyed
+	    lookups resolve to the wrong arm's binding (the "uninitialized
+	    'e'" defect; a read of 0 through the first arm's slot).
 	block: handler body
 	"""
 

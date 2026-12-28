@@ -34,27 +34,21 @@ def _chk_diag(*args, **kwargs):
 
 
 def user_facing_binding_name(name: str) -> str:
-	"""Strip internal-only binding-name prefixes for user-facing
-	diagnostics, recovering the source spelling.
+	"""Recover the source spelling of an internal binding name for
+	user-facing diagnostics.
 
-	Handles `__match_binder_<counter>_<source>` (synthesized
-	by `lang/driftc/stage1/ast_to_hir.py` to give match-arm binders
-	function-scoped uniqueness) and `__shadowing_<counter>_<source>`
-	(a variable that hides the receiver of a leading-dot expression).
-	The internal name is implementation detail; user diagnostics must
-	spell the source name.  `__recv<counter>` holds a receiver that has
-	no name in the source.
+	Handles the `match` arm binder name that
+	`lang/driftc/stage1/ast_to_hir.py` synthesizes to give arm binders
+	function-scoped uniqueness (`core/internal_names.py::match_binder_name`)
+	and `__shadowing_<counter>_<source>` (a variable that hides the
+	receiver of a leading-dot expression).  The internal name is
+	implementation detail; user diagnostics must spell the source name.
+	`__recv<counter>` holds a receiver that has no name in the source.
 
-	**Compiler-reserved prefix.**  `__match_binder_` is reserved for
-	the HIR lowering pass — it sits alongside other internal
-	identifiers like `__borrow_tmp` (cf. `stage2/ownership_normalization.py`,
-	`borrow_checker_pass.py`).  Any local that begins
-	`__match_binder_<digits>_<rest>` is treated as compiler-generated
-	and unmangled here.  In the unlikely event a user-authored
-	identifier matches that exact regex, its diagnostic will display
-	the suffix only; this is acceptable because the `__`-prefix
-	namespace is already documented as compiler-internal across the
-	codebase.
+	Of the `match` binder names only one made by `match_binder_name` is
+	unmangled.  It contains a `.`, which no source identifier can, so a
+	binding that a program itself calls `__match_binder_1_e` is shown as
+	written.
 
 	Defense-in-depth: callers that emit diagnostics referencing a
 	binding by its HIR-level name should route through this helper.
@@ -62,10 +56,11 @@ def user_facing_binding_name(name: str) -> str:
 	`lang/tests/driver/test_match_binder_diagnostic_hygiene.py` is
 	that no user diagnostic message contains `__match_binder_`.
 	"""
-	for prefix in ("__match_binder_", "__shadowing_"):
-		if not name.startswith(prefix):
-			continue
-		rest = name[len(prefix):]
+	source_name = match_binder_source_name(name)
+	if source_name is not None:
+		return user_facing_binding_name(source_name)
+	if name.startswith("__shadowing_"):
+		rest = name[len("__shadowing_"):]
 		i = 0
 		while i < len(rest) and rest[i].isdigit():
 			i += 1
@@ -77,6 +72,7 @@ def user_facing_binding_name(name: str) -> str:
 
 from lang.driftc.core.function_id import FunctionId, function_symbol
 from lang.driftc.core.span import Span
+from lang.driftc.core.internal_names import match_binder_source_name
 from lang.driftc.core.types_protocol import TypeEnv
 from lang.driftc.checker.catch_arms import CatchArmInfo, validate_catch_arms
 from lang.driftc.core.type_resolve_common import resolve_opaque_type

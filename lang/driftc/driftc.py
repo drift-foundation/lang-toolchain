@@ -211,6 +211,9 @@ from lang.driftc.core.function_key import FunctionKey, function_key_from_obj, fu
 from lang.driftc.id_registry import IdRegistry
 from lang.driftc.packages.provisional_dmir_v0 import (
 	_BUILTIN_TYPE_NAMES,
+	PAYLOAD_KIND,
+	PAYLOAD_VERSION,
+	payload_refusal,
 	decode_declared_throws_event_fqns,
 	decode_hir_funcs,
 	decode_generic_templates,
@@ -5271,7 +5274,17 @@ def compile_stubbed_funcs(
 						)
 						handle.status = "failed"
 						continue
-				inst_hir = normalize_hir(template_hir)
+				# The instantiation gets nodes of its own.  Normalization builds
+				# new statements and arms and keeps the expressions below them,
+				# so a body normalized from the template itself shares every
+				# read (`HVar`) with the template's body, and this
+				# instantiation's check writes its binding ids into the
+				# template.  That shows where the checker allocates an id per
+				# check: a catch binder.  The template's arm kept its own id,
+				# the shared read got the instantiation's, and the borrow check
+				# of the template found a read of a binding that no arm had
+				# initialized (`use of uninitialized 'e'`).
+				inst_hir = normalize_hir(copy.deepcopy(template_hir))
 				_clear_var_binding_ids(inst_hir)
 				normalized_hirs_by_id[inst_fn_id] = inst_hir
 				mod_name = getattr(inst_fn_id, "module", None) or "main"
@@ -6553,6 +6566,7 @@ def compile_stubbed_funcs(
 				binding_names=getattr(typed_fns_by_id.get(fn_id), "binding_names", None),
 				binding_types=getattr(typed_fns_by_id.get(fn_id), "binding_types", None),
 				typed_mode=typed_mode,
+				param_binding_ids=getattr(typed_fns_by_id.get(fn_id), "param_bindings", None),
 			)
 			try:
 				lower.lower_function_body(hir_norm)
@@ -7634,6 +7648,7 @@ def compile_stubbed_funcs(
 					# is missing → SSA "load before store" ICE.
 					binding_names=getattr(hidden_typed_fn, "binding_names", None),
 					typed_mode=_typed_mode_for(hidden_typed_fn, shared_type_table, not _has_error(hidden_typed.diagnostics)),
+					param_binding_ids=getattr(hidden_typed_fn, "param_bindings", None),
 				)
 			lower._lambda_is_callback = bool(getattr(spec, "is_callback_lambda", False))
 			if spec.has_captures:
@@ -7928,6 +7943,7 @@ def compile_stubbed_funcs(
 				binding_names=getattr(_lf_typed, "binding_names", None),
 				binding_types=getattr(_lf_typed, "binding_types", None),
 				typed_mode=typed_mode,
+				param_binding_ids=getattr(_lf_typed, "param_bindings", None),
 			)
 			try:
 				_lf_lower.lower_function_body(_lf_hir)
@@ -8192,6 +8208,7 @@ def compile_stubbed_funcs(
 				# comment on the hidden-lambda HIRToMIR construction above).
 				binding_names=getattr(lambda_typed_fn, "binding_names", None),
 				typed_mode=_typed_mode_for(lambda_typed_fn, shared_type_table, not _has_error(lambda_result.diagnostics)),
+				param_binding_ids=getattr(lambda_typed_fn, "param_bindings", None),
 			)
 			for param in lam.params:
 				if getattr(param, "binding_id", None) is not None:
@@ -12346,13 +12363,17 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 				payload = mod.payload
 				if not isinstance(payload, dict):
 					continue
-				_pv = payload.get("payload_version")
-				if payload.get("payload_kind") != "provisional-dmir" or _pv != 2:
-					raise AssertionError(
-						f"unsupported package payload kind/version "
-						f"(kind={payload.get('payload_kind')!r}, version={_pv!r}); "
-						f"this compiler requires payload_version 2 (HIR-based)"
-					)
+				# The one check of the payload format (kind and version); the
+				# text comes from the same place as the number the writers use.
+				_pv_refusal = payload_refusal(payload.get("payload_kind"), payload.get("payload_version"))
+				if _pv_refusal is not None:
+					_pv_pkg_id = pkg.manifest.get("package_id") if isinstance(getattr(pkg, "manifest", None), dict) else None
+					msg = f"package {_pv_pkg_id!r}, module {mid!r} ({pkg.path}): {_pv_refusal}"
+					if args.json:
+						_emit_compile_json({"exit_code": 1, "diagnostics": [{"phase": "package", "message": msg, "severity": "error", "file": "<package>", "line": None, "column": None}]})
+					else:
+						print(f"{_package_label()}:?:?: error: {msg}", file=sys.stderr)
+					return 1
 				hir_obj = payload.get("hir_funcs")
 				if not isinstance(hir_obj, dict) or not hir_obj:
 					continue
@@ -13094,6 +13115,10 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 			param_types=param_types,
 			param_mutable=param_mutable,
 			return_type=sig.return_type_id if sig is not None else None,
+			# The parameters' declared binding ids, as `compile_stubbed_funcs`
+			# passes them: this result is the one lowering uses when packages
+			# are consumed (`Pass1State.typed_fns`).
+			preseed_scope_bindings=getattr(hir_block, "param_binding_ids", None),
 			callable_registry=callable_registry,
 			impl_index=global_impl_index,
 			trait_index=global_trait_index,
@@ -14174,8 +14199,8 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 			"build_epoch": str(args.package_build_epoch) if args.package_build_epoch else None,
 			"unsigned": True,
 			"unstable_format": True,
-			"payload_kind": "provisional-dmir",
-			"payload_version": 2,
+			"payload_kind": PAYLOAD_KIND,
+			"payload_version": PAYLOAD_VERSION,
 			"modules": manifest_modules,
 			"blobs": manifest_blobs,
 		}

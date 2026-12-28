@@ -1,0 +1,95 @@
+// An owned parameter that its function never reads still has a binding and a slot of its own.
+// No read of the parameter carries its binding id, so that id has to come from the declaration:
+// - a nested `val` with the parameter's name must not be taken for the parameter;
+// - a catch binder (which gets a fresh id from the type checker) must not be given the parameter's id.
+// Either way the two used to share one slot.  Every function prints the `destroy` of its parameter, once.
+//
+// `unread_owner_catch_all` and `unread_owner_typed` must stay the FIRST functions of the file: their parameter then
+// has one of the lowest binding ids of the module, which is where the checker starts counting fresh ids for a body
+// that has no binding of its own.  The six arms cover the ids 1 to 6.
+module main;
+import std.core as core;
+import std.console as console;
+
+pub error A { n: Int, tag: String }
+
+pub struct D { pub name: String }
+
+fn unread_owner_catch_all(e: D) nothrow -> Int {
+	return (try fa(1) catch e { 1 }) + (try fa(2) catch e { 2 }) + (try fa(3) catch e { 3 }) + (try fa(4) catch e { 4 }) + (try fa(5) catch e { 5 }) + (try fa(6) catch e { 6 });
+}
+
+fn unread_owner_typed(e: D) nothrow -> Int {
+	return (try fa(1) catch A(e) { e.n } catch { 90 }) + (try fa(2) catch A(e) { e.n } catch { 90 }) + (try fa(3) catch A(e) { e.n } catch { 90 }) + (try fa(4) catch A(e) { e.n } catch { 90 }) + (try fa(5) catch A(e) { e.n } catch { 90 }) + (try fa(6) catch A(e) { e.n } catch { 90 });
+}
+
+implement core.Destructible for D {
+	pub fn destroy(var self: D) nothrow -> Void { console.println(f"  drop {self.name}"); return; }
+}
+
+fn mk(s: String) nothrow -> D { return D(name = s); }
+fn fa(n: Int) -> Int { if n >= 0 { throw A(n = n, tag = "tag_payload_long_enough_to_be_heap" + "x"); } return n; }
+
+fn unread_owner_nested_val(e: D, k: Bool) nothrow -> Int {
+	var s = 0;
+	if k { val e = 5; s = s + e; }
+	console.println("  after if");
+	return s;
+}
+
+fn unread_owner_nested_droppable(e: D, k: Bool) nothrow -> Int {
+	var s = 0;
+	if k { val e = mk("inner_" + "e"); s = s + e.name.byte_length(); }
+	console.println("  after if");
+	return s;
+}
+
+fn unread_owner_stmt_catch(e: D) nothrow -> Int {
+	var s = 0;
+	try { s = s + fa(7); } catch A(e) { s = s + e.n; } catch { s = 99; }
+	console.println("  after try");
+	return s;
+}
+
+fn unread_owner_stmt_catch_unused(e: D) nothrow -> Int {
+	var s = 0;
+	try { s = s + fa(7); } catch e { s = s + 1; }
+	console.println("  after try");
+	return s;
+}
+
+fn unread_lambda_param_nested_val(k: Bool) nothrow -> Int {
+	return (|e: D, flag: Bool| => { var s = 0; if flag { val e = 5; s = s + e; } return s; })(mk("outer_" + "e"), k);
+}
+
+fn second_param_unread(a: Int, e: D) nothrow -> Int {
+	return a + (try fa(1) catch e { 1 }) + (try fa(2) catch e { 2 }) + (try fa(3) catch e { 3 });
+}
+
+fn show(r: Int) nothrow -> Void { console.println(f"  result {r}"); return; }
+
+pub fn main() nothrow -> Int {
+	console.println("unread_owner_catch_all");
+	show(unread_owner_catch_all(mk("outer_" + "e")));
+	console.println("unread_owner_typed");
+	show(unread_owner_typed(mk("outer_" + "e")));
+	console.println("unread_owner_nested_val true");
+	show(unread_owner_nested_val(mk("outer_" + "e"), true));
+	console.println("unread_owner_nested_val false");
+	show(unread_owner_nested_val(mk("outer_" + "e"), false));
+	console.println("unread_owner_nested_droppable true");
+	show(unread_owner_nested_droppable(mk("outer_" + "e"), true));
+	console.println("unread_owner_nested_droppable false");
+	show(unread_owner_nested_droppable(mk("outer_" + "e"), false));
+	console.println("unread_owner_stmt_catch");
+	show(unread_owner_stmt_catch(mk("outer_" + "e")));
+	console.println("unread_owner_stmt_catch_unused");
+	show(unread_owner_stmt_catch_unused(mk("outer_" + "e")));
+	console.println("unread_lambda_param_nested_val true");
+	show(unread_lambda_param_nested_val(true));
+	console.println("unread_lambda_param_nested_val false");
+	show(unread_lambda_param_nested_val(false));
+	console.println("second_param_unread");
+	show(second_param_unread(10, mk("outer_" + "e")));
+	return 0;
+}

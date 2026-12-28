@@ -8,7 +8,7 @@ from typing import Callable, Optional
 
 from lang.driftc.infer import InferContext, InferError, InferErrorKind, InferResult
 from lang.driftc import debug as drift_debug
-from lang.driftc.checker import FnSignature
+from lang.driftc.checker import FnSignature, user_facing_binding_name
 from lang.driftc.core.types_core import (
 	FunctionId,
 	GenericTypeExpr,
@@ -6923,7 +6923,7 @@ def resolve_call_expr(
 					if len(param_types) != len(expr.args):
 						if drift_debug.enabled("call_resolve"):
 							print(f"[call_resolve] binding mismatch name={expr.fn.name} param_len={len(param_types)} arg_len={len(expr.args)} arg_types={arg_types}", file=_debug_stderr)
-						diagnostics.append(_tc_diag(message=f"no matching overload for function '{expr.fn.name}' with args {_fmt_overload_args(ctx, arg_types)}", severity="error", span=getattr(expr, "loc", Span())))
+						diagnostics.append(_tc_diag(message=f"no matching overload for function '{user_facing_binding_name(expr.fn.name)}' with args {_fmt_overload_args(ctx, arg_types)}", severity="error", span=getattr(expr, "loc", Span())))
 						return record_expr(expr, ctx.unknown_ty)
 					# Parameter-directed auto-borrow, same engine as direct
 					# calls: a bare place at a `&T`/`&mut T` fn-pointer param

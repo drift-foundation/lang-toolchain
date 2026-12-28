@@ -1,0 +1,51 @@
+// A catch binder is one binding per arm, whatever it is called and however the arm uses it.
+// Here a later arm reuses the name of an earlier arm's binder and uses it only inside a `throw`, or only as the value
+// of `throw e`.  The slot of such a binder used to be found by looking for a read of the name in the arm; the search
+// did not look inside `throw`, so the error was stored in one slot and read from another: `e.n` read 0.
+module main;
+import std.console as console;
+
+pub error A { n: Int, tag: String }
+pub error B { n: Int }
+
+fn fa(n: Int) -> Int { if n >= 0 { throw A(n = n, tag = "tag_payload_long_enough_to_be_heap" + "x"); } return n; }
+
+fn stmt_form(n: Int) -> Int {
+	var s = 0;
+	try { s = s + fa(n); } catch A(e) { s = s + e.n; } catch { s = 90; }
+	try { s = s + fa(n + 1); } catch A(e) { throw B(n = e.n); }
+	return s;
+}
+
+fn stmt_form_three_arms(n: Int) -> Int {
+	var s = 0;
+	try { s = s + fa(n); } catch A(e) { s = s + e.n; } catch { s = 90; }
+	try { s = s + fa(n + 1); } catch A(e) { s = s + e.n; } catch { s = 90; }
+	try { s = s + fa(n + 2); } catch A(e) { throw B(n = e.n + s); }
+	return s;
+}
+
+fn expr_form(n: Int) -> Int {
+	val a = try fa(n) catch A(e) { e.n } catch { 90 };
+	val b = try fa(n + 1) catch A(e) { if a >= 0 { throw B(n = e.n + a); } 0 } catch { 90 };
+	return a + b;
+}
+
+fn thrown_whole(n: Int) -> Int {
+	var s = 0;
+	try { s = s + fa(n); } catch e { s = s + 1; }
+	try { s = s + fa(n + 1); } catch e { throw e; }
+	return s;
+}
+
+pub fn main() nothrow -> Int {
+	val r1 = try stmt_form(4) catch B(x) { x.n } catch { 77 };
+	console.println(f"stmt_form {r1}");
+	val r2 = try stmt_form_three_arms(4) catch B(x) { x.n } catch { 77 };
+	console.println(f"stmt_form_three_arms {r2}");
+	val r3 = try expr_form(4) catch B(x) { x.n } catch { 77 };
+	console.println(f"expr_form {r3}");
+	val r4 = try thrown_whole(4) catch A(x) { x.n } catch { 77 };
+	console.println(f"thrown_whole {r4}");
+	return 0;
+}

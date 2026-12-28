@@ -56,6 +56,7 @@ from lang.driftc.impl_index import ImplMeta, ImplMethodMeta
 from lang.driftc.parser import ast as parser_ast
 from lang.driftc.stage1 import hir_nodes as H
 from lang.driftc.core.span import Span
+from lang.driftc.core.internal_names import match_binder_name
 from lang.driftc.traits.linked_world import LinkedWorld
 from lang.driftc.traits.solver import (
 	Env as TraitEnv,
@@ -1100,29 +1101,29 @@ def _build_const_share_hir_variant(
 	# different binding_ids to the two `key` binders and MIR
 	# lowering ends up with an asymmetry between the pattern-binding
 	# store (uses raw `bname`) and the result-expression read (uses
-	# `_canonical_local`, which suffixes to `key__b<N>` on the
+	# `_canonical_local`, which suffixes to `key.b<N>` on the
 	# second arm).  SSA multi-block rename then fails with "load
-	# before store for local 'key__b<N>'" -- the sgw-stub
+	# before store for local 'key.b<N>'" -- the sgw-stub
 	# 2026-05-17 `variant_repro.drift` regression.  Counter is
 	# local because the names just need to be unique within this
 	# synthesized fn; no need to share across compilations.
 	#
-	# The `__match_binder_*` shape is load-bearing: `_canonical_local`
-	# at `lang/driftc/stage2/hir_to_mir.py:1123-1125` recognizes this
-	# prefix and skips the binding-id-based suffix path entirely --
-	# the same special-case that keeps user-source binders safe.
-	# Using any other prefix would re-hit the suffix bug.
+	# The `match_binder_name` shape is load-bearing: `_canonical_local`
+	# in `lang/driftc/stage2/hir_to_mir.py` recognizes it
+	# (`is_match_binder_name`) and skips the binding-id-based suffix
+	# path entirely -- the same special-case that keeps user-source
+	# binders safe.  Any other name would re-hit the suffix bug.
 	binder_counter = 0
 	for arm_data, arm_paths in zip(cand.variant_arms, variant_arm_paths):
 		# Binder names: localize per-arm.  Each binder gets a fresh
 		# globally-unique internal name; the original schema field
 		# name is retained as the suffix for debug readability
-		# (so `__match_binder_3_key` is easy to trace back to the
+		# (so `__match_binder_.3_key` is easy to trace back to the
 		# `BadType(key, ...)` arm in any IR dump).
 		orig_binders: List[str] = list(arm_data.field_names)
 		internal_binders: List[str] = []
 		for orig in orig_binders:
-			internal_binders.append(f"__match_binder_{binder_counter}_{orig}")
+			internal_binders.append(match_binder_name(binder_counter, orig))
 			binder_counter += 1
 		# Per-binder result-side value: `binder.const_share()` for
 		# ConstShare-path fields, plain `HVar(binder)` for

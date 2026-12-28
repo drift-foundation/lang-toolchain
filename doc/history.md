@@ -696,6 +696,132 @@ Tests: `lang/tests/driver/test_lambda_captures_in_nested_bodies.py` (immediate
 and boxed lambdas, compiled and run; use after move, borrow conflicts, unlisted
 names).
 
+### Every binding has a slot of its own, whatever it is called
+
+**LANGUAGE_BUG: a catch binder or a local could share the storage of another binding.**
+MIR lowering gave two bindings one slot in these cases.  The results were a wrong
+value, an internal compiler error (`field place base is not a struct (checker
+bug)`), a clang type mismatch or a Python traceback.
+
+- **A later catch arm that reuses a binder name and uses it only inside `throw`.**
+  In `try { .. } catch A(e) { .. }  try { .. } catch A(e) { throw B(n = e.n); }` the
+  second `e.n` read 0.  Lowering found a binder's slot by looking for a read of the
+  name in the arm, and did not look inside `throw`: the error was stored in one slot
+  and read from another.  The expression form of the same program was rejected with a
+  spanless `use of uninitialized 'e'`: the borrow checker had the same search.
+- **A catch binder that its arm never reads, with the name of an owned local.**  The
+  search found nothing, and the caught error was stored over the local.
+- **A catch binder, or a `val` in a nested block, with the name of an owned
+  parameter**, of a function or of a lambda, read or not: it got the parameter's
+  slot.
+- **An owned parameter that its function never reads**, next to another binding of
+  its name.  The type checker then had no read to take the parameter's identity from.
+  With a nested `val e` it took the local's (when a package was consumed, as with the
+  deployed stdlib): the program compiled and the parameter was never destroyed.  With
+  catch binders in a body that declares nothing else, a binder could be given the
+  parameter's identity (codegen error `phi with mixed incoming types`).
+- **A `val e` directly in the body of a function with a parameter `e`**.  The local
+  took the parameter's identity and its slot: the incoming value was never destroyed,
+  or was destroyed when the local was initialized, before the function's end.
+- **A package function that reads its parameter `e` only in an `assert`** and has a
+  catch binder `e`: a program that consumed the package was rejected (`use of
+  uninitialized 'e'`), because the binder was given the parameter's identity.
+- **A package function that names its parameter only in a capture list**
+  (`captures(copy e)` on a lambda that does not read `e`): in a program that consumed
+  the package, the parameter got a new identity and the capture kept the old one
+  (the compiler stopped with `SSA: load before store for local '__b1'`).  With an
+  argument such as `*(&(3 + 4))` in that function, the temporary made for it had
+  been given the parameter's identity before the package was written.
+- **A capture list inside a catch arm that names the arm's binder, in a function with
+  a parameter of that name** (`catch e { (| | captures(move e) ...)() }` under
+  `fn g(e: Int)`): the lambda captured the parameter, not the caught error.  A
+  lambda that returned `e` gave back the parameter's value; one that moved `e` made
+  the parameter unusable after the `try`.
+- **A catch binder read in a generic function or in a method of a generic type,
+  statement form** (`try { .. } catch A(x) { s = s + x.n; }` in `fn g<T>(..)`): once
+  the function was instantiated the compiler rejected it with `use of uninitialized
+  'x'`.  The body of an instantiation shared its expressions with the template's
+  body, and the check of the instantiation wrote its binder identity into the
+  template's read of `x`.  Each instantiation now has a body of its own.
+- **A source name spelled like a name the compiler invented**: `__match_binder_1_x`
+  next to the first `match` binder `x` of a module, `__match_binder_e` as a
+  parameter and a catch binder, `__imm_env_0` next to an immediately called lambda
+  with captures, `__env_0` as a lambda parameter next to a capture, and `e__b9` next
+  to a shadowing `e` whose binding id is 9.  The grammar accepts all of them.
+
+**Fix.**
+- The type checker records a catch binder's identity on the arm in both `try` forms
+  (`HTryExprArm.binder_id`, as `HCatchArm.binder_id` already did), and every pass
+  that rebuilds an arm keeps it.  Lowering names the slot from it; the search of the
+  arm's body is deleted.  The borrow checker uses it for expression-form arms too.
+- A parameter's slot belongs to the parameter's own binding.  The driver passes the
+  checker's parameter ids to lowering; any other binding with that name gets its own
+  slot.
+- A parameter's binding id is the one its declaration got in stage 1
+  (`HBlock.param_binding_ids`), in every type check, the driver's first one included.
+  The checker reserves the declared ids before it allocates any id of its own.  HIR
+  without that map (a package payload, a lambda body) no longer takes the id of a
+  binding declared inside the body for the parameter's.  Stage 1 records the map
+  before it lowers the body, so a local declared directly in the body cannot replace
+  a parameter in it.  The checker's fresh ids start above every id the body carries,
+  wherever it stands (an `assert` was not looked into), and above every parameter id.
+  Without the map, an entry of a capture list counts as a reference to the parameter
+  it names, as a read does.  Normalization gives its temporaries ids above every id
+  the body carries and above the parameters' ids.
+- A capture list names the binding that is in scope where the lambda stands, as a
+  read of the name does.  Inside a catch arm that is the arm's binder.  A program
+  that used the captured `e` as the shadowed parameter there is now rejected (for
+  example `cannot copy 'e': type 'Error' is not Copy`); name the binder differently
+  to capture the parameter.
+- These invented names now contain a `.`, which no identifier can
+  (`lang/driftc/core/internal_names.py`): `__match_binder_.<N>_<source>`,
+  `<name>.b<id>`, `__imm_env_.<N>`, `__env_.<N>`.  Only a name in the first form is
+  shown by its source spelling in diagnostics; a binding that a program itself calls
+  `__match_binder_1_e` is shown as written.
+- Borrow-check errors show a `match` arm binder by its source name, as the other
+  diagnostics do (`use after move of 'x'`); they printed the invented name.  So does
+  the error for a write through a shared capture when a package is emitted
+  (`capture 'x' is shared; capture &mut x to mutate`), whose suggestion is text to
+  write, the hints of a `share` expression (`copy x`, `move x`), the arity error of a
+  call through a function value (`no matching overload for function 'f'`) and the
+  auto-borrow error (`cannot auto-borrow 'x' as &mut`).
+- Pinned by `lang/tests/driver/test_catch_binder_slot_identity.py` with the e2e
+  cases `catch_binder_sibling_throw_use`, `catch_binder_unused_shadows_owned_local`,
+  `catch_binder_shadows_owned_param`, `source_names_like_invented_names`,
+  `param_unread_owner_keeps_its_slot` and `catch_binder_in_lambda_bodies`, by
+  `lang/tests/driver/test_param_declared_binding_ids.py` (also on the path that
+  consumes a package), by `lang/tests/stage2/test_creation_site_owner_slots.py` and by
+  `lang/tests/borrow_checker/test_try_expr_arm_marks_own_binding.py`.
+
+**Package format: `payload_version` 3.**  A package payload carries HIR, so the new
+field and the new `match` binder names change it.  The compiler reads version 3
+only.  A package built by an earlier compiler is refused:
+
+`package 'acme.lib', module 'acme.lib' (<path>): unsupported package payload
+(payload_kind 'provisional-dmir', payload_version 2); this compiler reads only
+payload_kind 'provisional-dmir', payload_version 3: rebuild the package with this
+compiler`
+
+This is an ordinary `package` diagnostic with exit code 1; a wrong version used to
+stop the compiler with an assertion.  Both writers and the reader take the number
+from one constant (`PAYLOAD_VERSION` in
+`lang/driftc/packages/provisional_dmir_v0.py`).  Pinned by
+`lang/tests/driver/test_package_payload_version.py`.
+
+**Not fixed here.**  A lambda without a capture list that stands in a catch arm and
+uses the arm's binder does not compile: `unknown name 'e'`, or an internal error when
+an outer binding has the binder's name.  List the capture (`captures(move e)`,
+`captures(&e)`), or read the field into a local first.
+
+**Migration.**
+- **Rebuild every package with 0.41.0.**
+- No source change is needed.  Programs that compiled keep their meaning, except the
+  first case above, which now reads the right value, and a parameter shadowed by a
+  `val` of its name, which is now destroyed once, at the end of its function.
+- In debug info a shadowing local is now called `<name>.b<id>` (it was
+  `<name>__b<id>`), and a `match` binder `__match_binder_.<N>_<source>`.
+- No runtime boundary changed, so `DRIFT_RT_ABI_VERSION` stays 23.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

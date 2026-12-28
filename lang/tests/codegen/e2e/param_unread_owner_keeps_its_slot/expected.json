@@ -1,0 +1,5 @@
+{
+  "description": "An owned parameter that its function never reads keeps its own binding and slot: next to catch binders of its name whose fresh ids start at the parameter's (statement and expression form, typed and catch-all), next to a nested `val` of its name (both branches, scalar and droppable), as a lambda parameter, and as a second parameter. Each parameter is destroyed once.",
+  "exit_code": 0,
+  "stdout": "unread_owner_catch_all\n  drop outer_e\n  result 21\nunread_owner_typed\n  drop outer_e\n  result 21\nunread_owner_nested_val true\n  after if\n  drop outer_e\n  result 5\nunread_owner_nested_val false\n  after if\n  drop outer_e\n  result 0\nunread_owner_nested_droppable true\n  drop inner_e\n  after if\n  drop outer_e\n  result 7\nunread_owner_nested_droppable false\n  after if\n  drop outer_e\n  result 0\nunread_owner_stmt_catch\n  after try\n  drop outer_e\n  result 7\nunread_owner_stmt_catch_unused\n  after try\n  drop outer_e\n  result 1\nunread_lambda_param_nested_val true\n  drop outer_e\n  result 5\nunread_lambda_param_nested_val false\n  drop outer_e\n  result 0\nsecond_param_unread\n  drop outer_e\n  result 16\n"
+}

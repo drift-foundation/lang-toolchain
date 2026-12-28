@@ -1,0 +1,131 @@
+// Source bindings whose names look like names the compiler invents for its own slots.
+// The grammar accepts every one of them, so each must be an ordinary binding with a slot of its own.
+// The invented names used to be plain identifiers (`__match_binder_<N>_<src>`, `__imm_env_<N>`, `__env_<N>`,
+// `<name>__b<id>`), so a source binding of the same spelling shared the slot: two values of different types in one
+// place, and the compile failed in lowering or in clang.  Invented names now contain a `.`, which no source name can.
+//
+// The first two functions depend on numbers the compiler chooses: the `match` counter of this module (1 for the first
+// binder in the file) and a binding id.  Keep them first in the file, or they no longer aim at the old names.
+module main;
+import std.core as core;
+import std.console as console;
+
+pub error A { n: Int, tag: String }
+
+pub struct D { pub name: String }
+implement core.Destructible for D {
+	pub fn destroy(var self: D) nothrow -> Void { console.println(f"  drop {self.name}"); return; }
+}
+
+fn local_named_like_first_match_binder(o: Optional<Int>) nothrow -> Int {
+	val __match_binder_1_x = mk("outer_" + "x");
+	val r = match o { Some(x) => { x }, None => { 0 } };
+	console.println(f"  after match {__match_binder_1_x.name}");
+	return r + __match_binder_1_x.name.byte_length();
+}
+
+fn local_named_like_shadow_suffix(k: Bool) nothrow -> Int {
+	val e = mk("one_" + "e"); val e__b9 = "two"; var s = 0;
+	if k { val e = mk("three_" + "e"); s = s + e.name.byte_length(); }
+	console.println(f"  after if {e.name} {e__b9}");
+	return s + e__b9.byte_length() + e.name.byte_length();
+}
+
+fn mk(s: String) nothrow -> D { return D(name = s); }
+fn fa(n: Int) -> Int { if n >= 0 { throw A(n = n, tag = "tag_payload_long_enough_to_be_heap" + "x"); } return n; }
+
+fn param_unused_binder(__match_binder_e: D) nothrow -> Int {
+	var s = 0;
+	try { s = s + fa(7); } catch A(__match_binder_e) { s = s + 1; } catch { s = 99; }
+	console.println(f"  after try {__match_binder_e.name}");
+	return s + __match_binder_e.name.byte_length();
+}
+
+fn param_used_binder(__match_binder_e: D) nothrow -> Int {
+	var s = 0;
+	try { s = s + fa(7); } catch A(__match_binder_e) { s = s + __match_binder_e.n; } catch { s = 99; }
+	console.println(f"  after try {__match_binder_e.name}");
+	return s + __match_binder_e.name.byte_length();
+}
+
+fn param_cond_rethrow(__match_binder_1_e: D, k: Bool) nothrow -> Int {
+	var s = 0;
+	try { s = s + fa(7); } catch __match_binder_1_e { try { if k { rethrow; } } catch { s = s + 1; } s = s + 1; }
+	console.println(f"  after try {__match_binder_1_e.name}");
+	return s + __match_binder_1_e.name.byte_length();
+}
+
+fn param_used_binder_numbered(__match_binder_1_e: D) nothrow -> Int {
+	var s = 0;
+	try { s = s + fa(7); } catch A(__match_binder_1_e) { s = s + __match_binder_1_e.n; } catch { s = 99; }
+	console.println(f"  after try {__match_binder_1_e.name}");
+	return s + __match_binder_1_e.name.byte_length();
+}
+
+fn local_used_binder() nothrow -> Int {
+	val __match_binder_e = mk("outer_" + "e"); var s = 0;
+	try { s = s + fa(7); } catch A(__match_binder_e) { s = s + __match_binder_e.n; } catch { s = 99; }
+	console.println(f"  after try {__match_binder_e.name}");
+	return s + __match_binder_e.name.byte_length();
+}
+
+fn binder_named_like_env_carrier() nothrow -> Int {
+	var s = 0;
+	try { s = s + fa(7); } catch A(__imm_env_0) { val z = mk("cap_" + "z"); s = s + (| | captures(move z) => { return z.name.byte_length(); })(); s = s + __imm_env_0.n; } catch { s = 99; }
+	return s;
+}
+
+fn local_named_like_env_carrier() nothrow -> Int {
+	val __imm_env_0 = mk("outer_" + "e"); val z = mk("cap_" + "z");
+	val r = (| | captures(move z) => { return z.name.byte_length(); })();
+	console.println(f"  after call {__imm_env_0.name}");
+	return r + __imm_env_0.name.byte_length();
+}
+
+fn lambda_param_named_like_env_param() nothrow -> Int {
+	val z = mk("cap_" + "z");
+	return (|__env_0: D| captures(move z) => { return z.name.byte_length() + __env_0.name.byte_length(); })(mk("par_" + "p"));
+}
+
+fn capture_named_like_env_param() nothrow -> Int {
+	val __env_0 = 30;
+	return (|p: D| captures(copy __env_0) => { return __env_0 + p.name.byte_length(); })(mk("par_" + "p"));
+}
+
+fn callback_param_named_like_env_param() nothrow -> Int {
+	val z = mk("cap_" + "z");
+	val cb: core.Callback1<Int, Int> = core.callback1(|__env_0: Int| captures(move z) nothrow => { return z.name.byte_length() + __env_0; });
+	return cb.call(30);
+}
+
+fn show(r: Int) nothrow -> Void { console.println(f"  result {r}"); return; }
+
+pub fn main() nothrow -> Int {
+	console.println("local_named_like_first_match_binder");
+	show(local_named_like_first_match_binder(Optional<Int>::Some(40)));
+	console.println("local_named_like_shadow_suffix");
+	show(local_named_like_shadow_suffix(true));
+	console.println("param_unused_binder");
+	show(param_unused_binder(mk("outer_" + "e")));
+	console.println("param_used_binder");
+	show(param_used_binder(mk("outer_" + "e")));
+	console.println("param_cond_rethrow true");
+	show(param_cond_rethrow(mk("outer_" + "e"), true));
+	console.println("param_cond_rethrow false");
+	show(param_cond_rethrow(mk("outer_" + "e"), false));
+	console.println("param_used_binder_numbered");
+	show(param_used_binder_numbered(mk("outer_" + "e")));
+	console.println("local_used_binder");
+	show(local_used_binder());
+	console.println("binder_named_like_env_carrier");
+	show(binder_named_like_env_carrier());
+	console.println("local_named_like_env_carrier");
+	show(local_named_like_env_carrier());
+	console.println("lambda_param_named_like_env_param");
+	show(lambda_param_named_like_env_param());
+	console.println("capture_named_like_env_param");
+	show(capture_named_like_env_param());
+	console.println("callback_param_named_like_env_param");
+	show(callback_param_named_like_env_param());
+	return 0;
+}

@@ -1,0 +1,66 @@
+// A catch binder that the arm never reads, with the name of an owned local of the enclosing function.
+// The binder is a binding of its own: the caught error must not be stored in the outer local's slot.
+// It used to be, because the binder's slot was found by looking for a read of the name in the arm.
+// The outer value is read after the `try` and destroyed once.
+module main;
+import std.core as core;
+import std.console as console;
+
+pub error A { n: Int, tag: String }
+
+pub struct D { pub name: String }
+implement core.Destructible for D {
+	pub fn destroy(var self: D) nothrow -> Void { console.println(f"  drop {self.name}"); return; }
+}
+
+fn mk(s: String) nothrow -> D { return D(name = s); }
+fn fa(n: Int) -> Int { if n >= 0 { throw A(n = n, tag = "tag_payload_long_enough_to_be_heap" + "x"); } return n; }
+
+fn typed_binder() nothrow -> Int {
+	val e = mk("outer_" + "e"); var s = 0;
+	try { s = s + fa(7); } catch A(e) { s = s + 1; } catch { s = 99; }
+	console.println(f"  after try {e.name}");
+	return s + e.name.byte_length();
+}
+
+fn catch_all_binder() nothrow -> Int {
+	val e = mk("outer_" + "e"); var s = 0;
+	try { s = s + fa(7); } catch e { s = s + 1; }
+	console.println(f"  after try {e.name}");
+	return s + e.name.byte_length();
+}
+
+fn typed_binder_expr_form() nothrow -> Int {
+	val e = mk("outer_" + "e");
+	val s = try fa(7) catch A(e) { 1 } catch { 99 };
+	console.println(f"  after try {e.name}");
+	return s + e.name.byte_length();
+}
+
+fn catch_all_binder_expr_form() nothrow -> Int {
+	val e = mk("outer_" + "e");
+	val s = try fa(7) catch e { 1 };
+	console.println(f"  after try {e.name}");
+	return s + e.name.byte_length();
+}
+
+fn no_error() nothrow -> Int {
+	val e = mk("outer_" + "e"); var s = 0;
+	try { s = s + fa(0 - 1); } catch A(e) { s = s + 100; } catch { s = 99; }
+	console.println(f"  after try {e.name}");
+	return s + e.name.byte_length();
+}
+
+pub fn main() nothrow -> Int {
+	console.println("typed_binder");
+	console.println(f"  result {typed_binder()}");
+	console.println("catch_all_binder");
+	console.println(f"  result {catch_all_binder()}");
+	console.println("typed_binder_expr_form");
+	console.println(f"  result {typed_binder_expr_form()}");
+	console.println("catch_all_binder_expr_form");
+	console.println(f"  result {catch_all_binder_expr_form()}");
+	console.println("no_error");
+	console.println(f"  result {no_error()}");
+	return 0;
+}

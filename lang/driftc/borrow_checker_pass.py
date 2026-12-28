@@ -53,6 +53,7 @@ from lang.driftc.borrow_checker import (
 from lang.driftc.core.diagnostics import Diagnostic
 from lang.driftc.core.function_id import FunctionId
 from lang.driftc.core.span import Span
+from lang.driftc.core.internal_names import is_match_binder_name
 from lang.driftc.core.types_core import ContainsRef, TypeKind, TypeTable, TypeId
 from lang.driftc.checker import FnSignature, user_facing_binding_name
 from lang.driftc.method_registry import CallableDecl
@@ -633,14 +634,14 @@ class BorrowChecker:
 		for loan in sorted(state.loans, key=_loan_source_order):
 			if loan.ref_binding_id in capture_ids and loan.max_escape < required:
 				name = self.binding_names.get(loan.ref_binding_id, "?") if self.binding_names else "?"
-				notes.append(f"captured borrow of `{name}` restricts escape level to {loan.max_escape.name}")
+				notes.append(f"captured borrow of `{user_facing_binding_name(name)}` restricts escape level to {loan.max_escape.name}")
 				break
 		if not notes and self._has_ref_valued_move_or_copy_capture(lam):
 			for cap in lam.captures or []:
 				if self._capture_holds_reference(cap):
 					name = self.binding_names.get(int(cap.key.root_local), "?") if self.binding_names else "?"
 					notes.append(
-						f"captured `{name}` holds a reference value; the closure would carry the raw "
+						f"captured `{user_facing_binding_name(name)}` holds a reference value; the closure would carry the raw "
 						"pointer past the frame that supplied it"
 					)
 					break
@@ -997,11 +998,11 @@ class BorrowChecker:
 			# Match-arm binders are compiler-synthesized names and may not always
 			# carry a stable binding id through every lowering path. Treat them as
 			# initialized when first observed at use-site.
-			if str(place.base.name).startswith("__match_binder_"):
+			if is_match_binder_name(str(place.base.name)):
 				self._set_state(state, place, PlaceState.VALID)
 				curr = PlaceState.VALID
 			else:
-				self._diagnostic(f"use of uninitialized '{place.base.name}'", span)
+				self._diagnostic(f"use of uninitialized '{user_facing_binding_name(place.base.name)}'", span)
 				return
 		mut_loan = None
 		for loan in self._conflicting_loans(state, place):
@@ -1009,7 +1010,7 @@ class BorrowChecker:
 				mut_loan = loan
 				break
 		if mut_loan is not None:
-			self._diagnostic(f"cannot read '{place.base.name}' while it is mutably borrowed", span)
+			self._diagnostic(f"cannot read '{user_facing_binding_name(place.base.name)}' while it is mutably borrowed", span)
 			self._emit_loan_notes(mut_loan, self._current_block_id)
 			return
 		ty = self._type_of_place(place)
@@ -1133,7 +1134,7 @@ class BorrowChecker:
 		if self._reject_move_of_borrowed_capture(place, span):
 			return
 		for loan in self._conflicting_loans(state, place):
-			self._diagnostic(f"cannot move '{place.base.name}' while borrowed", span)
+			self._diagnostic(f"cannot move '{user_facing_binding_name(place.base.name)}' while borrowed", span)
 			self._emit_loan_notes(loan, self._current_block_id)
 			return
 		self._set_state(state, place, PlaceState.MOVED)
@@ -1148,7 +1149,7 @@ class BorrowChecker:
 		if self._reject_move_of_borrowed_capture(place, span):
 			return
 		for loan in self._conflicting_loans(state, place):
-			self._diagnostic(f"cannot move '{place.base.name}' while borrowed", span)
+			self._diagnostic(f"cannot move '{user_facing_binding_name(place.base.name)}' while borrowed", span)
 			self._emit_loan_notes(loan, self._current_block_id)
 			return
 		self._set_state(state, place, PlaceState.MOVED)
@@ -1161,7 +1162,7 @@ class BorrowChecker:
 			captured = self._place_from_capture_key(cap.key)
 			if captured is None or not self._places_overlap(place, captured):
 				continue
-			self._diagnostic(f"cannot move '{place.base.name}': the closure captures it by reference", span, code="E_MOVE_OF_BORROWED_CAPTURE")
+			self._diagnostic(f"cannot move '{user_facing_binding_name(place.base.name)}': the closure captures it by reference", span, code="E_MOVE_OF_BORROWED_CAPTURE")
 			self._note("captured here", cap.span)
 			return True
 		return False
@@ -1316,7 +1317,7 @@ class BorrowChecker:
 			span = self._current_stmt_span
 		curr = self._state_for(state, place)
 		if curr is PlaceState.MOVED or curr is PlaceState.UNINIT:
-			self._diagnostic(f"cannot borrow from moved or uninitialized '{place.base.name}'", span)
+			self._diagnostic(f"cannot borrow from moved or uninitialized '{user_facing_binding_name(place.base.name)}'", span)
 			return
 		if kind is LoanKind.MUT and self.binding_mutable is not None:
 			has_deref = any(isinstance(p, DerefProj) for p in place.projections)
@@ -1332,25 +1333,25 @@ class BorrowChecker:
 						if any(ty is not None and self.type_table.get(ty).kind is TypeKind.REF and self.type_table.get(ty).ref_mut for ty in (base_ty, self._type_of_place(place))):
 							pass
 						else:
-							self._diagnostic(f"cannot take mutable borrow of immutable binding '{place.base.name}'", span)
+							self._diagnostic(f"cannot take mutable borrow of immutable binding '{user_facing_binding_name(place.base.name)}'", span)
 							return
 					else:
-						self._diagnostic(f"cannot take mutable borrow of immutable binding '{place.base.name}'", span)
+						self._diagnostic(f"cannot take mutable borrow of immutable binding '{user_facing_binding_name(place.base.name)}'", span)
 						return
 			# A reassignable reference binding does not grant write access to its referent.
 			if self._leads_through_ref(place, shared_only=True):
-				self._diagnostic(f"cannot take mutable borrow through shared reference while accessing '{place.base.name}'", span)
+				self._diagnostic(f"cannot take mutable borrow through shared reference while accessing '{user_facing_binding_name(place.base.name)}'", span)
 				return
 		for loan in self._conflicting_loans(state, place):
 			if kind is LoanKind.SHARED and loan.kind is LoanKind.MUT:
 				self._diagnostic(
-					f"cannot take shared borrow while mutable borrow active on '{place.base.name}'",
+					f"cannot take shared borrow while mutable borrow active on '{user_facing_binding_name(place.base.name)}'",
 					span,
 				)
 				self._emit_loan_notes(loan, self._current_block_id)
 				return
 			if kind is LoanKind.MUT:
-				self._diagnostic(f"cannot take mutable borrow while borrow active on '{place.base.name}'", span)
+				self._diagnostic(f"cannot take mutable borrow while borrow active on '{user_facing_binding_name(place.base.name)}'", span)
 				self._emit_loan_notes(loan, self._current_block_id)
 				return
 		state.loans.add(
@@ -1382,7 +1383,7 @@ class BorrowChecker:
 		Returns True when the write is permitted, False when rejected.
 		"""
 		for loan in self._conflicting_loans(state, place):
-			self._diagnostic(f"cannot write to '{place.base.name}' while it is borrowed", span)
+			self._diagnostic(f"cannot write to '{user_facing_binding_name(place.base.name)}' while it is borrowed", span)
 			self._emit_loan_notes(loan, self._current_block_id)
 			return False
 		return True
@@ -2744,9 +2745,19 @@ class BorrowChecker:
 				arm_state = _FlowState(place_states=dict(before.place_states), loans=set(before.loans))
 				arm_locals |= self._block_local_ids(try_arm.block)
 				if try_arm.binder is not None:
-					bids = self._binding_ids_for_name_in_block(try_arm.block, try_arm.binder)
-					if try_arm.result is not None:
-						self._collect_binding_ids_for_name_in_expr(try_arm.result, try_arm.binder, bids)
+					# THE ARM'S OWN BINDING IDENTITY, EXCLUSIVELY, when present, as
+					# for a statement-form arm (see the catch entry in `_transfer_block`).
+					# The name-keyed collection finds the EARLIEST binding of the
+					# name plus the ids of the reads it happens to walk; it does not
+					# walk a `throw`, so a later sibling arm that used its binder
+					# only there was reported as uninitialized.  It runs ONLY when
+					# no identity was recorded (HIR that the checker has not seen).
+					if try_arm.binder_id is not None:
+						bids: Set[int] = {int(try_arm.binder_id)}
+					else:
+						bids = self._binding_ids_for_name_in_block(try_arm.block, try_arm.binder)
+						if try_arm.result is not None:
+							self._collect_binding_ids_for_name_in_expr(try_arm.result, try_arm.binder, bids)
 					self._mark_binder_valid(arm_state, try_arm.binder, bids)
 					arm_locals |= bids
 				arm_end = self._run_arm(expr, try_arm.block, try_arm.result, arm_state, live_after_try, consume=consume, escapes=escapes)

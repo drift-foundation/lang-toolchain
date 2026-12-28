@@ -30,7 +30,7 @@ from dataclasses import dataclass
 import copy
 import hashlib
 import os
-from typing import List, Set, Mapping, Optional
+from typing import Iterable, List, Set, Mapping, Optional
 
 from lang.driftc import stage1 as H
 from lang.driftc import debug as drift_debug
@@ -65,6 +65,7 @@ from lang.driftc.checker import FnSignature
 from lang.driftc.core.function_id import FunctionId, FunctionRefId, FunctionRefKind, function_symbol
 from lang.driftc.core.container_ids import ARRAY_CONTAINER_ID, STRING_CONTAINER_ID
 from lang.driftc.core.span import Span
+from lang.driftc.core.internal_names import hidden_env_param_name, immediate_env_local_name, is_match_binder_name, shadowing_local_name
 from lang.driftc.core.types_core import (
 	ContainsRef,
 	TypeKind,
@@ -377,12 +378,17 @@ class HIRToMIR:
 		binding_names: Mapping[int, str] | None = None,
 		binding_types: Mapping[int, TypeId] | None = None,
 		typed_mode: str | bool = False,
+		param_binding_ids: Iterable[int] | None = None,
 	):
 		"""
 		Create a lowering context.
 
 			`exc_env` (optional) maps exception FQNs to event codes so
 			throw lowering can emit real codes instead of placeholders.
+
+			`param_binding_ids` are the checker's binding ids of this
+			function's parameters (`TypedFn.param_bindings`).  The driver
+			always passes them.  See `_canonical_local`.
 			"""
 		self.b = builder
 		# Stack of (continue_target, break_target, scope_index, break_seen) for nested loops.
@@ -594,6 +600,12 @@ class HIRToMIR:
 		# decisions.
 		self._cleanup_hook_counter: int = 0
 		self._local_binding_ids: set[int] = set()
+		# The checker's binding ids of the parameters.  A parameter's raw
+		# name is the slot of these bindings and of no other (see
+		# `_canonical_local`).  Stored before the loop below asks for the
+		# slot of every typed binding.  None: the caller has no checker
+		# identities (hand-built HIR in unit tests).
+		self._param_binding_ids: frozenset[int] | None = frozenset(int(b) for b in param_binding_ids) if param_binding_ids is not None else None
 		# Scope-aware set of `val ^x` captures active at the current throw site.
 		self._capture_scope_stack: list[list[int]] = []
 		self._active_captured_locals: dict[int, _CapturedLocal] = {}
@@ -1405,13 +1417,29 @@ class HIRToMIR:
 		"""
 		Map a binding id to a unique local name, avoiding collisions on shadowed names.
 
-		We prefer the original name when unused; otherwise suffix with the binding id.
+		We prefer the source name when no other binding of the function has
+		it; otherwise the name is `shadowing_local_name(source, id)`, which
+		no program can write, so it cannot meet a source name either.
+
+		A parameter's raw name is the slot the caller filled.  It belongs to
+		that parameter's binding id only: a catch binder, a `val` in a nested
+		block or any other binding with the parameter's name gets a slot of
+		its own.  The answer must not depend on when it is asked: the
+		constructor asks for every typed binding before any statement is
+		lowered.  Without `param_binding_ids` (hand-built HIR in unit tests,
+		which has no checker identities) the raw name goes to a binding that
+		no `let` has declared so far.
+
+		A `match` arm binder already has a function-unique invented name
+		(`match_binder_name`) and keeps it whatever its id is.  Only that
+		form takes this shortcut; a source binding that merely looks like one
+		(`__match_binder_e`) is named like any other.
 		"""
 		if binding_id is None and fallback == "_":
 			name = f"__discard{self.b.new_temp()}"
 			self._reserved_names.add(name)
 			return name
-		if fallback.startswith("__match_binder_"):
+		if is_match_binder_name(fallback):
 			self._reserved_names.add(fallback)
 			return fallback
 		if binding_id is None:
@@ -1419,10 +1447,17 @@ class HIRToMIR:
 		existing = self._binding_locals.get(binding_id)
 		if existing:
 			return existing
-		if binding_id not in self._local_binding_ids and fallback in self.b.func.params:
+		if fallback in self.b.func.params:
+			if self._param_binding_ids is not None:
+				owns_param_slot = binding_id in self._param_binding_ids
+			else:
+				owns_param_slot = binding_id not in self._local_binding_ids
+		else:
+			owns_param_slot = False
+		if owns_param_slot:
 			name = fallback
 		elif fallback in self._reserved_names or fallback in self._binding_locals.values():
-			name = f"{fallback}__b{binding_id}"
+			name = shadowing_local_name(fallback, binding_id)
 		else:
 			name = fallback
 		self._binding_locals[binding_id] = name
@@ -2083,7 +2118,7 @@ class HIRToMIR:
 							# Canonicalize the binder's DESTINATION local so the pattern store uses
 							# the same binding-id-canonical name that binder reads use elsewhere
 							# (_canonical_local).  Without this, a second loop reusing a binder NAME
-							# stores `x` but reads `x__b<id>`, producing SSA 'load before store'.
+							# stores `x` but reads `x.b<id>`, producing SSA 'load before store'.
 							# Legacy HIR without binder_ids falls back to the raw name (id=None).
 							_binder_id = _arm_binder_ids[_bi] if _bi < len(_arm_binder_ids) else None
 							binder_local = self._canonical_local(_binder_id, bname)
@@ -5541,7 +5576,7 @@ class HIRToMIR:
 				env_name = f"__lambda_env_{lambda_id}"
 			field_names = [f"c{i}" for i in range(len(lam.captures))]
 			env_ty = self._type_table.declare_struct(module_id=mod, name=env_name, field_names=field_names)
-			env_local = f"__imm_env_{lambda_id}"
+			env_local = immediate_env_local_name(lambda_id)
 			self.b.ensure_local(env_local)
 			env_vals: list[M.ValueId] = []
 			# Build a binding_id → HExplicitCapture map so the SHARE
@@ -5667,7 +5702,7 @@ class HIRToMIR:
 			hidden_name = f"__lambda_{base}_{lambda_id}"
 		hidden_fn_id = FunctionId(module=mod, name=hidden_name, ordinal=0)
 		hidden_symbol = function_symbol(hidden_fn_id)
-		hidden_env_local = f"__env_{lambda_id}"
+		hidden_env_local = hidden_env_param_name(lambda_id)
 		param_type_ids: list[TypeId] = []
 		param_names: list[str] = []
 		if has_captures:
@@ -5963,7 +5998,7 @@ class HIRToMIR:
 			hidden_name = f"__lambda_cb_{base}_{lambda_id}"
 		hidden_fn_id = FunctionId(module=mod, name=hidden_name, ordinal=0)
 		hidden_symbol = function_symbol(hidden_fn_id)
-		hidden_env_local = f"__env_{lambda_id}"
+		hidden_env_local = hidden_env_param_name(lambda_id)
 		param_type_ids: list[TypeId] = []
 		param_names: list[str] = []
 		if has_captures:
@@ -8872,8 +8907,7 @@ class HIRToMIR:
 			if arm.binder:
 				self.b.emit(M.MoveOut(dest=err_again, local=error_local, ty=error_ty))
 				self._local_types[err_again] = error_ty
-				binder_id = self._find_binder_binding_id(arm.binder, arm.block, arm.result)
-				binder_local = self._canonical_local(binder_id, arm.binder)
+				binder_local = self._canonical_local(self._catch_binder_id(arm), arm.binder)
 				# materialize-audit: allow consumed
 				# Explicit MoveOut + DropValue at lines ~7295-7299
 				# below handles release at try-expr arm exit; scope
@@ -10434,8 +10468,7 @@ class HIRToMIR:
 			if arm.binder:
 				self.b.emit(M.MoveOut(dest=err_again, local=error_local, ty=error_ty))
 				self._local_types[err_again] = error_ty
-				binder_id = self._find_binder_binding_id(arm.binder, arm.block)
-				binder_local = self._canonical_local(binder_id, arm.binder)
+				binder_local = self._canonical_local(self._catch_binder_id(arm), arm.binder)
 				# materialize-audit: allow consumed
 				# Explicit MoveOut + DropValue at lines ~8608-8612
 				# below handles release at catch-arm exit.  Same
@@ -12435,145 +12468,20 @@ class HIRToMIR:
 				return known
 		return self._binding_types.get(int(key.root_local))
 
-	def _find_binder_binding_id(self, binder: str, block: H.HBlock, result_expr: H.HExpr | None = None) -> int | None:
-		found: int | None = None
+	def _catch_binder_id(self, arm: H.HCatchArm | H.HTryExprArm) -> int | None:
+		"""Binding id of a catch arm's named binder, as the checker recorded
+		it on the arm (`binder_id`, both `try` forms).
 
-		def walk_expr(expr: H.HExpr) -> None:
-			nonlocal found
-			if found is not None:
-				return
-			if isinstance(expr, H.HVar) and expr.name == binder and expr.binding_id is not None:
-				found = int(expr.binding_id)
-				return
-			if isinstance(expr, H.HPlaceExpr):
-				base = expr.base
-				if isinstance(base, H.HVar) and base.name == binder and base.binding_id is not None:
-					found = int(base.binding_id)
-					return
-				for proj in expr.projections:
-					if isinstance(proj, H.HPlaceIndex):
-						walk_expr(proj.index)
-				return
-			if isinstance(expr, H.HCall):
-				walk_expr(expr.fn)
-				for a in expr.args:
-					walk_expr(a)
-				for kw in expr.kwargs:
-					walk_expr(kw.value)
-				return
-			if isinstance(expr, H.HMethodCall):
-				walk_expr(expr.receiver)
-				for a in expr.args:
-					walk_expr(a)
-				for kw in expr.kwargs:
-					walk_expr(kw.value)
-				return
-			if isinstance(expr, H.HField):
-				walk_expr(expr.subject)
-				return
-			if isinstance(expr, H.HIndex):
-				walk_expr(expr.subject)
-				walk_expr(expr.index)
-				return
-			if isinstance(expr, H.HBorrow):
-				walk_expr(expr.subject)
-				return
-			if isinstance(expr, H.HTryExpr):
-				walk_expr(expr.attempt)
-				for arm in expr.arms:
-					walk_block(arm.block)
-					if arm.result is not None:
-						walk_expr(arm.result)
-				return
-			if hasattr(H, "HUnsafeExpr") and isinstance(expr, getattr(H, "HUnsafeExpr")):
-				walk_block(expr.body)
-				walk_expr(expr.result)
-				return
-			if isinstance(expr, H.HMatchExpr):
-				walk_expr(expr.scrutinee)
-				for arm in expr.arms:
-					walk_block(arm.block)
-					if arm.result is not None:
-						walk_expr(arm.result)
-				return
-			if isinstance(expr, H.HUnary):
-				walk_expr(expr.expr)
-				return
-			if isinstance(expr, H.HBinary):
-				walk_expr(expr.left)
-				walk_expr(expr.right)
-				return
-			if isinstance(expr, H.HTernary):
-				walk_expr(expr.cond)
-				walk_expr(expr.then_expr)
-				walk_expr(expr.else_expr)
-				return
-			if isinstance(expr, H.HArrayLiteral):
-				for e in expr.elements:
-					walk_expr(e)
-				return
-			if hasattr(H, "HMapLiteral") and isinstance(expr, getattr(H, "HMapLiteral")):
-				for e in expr.entries:
-					walk_expr(e.key)
-					walk_expr(e.value)
-				return
-			if isinstance(expr, H.HFString):
-				for h in expr.holes:
-					walk_expr(h.expr)
-				return
-
-		def walk_stmt(stmt: H.HStmt) -> None:
-			nonlocal found
-			if found is not None:
-				return
-			if isinstance(stmt, H.HExprStmt):
-				walk_expr(stmt.expr)
-				return
-			if isinstance(stmt, H.HReturn) and stmt.value is not None:
-				walk_expr(stmt.value)
-				return
-			if isinstance(stmt, H.HLocalConst):
-				return  # literal value, no expressions to walk
-			if isinstance(stmt, H.HLet) and stmt.value is not None:
-				walk_expr(stmt.value)
-				return
-			if isinstance(stmt, H.HAssign):
-				walk_expr(stmt.target)
-				walk_expr(stmt.value)
-				return
-			if isinstance(stmt, H.HAugAssign):
-				walk_expr(stmt.target)
-				walk_expr(stmt.value)
-				return
-			if isinstance(stmt, H.HIf):
-				walk_expr(stmt.cond)
-				walk_block(stmt.then_block)
-				if stmt.else_block is not None:
-					walk_block(stmt.else_block)
-				return
-			if isinstance(stmt, H.HLoop):
-				walk_block(stmt.body)
-				return
-			if isinstance(stmt, H.HTry):
-				walk_block(stmt.body)
-				for arm in stmt.catches:
-					walk_block(arm.block)
-				return
-			if isinstance(stmt, H.HBlock):
-				walk_block(stmt)
-				return
-			if hasattr(H, "HUnsafeBlock") and isinstance(stmt, getattr(H, "HUnsafeBlock")):
-				walk_block(stmt.block)
-				return
-
-		def walk_block(b: H.HBlock) -> None:
-			for st in b.statements:
-				walk_stmt(st)
-
-		walk_block(block)
-		if result_expr is not None:
-			walk_expr(result_expr)
-		return found
+		The slot is named from this id and from nothing else.  Checked HIR
+		always has it; hand-built HIR without checker identities may not, and
+		its binder is then named by its source name, as its reads are.
+		"""
+		binder_id = arm.binder_id
+		if binder_id is None:
+			if self._typed_mode == "strict":
+				raise AssertionError(f"catch binder '{arm.binder}' has no binding id (checker bug)")
+			return None
+		return int(binder_id)
 
 	def _infer_qualified_ctor_variant_type(
 		self,

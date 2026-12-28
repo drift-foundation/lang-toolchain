@@ -32,6 +32,7 @@ from . import hir_nodes as H
 from .macro_expander import expand_macro_call
 from lang.driftc.core.diagnostics import Diagnostic
 from lang.driftc.core.span import Span
+from lang.driftc.core.internal_names import match_binder_name
 
 
 @dataclass
@@ -247,13 +248,17 @@ class AstToHIR:
 				# diagnose duplicate parameters once signatures are validated).
 				if pname and self._lookup_binding(pname) is None:
 					self._alloc_binding(pname)
-			block = H.HBlock(statements=[self.lower_stmt(s) for s in stmts])
+			# The parameters' ids are read HERE, before any statement is
+			# lowered: a `val e` directly in the body is declared in this same
+			# scope and replaces the entry of a parameter `e`.  Read after the
+			# body, the map named that local as the parameter.
 			param_binding_ids: dict[str, int] = {}
 			for pname in param_names:
 				if pname:
 					bid = self._lookup_binding(pname)
 					if bid is not None:
 						param_binding_ids[pname] = bid
+			block = H.HBlock(statements=[self.lower_stmt(s) for s in stmts])
 			block.param_binding_ids = param_binding_ids
 			return block
 		finally:
@@ -1323,6 +1328,7 @@ class AstToHIR:
 							block=renamed_block,
 							result=renamed_result,
 							loc=arm.loc,
+							binder_id=arm.binder_id,
 						)
 					)
 				return H.HTryExpr(attempt=_rename_expr(e.attempt, mapping), arms=renamed_arms, loc=e.loc)
@@ -1367,7 +1373,7 @@ class AstToHIR:
 				# correctly set during initial lowering — this branch
 				# only renames the names (the IDs persist through
 				# rename) so the user-spelled `worker_tx` becomes
-				# `__match_binder_N_worker_tx` in both the captures
+				# `__match_binder_.N_worker_tx` in both the captures
 				# clause's `name` and the body's HVar references.
 				# Lambda parameters shadow the mapping inside the body
 				# (a `| x | => x` lambda must not have its parameter
@@ -1513,7 +1519,7 @@ class AstToHIR:
 			binder_ids: list[H.BindingId] = []
 			for b in list(getattr(arm, "binders", []) or []):
 				self._match_binder_counter += 1
-				internal = f"__match_binder_{self._match_binder_counter}_{b}"
+				internal = match_binder_name(self._match_binder_counter, b)
 				rename_map[b] = internal
 				new_binders.append(internal)
 			binder_is_mutable = list(getattr(arm, "binder_is_mutable", []) or [])

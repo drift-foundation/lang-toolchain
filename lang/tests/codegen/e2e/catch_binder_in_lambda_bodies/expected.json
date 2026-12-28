@@ -1,0 +1,5 @@
+{
+  "description": "A catch binder inside a lambda body (statement and expression form, in a `for` body, boxed, in two instantiations of a generic function) with the name of the lambda's own parameter or of a captured one, and one with the name of the receiver of a leading-dot argument: the arm reads the caught error, the outer value is read outside the arm and destroyed once.",
+  "exit_code": 0,
+  "stdout": "own_param_stmt\n  drop outer_e\n  result 14\nown_param_expr\n  drop outer_e\n  result 14\nfor_body_stmt\n  drop outer_e\n  result 10\nfor_body_expr\n  drop outer_e\n  result 17\nboxed_for_body\n  result 14\ngeneric_for_body\n  result 13\n  result 23\nreceiver_name\n  result 5\n"
+}

@@ -1,0 +1,5 @@
+{
+  "description": "A catch binder that reuses the name of an earlier arm's binder and is used only inside `throw` (or as the value of `throw e`) reads its own error, in statement and expression form. The slot is named from the binding id the checker put on the arm, not from a search for a read of the name.",
+  "exit_code": 0,
+  "stdout": "stmt_form 5\nstmt_form_three_arms 15\nexpr_form 9\nthrown_whole 5\n"
+}

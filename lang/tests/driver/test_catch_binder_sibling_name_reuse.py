@@ -22,14 +22,17 @@ in doc/refactor_triggers.md does NOT fire for this defect class.
 
 Fix at the identity owner: `HCatchArm.binder_id` now carries the
 binder's binding identity (set by the type checker when it allocates
-the STATEMENT-form arm-scoped binding; expression-form arms are
-demonstrably unaffected — see pin 3 — and deliberately carry none);
-the borrow checker's catch-entry initialization uses THE ARM'S OWN
+the arm-scoped binding).  Expression-form arms carry it too, as
+`HTryExprArm.binder_id`, since 0.41.0: the shape of pin 3 never
+needed it, but a sibling arm that uses its binder only inside a
+`throw` did (lang/tests/driver/test_catch_binder_slot_identity.py).
+The borrow checker's catch-entry initialization uses THE ARM'S OWN
 binding EXCLUSIVELY when present — the name-keyed collection runs
-only when no identity was recorded (see the mechanism tooth in
-lang/tests/borrow_checker/test_catch_entry_marks_own_binding.py).
-Mirrors the HMatchArm.binder_ids design (the 0.33.4/0.33.36
-binder-identity family).
+only when no identity was recorded (see the mechanism teeth in
+lang/tests/borrow_checker/test_catch_entry_marks_own_binding.py and
+test_try_expr_arm_marks_own_binding.py).  Mirrors the
+HMatchArm.binder_ids design (the 0.33.4/0.33.36 binder-identity
+family).
 
 Pinned here:
   1. two sequential typed catches BOTH named `e` with DISTINCT
@@ -37,11 +40,10 @@ Pinned here:
      handler proving its `e` resolves to ITS OWN binder (reads its
      own arm's payload values, not the sibling's);
   2. three-arm chain (typed, typed, catch-all) all reusing `e`;
-  3. same-name binders in expression-form try arms — expression-form
-     is DEMONSTRABLY UNAFFECTED (no statement-style catch-entry
-     marking path exists for HTryExpr; this pin proves the property
-     and guards it), so HTryExprArm deliberately carries NO
-     binder_id and the checker records none for it;
+  3. same-name binders in expression-form try arms, each read in
+     its arm's result — this shape compiled and ran before
+     HTryExprArm carried a binder_id as well, and must keep doing so
+     now that the checker records one for it;
   4. NEGATIVE scope pins: neither binder is visible after its catch
      (use after the try statement still rejects with unknown-name).
 """

@@ -1,0 +1,132 @@
+// A catch binder, or a `val` in a nested block, with the name of an owned parameter.
+// A parameter's slot belongs to the parameter: any other binding of that name is a value of its own.
+// The other binding used to get the parameter's slot, so the caught error (or the Int) was stored over the parameter,
+// and the compiler stopped in lowering.  Every function reads the parameter after the `try` and destroys it once.
+module main;
+import std.core as core;
+import std.console as console;
+
+pub error A { n: Int, tag: String }
+
+pub struct D { pub name: String }
+implement core.Destructible for D {
+	pub fn destroy(var self: D) nothrow -> Void { console.println(f"  drop {self.name}"); return; }
+}
+
+fn mk(s: String) nothrow -> D { return D(name = s); }
+fn fa(n: Int) -> Int { if n >= 0 { throw A(n = n, tag = "tag_payload_long_enough_to_be_heap" + "x"); } return n; }
+
+fn unused_stmt(e: D) nothrow -> Int {
+	var s = 0;
+	try { s = s + fa(7); } catch A(e) { s = s + 1; } catch { s = 99; }
+	console.println(f"  after try {e.name}");
+	return s + e.name.byte_length();
+}
+
+fn used_stmt(e: D) nothrow -> Int {
+	var s = 0;
+	try { s = s + fa(7); } catch A(e) { s = s + e.n; } catch { s = 99; }
+	console.println(f"  after try {e.name}");
+	return s + e.name.byte_length();
+}
+
+fn unused_catch_all(e: D) nothrow -> Int {
+	var s = 0;
+	try { s = s + fa(7); } catch e { s = s + 1; }
+	console.println(f"  after try {e.name}");
+	return s + e.name.byte_length();
+}
+
+fn unused_expr(e: D) nothrow -> Int {
+	val s = try fa(7) catch A(e) { 1 } catch { 0 };
+	console.println(f"  after try {e.name}");
+	return s + e.name.byte_length();
+}
+
+fn used_expr(e: D) nothrow -> Int {
+	val s = try fa(7) catch A(e) { e.n } catch { 0 };
+	console.println(f"  after try {e.name}");
+	return s + e.name.byte_length();
+}
+
+fn cond_rethrow_caught_inside(e: D, k: Bool) nothrow -> Int {
+	var s = 0;
+	try { s = s + fa(7); } catch e { try { if k { rethrow; } } catch { s = s + 1; } s = s + 1; }
+	console.println(f"  after try {e.name}");
+	return s + e.name.byte_length();
+}
+
+fn cond_rethrow_out(e: D, k: Bool) -> Int {
+	var s = 0;
+	try { s = s + fa(7); } catch A(e) { if k { rethrow; } s = s + e.n; }
+	console.println(f"  after try {e.name}");
+	return s + e.name.byte_length();
+}
+
+fn second_param(a: D, e: D) nothrow -> Int {
+	var s = 0;
+	try { s = s + fa(7); } catch A(e) { s = s + e.n; } catch { s = 99; }
+	console.println(f"  after try {a.name} {e.name}");
+	return s + a.name.byte_length() + e.name.byte_length();
+}
+
+fn lambda_param_unused() nothrow -> Int {
+	return (|e: D| => { var s = 0; try { s = s + fa(7); } catch A(e) { s = s + 1; } catch { s = 99; } console.println(f"  after try {e.name}"); return s + e.name.byte_length(); })(mk("outer_" + "e"));
+}
+
+fn lambda_param_with_capture() nothrow -> Int {
+	val z = mk("cap_" + "z");
+	return (|e: D| captures(move z) => { var s = 0; try { s = s + fa(7); } catch A(e) { s = s + e.n; } catch { s = 99; } console.println(f"  after try {e.name} {z.name}"); return s + e.name.byte_length(); })(mk("outer_" + "e"));
+}
+
+fn nested_val(e: D, k: Bool) nothrow -> Int {
+	var s = 0;
+	if k { val e = 5; s = s + e; }
+	console.println(f"  after if {e.name}");
+	return s + e.name.byte_length();
+}
+
+fn nested_val_droppable(e: D, k: Bool) nothrow -> Int {
+	var s = 0;
+	if k { val e = mk("inner_" + "e"); s = s + e.name.byte_length(); }
+	console.println(f"  after if {e.name}");
+	return s + e.name.byte_length();
+}
+
+fn show(r: Int) nothrow -> Void { console.println(f"  result {r}"); return; }
+
+pub fn main() nothrow -> Int {
+	console.println("unused_stmt");
+	show(unused_stmt(mk("outer_" + "e")));
+	console.println("used_stmt");
+	show(used_stmt(mk("outer_" + "e")));
+	console.println("unused_catch_all");
+	show(unused_catch_all(mk("outer_" + "e")));
+	console.println("unused_expr");
+	show(unused_expr(mk("outer_" + "e")));
+	console.println("used_expr");
+	show(used_expr(mk("outer_" + "e")));
+	console.println("cond_rethrow_caught_inside true");
+	show(cond_rethrow_caught_inside(mk("outer_" + "e"), true));
+	console.println("cond_rethrow_caught_inside false");
+	show(cond_rethrow_caught_inside(mk("outer_" + "e"), false));
+	console.println("cond_rethrow_out true");
+	val r1 = try cond_rethrow_out(mk("outer_" + "e"), true) catch A(x) { 100 + x.n } catch { 99 };
+	show(r1);
+	console.println("cond_rethrow_out false");
+	val r2 = try cond_rethrow_out(mk("outer_" + "e"), false) catch A(x) { 100 + x.n } catch { 99 };
+	show(r2);
+	console.println("second_param");
+	show(second_param(mk("first_" + "a"), mk("outer_" + "e")));
+	console.println("lambda_param_unused");
+	show(lambda_param_unused());
+	console.println("lambda_param_with_capture");
+	show(lambda_param_with_capture());
+	console.println("nested_val true");
+	show(nested_val(mk("outer_" + "e"), true));
+	console.println("nested_val false");
+	show(nested_val(mk("outer_" + "e"), false));
+	console.println("nested_val_droppable");
+	show(nested_val_droppable(mk("outer_" + "e"), true));
+	return 0;
+}

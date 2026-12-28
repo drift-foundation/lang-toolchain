@@ -1,0 +1,73 @@
+// A catch binder inside a lambda body, with the name of the lambda's own parameter, of a captured parameter, or of the
+// receiver of a leading-dot argument.  The binder is no capture of the lambda, and it has a slot of its own: the arm
+// reads the caught error, and every read of the name outside the arm is the outer value, which is destroyed once.
+module main;
+import std.core as core;
+import std.console as console;
+
+pub error A { n: Int, tag: String }
+
+pub struct D { pub name: String }
+implement core.Destructible for D {
+	pub fn destroy(var self: D) nothrow -> Void { console.println(f"  drop {self.name}"); return; }
+}
+
+struct Bag { pub items: Array<Int> }
+implement Bag { pub fn add(self: &Bag, n: Int) nothrow -> Int { return n; } }
+
+fn mk(s: String) nothrow -> D { return D(name = s); }
+fn fa(n: Int) -> Int { if n >= 0 { throw A(n = n, tag = "tag_payload_long_enough_to_be_heap" + "x"); } return n; }
+fn run(f: core.Callback0<Int>) nothrow -> Int { return f.call(); }
+
+fn own_param_stmt() nothrow -> Int {
+	return (|e: D| => { var s = 0; try { s = s + fa(7); } catch A(e) { s = s + e.n; } catch { s = 99; } return s + e.name.byte_length(); })(mk("outer_" + "e"));
+}
+
+fn own_param_expr() nothrow -> Int {
+	return (|e: D| => { val s = try fa(7) catch A(e) { e.n } catch { 99 }; return s + e.name.byte_length(); })(mk("outer_" + "e"));
+}
+
+fn for_body_stmt(e: D) nothrow -> Int {
+	return (| | nothrow => { var s = 0; for x in [1, 2] { try { s = s + fa(*x); } catch A(e) { s = s + e.n; } catch { s = 99; } } return s; })() + e.name.byte_length();
+}
+
+fn for_body_expr(e: D) nothrow -> Int {
+	return (| | nothrow => { var s = 0; for x in [1, 2] { s = s + (try fa(*x) catch A(e) { e.n } catch { 99 }); s = s + e.name.byte_length(); } return s; })();
+}
+
+fn boxed_for_body(e: Int) nothrow -> Int {
+	val xs = [4];
+	return run(| | => { var s = 0; for x in xs { try { s = s + fa(*x); } catch A(e) { assert(e.n == 4); s = s + e.n; } catch { s = 99; } s = s + e; } return s; });
+}
+
+fn generic_for_body<T>(t: &T, e: Int) nothrow -> Int {
+	return (| | nothrow => { var s = 0; for x in [1, 2] { try { s = s + fa(*x); } catch A(e) { s = s + e.n; } catch { s = 99; } } return s + e; })();
+}
+
+fn receiver_name() nothrow -> Int {
+	val p = Bag(items = [1, 2, 3]);
+	return p.add((try fa(2) catch A(p) { p.n } catch { 0 }) + .items.len);
+}
+
+fn show(r: Int) nothrow -> Void { console.println(f"  result {r}"); return; }
+
+pub fn main() nothrow -> Int {
+	console.println("own_param_stmt");
+	show(own_param_stmt());
+	console.println("own_param_expr");
+	show(own_param_expr());
+	console.println("for_body_stmt");
+	show(for_body_stmt(mk("outer_" + "e")));
+	console.println("for_body_expr");
+	show(for_body_expr(mk("outer_" + "e")));
+	console.println("boxed_for_body");
+	show(boxed_for_body(10));
+	console.println("generic_for_body");
+	val i = 1;
+	val s = "x";
+	show(generic_for_body(i, 10));
+	show(generic_for_body(s, 20));
+	console.println("receiver_name");
+	show(receiver_name());
+	return 0;
+}

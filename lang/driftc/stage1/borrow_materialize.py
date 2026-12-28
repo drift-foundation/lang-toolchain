@@ -119,6 +119,7 @@ class BorrowMaterializeRewriter:
 					binder=arm.binder,
 					block=self.rewrite_block(arm.block),
 					loc=arm.loc,
+					binder_id=arm.binder_id,
 				)
 				for arm in stmt.catches
 			]
@@ -516,6 +517,7 @@ class BorrowMaterializeRewriter:
 						block=arm_block,
 						result=arm_result,
 						loc=arm.loc,
+						binder_id=arm.binder_id,
 					)
 				)
 			return pfx_attempt, H.HTryExpr(attempt=attempt, arms=new_arms, loc=expr.loc)

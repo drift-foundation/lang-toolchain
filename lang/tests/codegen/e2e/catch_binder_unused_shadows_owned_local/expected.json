@@ -1,0 +1,5 @@
+{
+  "description": "An unused catch binder, typed and catch-all, statement and expression form, with the name of an owned local: the caught error has a slot of its own, the outer value is read after the `try` and destroyed once.",
+  "exit_code": 0,
+  "stdout": "typed_binder\n  after try outer_e\n  drop outer_e\n  result 8\ncatch_all_binder\n  after try outer_e\n  drop outer_e\n  result 8\ntyped_binder_expr_form\n  after try outer_e\n  drop outer_e\n  result 8\ncatch_all_binder_expr_form\n  after try outer_e\n  drop outer_e\n  result 8\nno_error\n  after try outer_e\n  drop outer_e\n  result 6\n"
+}
