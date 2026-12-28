@@ -1,0 +1,10 @@
+{
+  "description": "e2e: an error that is not Copy is moved by the throw, so the catch cannot read the binding (spec 4.1)",
+  "diagnostics": [
+    {
+      "message_contains": "cannot borrow from moved or uninitialized 'e'",
+      "phase": "borrowcheck"
+    }
+  ],
+  "exit_code": 1
+}

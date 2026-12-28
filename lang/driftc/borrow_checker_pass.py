@@ -17,6 +17,8 @@ Scope:
 - A block nested in an expression (match arm, `try` expression arm, unsafe
   expression) is checked as a flow of its own (`_run_flow`) whose exits join the
   state of the enclosing block.
+- A throw enters a `catch` with the state of the point that throws (a call that
+  can throw, `throw`, `rethrow`): what was moved by then is moved there.
 - A lambda is opaque in the function that builds it: only its capture moves and
   loans apply there. Its body is checked by a checker of its own, built with
   `lambda_captures`, in which the captures are initialised places of the kind
@@ -2203,6 +2205,21 @@ class BorrowChecker:
 		subexpressions so that moves through calls, arithmetic, literals, etc.
 		are properly tracked.
 		"""
+		self._visit_operands(state, expr, consume=consume, escapes=escapes)
+		# The callee throws after its operands were evaluated and moved into it, and before the caller uses the result.
+		if isinstance(expr, (H.HCall, H.HMethodCall, H.HInvoke)) and self._call_may_throw(expr):
+			self._add_throw_point(state)
+
+	def _call_may_throw(self, call: H.HExpr) -> bool:
+		"""True if the call itself (not an operand) can throw; a call without call info is assumed to."""
+		info = self._call_info_for_expr(call)
+		if info is not None:
+			return bool(info.sig.can_throw)
+		callee = getattr(call, "fn", None)
+		return not (isinstance(callee, H.HLambda) and getattr(callee, "can_throw_effective", None) is False)
+
+	def _visit_operands(self, state: _FlowState, expr: H.HExpr, *, consume: bool, escapes: bool) -> None:
+		"""The part of `_visit_expr` that depends on the kind of the expression."""
 		if isinstance(expr, (H.HVar, H.HField, H.HIndex, H.HPlaceExpr)):
 			self._visit_place_operands(state, expr)
 			place = place_from_expr(expr, base_lookup=self.base_lookup)
@@ -2609,15 +2626,18 @@ class BorrowChecker:
 			return
 		if isinstance(expr, H.HBinary):
 			self._visit_expr(state, expr.left, consume=False, escapes=False)
-			self._visit_expr(state, expr.right, consume=False, escapes=False)
+			if expr.op in (H.BinaryOp.AND, H.BinaryOp.OR):
+				# The right operand may not be evaluated.
+				self._visit_alternatives(state, [expr.right], may_skip=True)
+			else:
+				self._visit_expr(state, expr.right, consume=False, escapes=False)
 			return
 		if isinstance(expr, H.HUnary):
 			self._visit_expr(state, expr.expr, consume=False, escapes=False)
 			return
 		if isinstance(expr, H.HTernary):
 			self._visit_expr(state, expr.cond, consume=False, escapes=False)
-			self._visit_expr(state, expr.then_expr, consume=False, escapes=False)
-			self._visit_expr(state, expr.else_expr, consume=False, escapes=False)
+			self._visit_alternatives(state, [expr.then_expr, expr.else_expr])
 			return
 		if hasattr(H, "HMatchExpr") and isinstance(expr, getattr(H, "HMatchExpr")):
 			# G1+G2 (narrower-C model with conservative call-escape
@@ -2734,8 +2754,7 @@ class BorrowChecker:
 		if isinstance(expr, H.HTryExpr):
 			live_after_try = self._live_after_nested(expr)
 			self._result_loans[id(expr)] = set()
-			before = _FlowState(place_states=dict(state.place_states), loans=set(state.loans))
-			self._visit_expr(state, expr.attempt, consume=False, escapes=False)
+			before = self._visit_attempt(state, expr, live_after_try)
 			arm_ends = [_FlowState(place_states=dict(state.place_states), loans=set(state.loans))]
 			arm_locals: Set[int] = set()
 			for try_arm in expr.arms:
@@ -2770,6 +2789,41 @@ class BorrowChecker:
 			held |= self._hold_operand(state, operand)
 		state.loans = state.loans - held
 		# Literals and names of functions and types need no action.
+
+	def _visit_alternatives(self, state: _FlowState, exprs: List[H.HExpr], *, may_skip: bool = False) -> None:
+		"""
+		Check expressions of which one is evaluated, or possibly none (`may_skip`).
+
+		Each starts from `state`, so that a throw in one does not carry what another moved or assigned; `state` becomes
+		the join of their ends.
+		"""
+		ends = [_FlowState(place_states=dict(state.place_states), loans=set(state.loans)) for _ in exprs]
+		for end, expr in zip(ends, exprs):
+			self._visit_expr(end, expr, consume=False, escapes=False)
+		self._join_arms(state, [*ends, state] if may_skip else ends)
+
+	def _visit_attempt(self, state: _FlowState, expr: H.HTryExpr, live_after: Set[int]) -> _FlowState:
+		"""
+		Check the attempt of a `try` expression; `state` becomes its normal end.
+
+		Returns the state in which a catch arm starts: the join of the state before the attempt and of those at the
+		points in it that throw.
+		"""
+		at_catch = _FlowState(place_states=dict(state.place_states), loans=set(state.loans))
+		around = self._current_block
+		catch_id = self._next_block_id
+		self._next_block_id += 1
+		self._ref_live_in[catch_id] = live_after.union(*(self._ref_binding_ids_in_expr(part) for arm in expr.arms for part in (arm.block, arm.result)))
+		catches_all = any(arm.event_fqn is None for arm in expr.arms)
+		self._current_block = replace(around, handlers=(catch_id,) if catches_all else (catch_id, *around.handlers))
+		self._visit_expr(state, expr.attempt, consume=False, escapes=False)
+		self._current_block = around
+		for target, thrown in self._early_exits:
+			if target == catch_id:
+				loans = {ln for ln in thrown.loans if ln in at_catch.loans or self._loan_live_here(ln, catch_id)}
+				at_catch = self._join_states(at_catch, _FlowState(thrown.place_states, loans))
+		self._early_exits = [(target, thrown) for target, thrown in self._early_exits if target != catch_id]
+		return at_catch
 
 	def _mark_binder_valid(self, state: _FlowState, name: str, binding_ids: Set[int]) -> None:
 		"""A binder of an arm holds a value where the arm starts."""
@@ -3050,6 +3104,8 @@ class BorrowChecker:
 				self._statement_loans = set(state.loans)
 				self._eval_temporary(state, term.cond)
 			# return/throw values were evaluated (and temp-borrow dropped) in the stmt loop
+			if term and term.kind == "throw":
+				self._add_throw_point(state)
 
 			return state
 		finally:
@@ -3063,8 +3119,14 @@ class BorrowChecker:
 			self._statement_loans = prev_statement_loans
 
 	def _add_throw_exits(self, block: BasicBlock, state: _FlowState) -> None:
-		"""A throw at this point can enter the handlers with the current loans.  (Moves in a `try` body are not joined.)"""
+		"""The handlers can be entered with the loans held between two statements.  Moves: see `_add_throw_point`."""
 		self._early_exits.extend((handler, _FlowState(loans=set(state.loans))) for handler in block.handlers)
+
+	def _add_throw_point(self, state: _FlowState) -> None:
+		"""Control can leave the current block here by a throw: the handlers are entered with the current state."""
+		# Leaving the statement ends its temporaries.
+		loans = {ln for ln in state.loans if ln.ref_binding_id is not None or ln in self._statement_loans}
+		self._early_exits.extend((handler, _FlowState(place_states=dict(state.place_states), loans=set(loans))) for handler in self._current_block.handlers)
 
 	def _check_bound_value(self, state: _FlowState, value: H.HExpr, dst_rid: Optional[int], *, rebind: bool) -> None:
 		"""Check a value that `dst_rid` receives; a reference takes over the loans that its value carries."""
@@ -3224,7 +3286,9 @@ class BorrowChecker:
 						if arm.binder is not None:
 							self._catch_binders_by_block[entry] = (
 								arm.binder, getattr(arm, "binder_id", None))
-					body_entry, body_ids = build(stmt.body.statements, cont_entry, brk, cnt, (*catch_entries, *handlers), [])
+					# What a catch-all arm catches does not reach the handlers around the `try`.
+					catches_all = any(arm.event_fqn is None for arm in stmt.catches)
+					body_entry, body_ids = build(stmt.body.statements, cont_entry, brk, cnt, tuple(catch_entries) if catches_all else (*catch_entries, *handlers), [])
 					bb.terminator = Terminator(kind="branch", targets=[body_entry, *catch_entries], cond=None)
 					ids.extend(body_ids)
 				elif isinstance(stmt, (H.HReturn, H.HThrow)):

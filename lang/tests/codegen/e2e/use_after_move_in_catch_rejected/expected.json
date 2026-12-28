@@ -1,0 +1,10 @@
+{
+  "description": "e2e: a value moved in a try body before a call that throws is moved in the catch (spec 4.1)",
+  "diagnostics": [
+    {
+      "message_contains": "cannot borrow from moved or uninitialized 'p'",
+      "phase": "borrowcheck"
+    }
+  ],
+  "exit_code": 1
+}

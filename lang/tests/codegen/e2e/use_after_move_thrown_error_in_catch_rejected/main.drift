@@ -1,0 +1,12 @@
+module main;
+
+error NoteErr { note: String }
+
+pub fn main() nothrow -> Int {
+	val e = NoteErr(note = "n" + "-heap");
+	try {
+		throw e;
+	} catch {
+		return e.note.byte_length() - 6;
+	}
+}

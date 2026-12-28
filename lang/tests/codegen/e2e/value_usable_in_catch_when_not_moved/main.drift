@@ -1,0 +1,83 @@
+module main;
+import std.core as core;
+import std.console as console;
+
+struct Res { pub n: Int, pub s: String }
+implement core.Destructible for Res {
+	fn destroy(self: Res) nothrow -> Void { console.println(f"destroy {self.s}"); }
+}
+error Failed { note: String }
+
+fn res(s: String) nothrow -> Res { return Res(n = 1, s = s + "-heap"); }
+fn take(r: Res) nothrow -> Int { return r.n; }
+fn thr(r: Res) -> Int { throw Failed(note = r.s + "!"); }
+fn f(b: Bool) -> Int {
+	if b { throw Failed(note = "x" + "y"); }
+	return 0;
+}
+
+// The move follows the last call that can throw.
+fn moved_after_the_throw(b: Bool) nothrow -> Int {
+	val p = res("after");
+	try {
+		f(b);
+		return take(move p);
+	} catch {
+		return p.s.byte_length();
+	}
+}
+
+// The throw of the inner call never leaves the inner `try`.
+fn stopped_by_the_inner_catch(b: Bool) nothrow -> Int {
+	val p = res("inner");
+	try {
+		f(b);
+		try { thr(move p); } catch { return 2; }
+	} catch {
+		return p.s.byte_length();
+	}
+	return 0;
+}
+
+// Only the branch that does not move `p` can throw.
+fn other_branch_throws(b: Bool) nothrow -> Int {
+	val p = res("branch");
+	try {
+		val k = b ? f(b) : take(move p);
+		return k;
+	} catch {
+		return p.s.byte_length();
+	}
+}
+
+// Each path moves `p` once.
+fn both_branches_move(b: Bool) nothrow -> Int {
+	val p = res("both");
+	return b ? take(move p) + 2 : take(move p) + 3;
+}
+
+fn refilled_in_the_catch(b: Bool) nothrow -> Int {
+	var p = res("old");
+	try {
+		val n = take(move p);
+		f(b);
+		return n;
+	} catch {
+		p = res("new");
+		return p.s.byte_length();
+	}
+}
+
+pub fn main() nothrow -> Int {
+	var i = 0;
+	while i < 2 {
+		val b = i > 0;
+		console.println(f"{moved_after_the_throw(b)}");
+		console.println(f"{stopped_by_the_inner_catch(b)}");
+		console.println(f"{other_branch_throws(b)}");
+		console.println(f"{both_branches_move(b)}");
+		console.println(f"{refilled_in_the_catch(b)}");
+		i = i + 1;
+	}
+	return 0;
+}

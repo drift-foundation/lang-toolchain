@@ -1,0 +1,4 @@
+module main;
+struct Pl { pub n: Int, pub s: String }
+fn eat(p: Pl) nothrow -> Int { return p.s.byte_length(); }
+pub fn main() nothrow -> Int { var p = Pl(n = 1, s = "a" + "b"); p.s = "cc" + "d"; val a = eat(move p); return p.s.byte_length(); }

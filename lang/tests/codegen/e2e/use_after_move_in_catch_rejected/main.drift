@@ -1,0 +1,26 @@
+module main;
+import std.core as core;
+import std.console as console;
+
+struct Res { pub n: Int, pub s: String }
+implement core.Destructible for Res {
+	fn destroy(self: Res) nothrow -> Void { console.println(f"destroy {self.s}"); }
+}
+error Failed { note: String }
+
+fn take(r: Res) nothrow -> Int { return r.n; }
+fn f(b: Bool) -> Int {
+	if b { throw Failed(note = "x"); }
+	return 0;
+}
+
+pub fn main() nothrow -> Int {
+	val p = Res(n = 1, s = "p" + "-heap");
+	try {
+		val n = take(move p);
+		f(true);
+	} catch {
+		return p.s.byte_length();
+	}
+	return 0;
+}

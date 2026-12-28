@@ -412,6 +412,42 @@ branches).
 Pinned by `lang/tests/driver/test_block_value_ownership.py` (64 programs run, 14 rejected) and the Valgrind lane over the
 same programs, `lang/tests/memcheck/test_block_value_ownership.py`.
 
+### A value moved inside `try` cannot be used where the throw lands
+
+**LANGUAGE_BUG: the borrow checker accepted a use in `catch` of a value moved in the `try` body.**
+`try { val n = take(move p); f(true); } catch { return p.s.byte_length(); }`
+compiled and aborted with `String tombstone observed`; so did reading an error
+that is not Copy in the `catch` of its own `throw e`.  Both are now rejected as
+§1.3 and §4.1 of the specification require (`use after move of 'p'`, `cannot
+borrow from moved or uninitialized 'p'`), in the statement and the expression
+form of `try`.
+
+- Root cause (`lang/driftc/borrow_checker_pass.py`): a `catch` was entered with
+  the moves made before the `try`; the edges from the body carried loans only.
+  Every point that can throw (a call that can throw, after its operands were
+  moved into it; `throw`; `rethrow`) now carries its full state to the handlers
+  that the throw can reach.
+- A `try` with a catch-all arm stops what its body throws, so its body has no
+  edge to the handlers around it.
+- The branches of a ternary were checked one after the other, so each saw what
+  the other had moved or assigned.  Each is now checked from the state after the
+  condition, and their ends are joined; the right operand of `and` / `or` is
+  joined with the path that skips it.  This also accepts
+  `b ? take(move p) : take(move p)`, which was reported as a use after move, and
+  rejects reading `p` after it was refilled on one of the two paths only.
+
+A move after the last call that can throw, or on a path that cannot reach the
+handler, leaves the value usable in the `catch`.  Pinned by
+`lang/tests/driver/test_use_after_move_across_try_edge.py` and the e2e fixtures
+`use_after_move_in_catch_rejected`,
+`use_after_move_thrown_error_in_catch_rejected` and
+`value_usable_in_catch_when_not_moved`.
+
+**Migration.**  Code that is now rejected read a moved value on the throwing
+path.  Move the value after the last call that can throw, lend it (`&T`
+parameter), or assign a new value before the use.  `DRIFT_RT_ABI_VERSION` stays
+23.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

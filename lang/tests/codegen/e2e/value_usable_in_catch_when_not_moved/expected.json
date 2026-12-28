@@ -1,0 +1,5 @@
+{
+  "description": "e2e: a value that the throwing path did not move is usable in the catch and destroyed once on every path",
+  "exit_code": 0,
+  "stdout": "destroy after-heap\n1\ndestroy inner-heap\n2\ndestroy branch-heap\n1\ndestroy both-heap\n4\ndestroy old-heap\n1\ndestroy after-heap\n10\ndestroy inner-heap\n10\ndestroy branch-heap\n11\ndestroy both-heap\n3\ndestroy old-heap\ndestroy new-heap\n8\n"
+}
