@@ -8335,8 +8335,9 @@ class TypeChecker:
 					# value-less-body guard may be skipped ONLY when every exit
 					# throws: a bare `return;` exit or any fallthrough path
 					# still rejects.
-					_exits = hir_flow.block_exits(b, is_terminal_call=_terminal_throws_call, call_can_throw=_guard_call_can_throw)
-					return _exits <= {hir_flow.Exit.THROWS}
+					return _body_exits(b) <= {hir_flow.Exit.THROWS}
+				def _body_exits(b: 'H.HBlock') -> 'frozenset[hir_flow.Exit]':
+					return hir_flow.block_exits(b, is_terminal_call=_terminal_throws_call, call_can_throw=_guard_call_can_throw)
 				def _lambda_body_result(block, expected_ret, observations):
 					scope_env.append(dict())
 					scope_bindings.append(dict())
@@ -8394,6 +8395,17 @@ class TypeChecker:
 							# may be popped).
 							type_stmt(_last)
 							_result_ty = _first_valued_observation(observations)
+							if _result_ty not in (None, self._void, self._unknown) and expected_ret != self._void and hir_flow.Exit.FALLTHROUGH in _body_exits(block):
+								# Some exits return a value and another runs off the end, so that exit has none to give
+								# (spec §22.1.1).  A named function gets the same error from the terminal-flow check.
+								diagnostics.append(
+									_tc_diag(
+										message="lambda must return a value on all paths (some paths fall through without `return` or `throw`)",
+										severity="error",
+										span=getattr(expr, 'loc', Span()),
+										code="E-LAMBDA-MISSING-RETURN",
+									)
+								)
 						if _result_ty is None:
 							# value-less body (no trailing value, no valued return) infers Void.
 							_result_ty = self._void
@@ -8475,6 +8487,12 @@ class TypeChecker:
 									code="E-LAMBDA-INFERRED-RETURN-MISMATCH",
 								)
 							)
+				elif not infer_return_from_body and lambda_ret_type not in (self._void, self._unknown) and body_result_ty not in (None, self._void):
+					# A declared or contextual return type: `_type_return_value` checked every valued return, a bare
+					# `return;` has no value to check.  A body with no value at all is diagnosed in `_lambda_body_result`.
+					for _obs_has_val, _obs_ty, _obs_span in _lambda_observations:
+						if not _obs_has_val:
+							diagnostics.append(_tc_diag(message="non-void lambda must return a value", severity="error", span=_obs_span, code="E-LAMBDA-MISSING-RETURN"))
 				return_type = saved_return_type
 				# Restore auto-try lambda-boundary state (Bug A — 0.31.38).
 				fn_declared_throws = saved_fn_declared_throws

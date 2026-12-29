@@ -184,3 +184,32 @@ DRIFT_ASAN=1 PYTHONPATH=. ./.venv/bin/python3 -m pytest -v lang/tests/driver/tes
 DRIFT_ASAN=1 PYTHONPATH=. ./.venv/bin/python3 lang/tests/codegen/e2e/runner.py --summarize lambda_match_by_value_capture_destroyed_once
 DRIFT_MEMCHECK=1 PYTHONPATH=. ./.venv/bin/python3 lang/tests/codegen/e2e/runner.py --summarize lambda_match_by_value_capture_destroyed_once
 ```
+
+## Follow-up Job: lambda programs that the compiler crashed on or rejected
+
+Source commit `2037f5e3`. The four items come from "Defects met on the way" above and `DIAGNOSIS.md` section 8. State:
+awaiting review.
+
+| Item | On the source commit | Evidence (parent commit fails, commit passes) |
+|---|---|---|
+| 1. `match &o` on an implicit capture | already fixed by 02B (`88d852b0`) | parent: `VariantTagRef value type mismatch`; now `Optional<Int>` gives 3, `Optional<D>` 33 |
+| 2. capture used only in a `match` arm | already fixed by 05U (`23f45471`) | parent: `use of uninitialized 'k'`; now 43 |
+| 3. A2, `*xs = [7]` | already fixed by 03E (`2037f5e3`) | parent: `deref requires a reference value`; now 2 |
+| 3. A2, `xs = [7]` | compiles and runs since 02B; whether the spelling should be accepted stays open (spec 22.2.2) | parent: clang rejects the IR; now 2. Not pinned by a test |
+| 4. A4, `p.xs.len` through a capture | already fixed by 02B (`88d852b0`) | parent: `field place base is not a struct`; now 32 |
+| 4. A4, unannotated lambda ending in a returning `match` | **reproduces; fixed here** | was `Void function must not have a return value`; now 3 |
+
+Cause of the last one (Confirmed): `HIRToMIR._lower_lambda_immediate_call` inferred the return type again, from the last
+statement only, and fell back to `Void`. The checker had recorded `Int` in the call's `CallInfo`. Lowering now reads that
+(Checker/Lowering Rule 1). An `if` tail and a block tail had the same failure.
+
+Review follow-up: a statement-form `match` tail was lowered as a value (`_lower_lambda_block`), so an arm with a dead
+`catch` stopped the compiler (`value-producing match arm must yield a value or terminate`), in immediate, boxed and stored
+lambdas, annotated or not. It is now lowered as a statement, and the existing divergent-body finalizer seals the join.
+
+Found with it: a lambda with a value on some paths only (`match` or `if` with an arm that runs off the end, or a bare
+`return;` under `-> Int`) also ended in an internal error, annotated or not. The checker now rejects it with
+`E-LAMBDA-MISSING-RETURN`, as spec 22.1.1 requires and as a named function is already rejected.
+
+Refactor-trigger scan: whole registry, no entry fires. This is a return type that lowering guessed; no ownership, walker,
+span or package-format defect is involved.

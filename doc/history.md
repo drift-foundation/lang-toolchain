@@ -1011,6 +1011,43 @@ directory must exist: the runtime does not create it, and a dump that
 cannot be written says so on stderr. The path is on the
 `[drift:liveness] json=` line. ABI unchanged.
 
+### An immediate lambda takes its return type from every `return` of its body
+
+**LANGUAGE_BUG.**  A lambda without `-> T` takes its type from its `return`
+statements (spec §22.1.1).  When an immediately invoked one ended in a `match`,
+an `if` or a block that returns, the compiler stopped with an internal error
+(`Void function must not have a return value`):
+
+```drift
+(| | nothrow => { match o { Some(d) => { return d; }, None => { return 9; } } })()
+```
+
+The checker inferred `Int`, but lowering looked for the type again, in the last
+statement only, and took the lambda for a `Void` one.  It now uses the type that
+the checker recorded for the call.
+
+A returning `match` at the end of a lambda was also lowered as if it had a value.
+An arm that ends in dead code, such as `try { return d; } catch { }` where nothing
+in the `try` can throw, then stopped the compiler (`value-producing match arm must
+yield a value or terminate`), in every kind of lambda and with `-> T` too.  Such a
+`match` is now lowered as the statement it is.
+
+A lambda that returns a value on some paths only also stopped the compiler, with
+or without `-> T`.  It is now an error (`E-LAMBDA-MISSING-RETURN`), as it is for a
+named function: `lambda must return a value on all paths` when a path runs off the
+end, `non-void lambda must return a value` for a bare `return;`.
+
+Other lambda programs that were reported with this one already compile and run,
+and are pinned here: `match &o` on a captured `o` and `p.xs.len` through a capture
+(fixed in 0.40.0 by "A borrowed capture of a lambda is a reference to the value,
+not a second one"), a capture used only in a `match` arm, and `*xs = [7]` under
+`captures(&mut xs)` (both fixed by sections above).
+
+No source migration: a lambda that can reach such a path never compiled.  No ABI
+change.
+
+Tests: `lang/tests/driver/test_immediate_lambda_return_type.py`.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

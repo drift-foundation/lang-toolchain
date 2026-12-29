@@ -5269,7 +5269,8 @@ class HIRToMIR:
 			import sys
 			print(f"[drift:debug][stage2] visit HCall fn={getattr(expr.fn, 'name', None)} loc={Span.from_loc(getattr(expr, 'loc', None))}", file=sys.stderr)
 		if isinstance(expr.fn, H.HLambda):
-			return self._lower_lambda_immediate_call(expr.fn, expr.args)
+			info = self._call_info_for_expr_optional(expr)
+			return self._lower_lambda_immediate_call(expr.fn, expr.args, checked_ret_type=info.sig.user_ret_type if info is not None else None)
 		if hasattr(H, "HQualifiedMember") and isinstance(expr.fn, getattr(H, "HQualifiedMember")):
 			info = self._call_info_for_expr_optional(expr)
 			if info is None and self._typed_mode != "none":
@@ -5521,8 +5522,12 @@ class HIRToMIR:
 			return False
 		return hir_flow.lambda_body_can_throw(lam, call_can_throw=_call_can_throw)
 
-	def _lower_lambda_immediate_call(self, lam: H.HLambda, args: list[H.HExpr]) -> M.ValueId:
-		"""Lower an immediate-call lambda via env + hidden function."""
+	def _lower_lambda_immediate_call(self, lam: H.HLambda, args: list[H.HExpr], *, checked_ret_type: TypeId | None = None) -> M.ValueId:
+		"""Lower an immediate-call lambda via env + hidden function.
+
+		`checked_ret_type` is the return type the checker recorded for the call.  It is the authority: the checker takes it
+		from every `return` of the body, wherever that is (a `match` arm, an `if` branch).  The inference below looks only at
+		the last statement and serves HIR lowered without call info."""
 		lam = copy.deepcopy(lam)
 		if getattr(lam, "explicit_captures", None) is not None:
 			explicit_list: list[C.HCapture] = []
@@ -5723,6 +5728,8 @@ class HIRToMIR:
 			param_type_ids.append(ptype if ptype is not None else unknown)
 
 		ret_type: TypeId | None = declared_ret_type
+		if ret_type is None and checked_ret_type is not None and self._type_table.get(checked_ret_type).kind is not TypeKind.UNKNOWN:
+			ret_type = checked_ret_type
 		if lam.body_expr is not None:
 			if ret_type is None:
 				ret_type = self._infer_expr_type(lam.body_expr)
@@ -6065,7 +6072,11 @@ class HIRToMIR:
 				# ICE); the statement route below emits the checked call +
 				# terminal dispatch, mirroring named-function bodies.
 				_tail_is_terminal_call = True
-		if isinstance(last, H.HExprStmt) and not lam_is_void and not _tail_is_terminal_call:
+		# A statement-form match has no value either: its arms leave through their own `return`s.  An arm may still end in an open
+		# block that only dead code reaches (`try { return d; } catch { }` around a read that cannot throw); as a statement
+		# that block goes on to the join, which the caller seals once the flow authority says that the body diverges.
+		_tail_is_statement_match = isinstance(last, H.HExprStmt) and isinstance(last.expr, H.HMatchExpr) and last.expr.statement_form
+		if isinstance(last, H.HExprStmt) and not lam_is_void and not _tail_is_terminal_call and not _tail_is_statement_match:
 			val = lower.lower_expr(last.expr)
 			if lower.b.block.terminator is None:
 				# Phase 4 site-1 patch 4b.1: lambda-block exit
