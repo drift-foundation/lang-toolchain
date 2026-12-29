@@ -1,8 +1,8 @@
 # Finding: `copy r` and `match *r` duplicate a value that is not Copy
 
-LANGUAGE_BUG (double destroy, memory unsafety), open. Parent: `work/finding-constshare-copy-places/`, where it was met: the same
-two reads of a `ConstShare` value freed one `ConstArc` box twice. That part is fixed there (the read becomes `const_share()`).
-It is independent of the parent for every other type and may outlive it: promote it to `work/` when the parent closes.
+LANGUAGE_BUG (double destroy, memory unsafety), **closed** (resolved in 0.41.0, see `PROGRESS.md`). Found by `work/finding-constshare-copy-places/` (closed), where the same two reads of
+a `ConstShare` value freed one `ConstArc` box twice. That part is fixed there (the read becomes `const_share()`). Promoted from its
+`findings/` folder, because it outlives that parent. The text below is as filed.
 
 **Observed** (source commit `eaaa51be`, 0.41.0). `repro.drift` compiles, exits 0 and prints:
 

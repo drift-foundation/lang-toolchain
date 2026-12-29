@@ -1,0 +1,6 @@
+module klib;
+import std.core as core;
+export { Point, origin };
+pub struct Point { pub x: Int }
+implement core.Copy for Point {}
+pub fn origin() nothrow -> Point { return Point(x = 0); }

@@ -2862,6 +2862,7 @@ def _collect_external_trait_and_impl_metadata(
 						require_expr=require_expr,
 						target_expr=target_expr,
 						impl_type_params=type_params,
+						impl_type_param_ids=[impl_type_param_map[name] for name in type_params],
 						methods=methods,
 						loc=decode_span(entry.get("span")) or None,
 					)
@@ -3887,7 +3888,7 @@ def compile_stubbed_funcs(
 	# diagnostics parity is unchanged.
 	_skip_trait_merge = pass1_state is not None
 	if shared_type_table is not None and (external_trait_defs or external_impl_metas):
-		from lang.driftc.traits.world import TraitWorld, ImplDef, type_key_from_expr
+		from lang.driftc.traits.world import TraitWorld, ImplDef, external_impl_type_keys
 
 		if not isinstance(trait_worlds, dict):
 			trait_worlds = {}
@@ -3950,7 +3951,7 @@ def compile_stubbed_funcs(
 				# AMBIGUOUS, `is_share` returns False, and the
 				# type checker fires `E-CAPTURE-SHARE-NOT-SHARE`
 				# on `captures(share x)` in `--emit-package` mode.
-				target_key = type_key_from_typeid(shared_type_table, impl.target_type_id)
+				target_key, impl_trait_args = external_impl_type_keys(shared_type_table, impl)
 				head_key = target_key.head()
 				local_pkg = default_package
 				trait_pkg = getattr(impl.trait_key, "package_id", None) or local_pkg
@@ -3977,10 +3978,6 @@ def compile_stubbed_funcs(
 					continue
 				world = _ensure_world(getattr(impl, "def_module", None))
 				existing_ids = world.impls_by_trait_target.get((impl.trait_key, head_key), [])
-				impl_trait_args = tuple(
-					type_key_from_typeid(shared_type_table, tid)
-					for tid in (getattr(impl, "trait_args", []) or [])
-				)
 				dup = False
 				if existing_ids:
 					for impl_id in existing_ids:
@@ -12165,7 +12162,7 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 		# Merge external trait metadata and function require clauses into trait worlds
 		# so requirement enforcement can operate across package boundaries.
 		if type_table is not None:
-			from lang.driftc.traits.world import TraitWorld, ImplDef, type_key_from_typeid
+			from lang.driftc.traits.world import TraitWorld, ImplDef, external_impl_type_keys
 
 			trait_worlds = getattr(type_table, "trait_worlds", None)
 			if not isinstance(trait_worlds, dict):
@@ -12182,13 +12179,9 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 					continue
 				def_mod = getattr(impl, "def_module", None) or "main"
 				world = trait_worlds.setdefault(def_mod, TraitWorld())
-				target_key = type_key_from_typeid(type_table, impl.target_type_id)
+				target_key, impl_trait_args = external_impl_type_keys(type_table, impl)
 				head_key = target_key.head()
 				existing_ids = world.impls_by_trait_target.get((trait_key, head_key), [])
-				impl_trait_args = tuple(
-					type_key_from_typeid(type_table, tid)
-					for tid in (getattr(impl, "trait_args", []) or [])
-				)
 				dup = False
 				if existing_ids:
 					for impl_id in existing_ids:

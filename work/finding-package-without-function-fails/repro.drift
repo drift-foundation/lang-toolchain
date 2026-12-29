@@ -1,0 +1,3 @@
+module klib;
+export { Pair };
+pub struct Pair<T> { pub a: T }

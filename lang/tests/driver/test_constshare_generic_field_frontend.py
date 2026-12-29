@@ -51,7 +51,7 @@ variant WKind {{ Word({field}), End }}
 
 implement WKind {{
 	fn _rank(self: &WKind) nothrow -> Int {{
-		match *self {{ WKind::Word(_) => {{ return 0; }}, WKind::End => {{ return 1; }} }}
+		match self {{ WKind::Word(_) => {{ return 0; }}, WKind::End => {{ return 1; }} }}
 	}}
 }}
 implement cmp.Equatable for WKind {{
@@ -59,7 +59,7 @@ implement cmp.Equatable for WKind {{
 }}
 implement parse.TokenKind for WKind {{
 	pub fn describe(self: &WKind) nothrow -> String {{
-		match *self {{ WKind::Word(_) => {{ return "w"; }}, WKind::End => {{ return "e"; }} }}
+		match self {{ WKind::Word(_) => {{ return "w"; }}, WKind::End => {{ return "e"; }} }}
 	}}
 }}
 

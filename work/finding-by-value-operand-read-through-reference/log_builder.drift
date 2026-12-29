@@ -1,0 +1,18 @@
+module main;
+import std.core as core;
+import std.console as console;
+import std.log as log;
+pub struct Res { pub n: Int }
+implement core.Destructible for Res { pub fn destroy(self: Res) nothrow -> Void { console.println(f"destroy {self.n}"); } }
+implement log.Sink for Res {
+	pub fn write(self: &Res, rec: &log.LogRecord) nothrow -> Bool { return true; }
+	pub fn flush(self: &Res, timeout_ms: Int) nothrow -> Bool { return true; }
+}
+fn go() nothrow -> Int {
+	var b = log.config_builder();
+	val s: log.Sink = Res(n = 9);
+	b.sink(move s);
+	val c = b.build();
+	return 0;
+}
+pub fn main() nothrow -> Int { val r = go(); console.println("end"); return r; }

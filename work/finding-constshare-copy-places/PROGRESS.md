@@ -104,8 +104,8 @@ specification requires `Copy` for an implicit duplicate"); `doc/effective-drift.
 
 ## Child findings
 
-- `findings/finding-by-value-read-through-reference/` (open, independent): `copy r` and `match *r` / `match h.slot` on a type that is
-  neither Copy nor ConstShare duplicate the value and destroy it twice. Same on the source commit.
+- `work/finding-by-value-read-through-reference/` (promoted, independent, closed: both reads are rejected now): `copy r` and `match *r` / `match h.slot` on a type that is
+  neither Copy nor ConstShare duplicated the value and destroyed it twice. Same on the source commit.
 - `findings/finding-interface-temporary-receiver-leak/` (open, independent): `mk().id()` on a returned interface value leaks it. Same on
   the source commit.
 

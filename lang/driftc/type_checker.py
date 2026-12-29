@@ -4635,6 +4635,27 @@ class TypeChecker:
 			if not any(d.code == code and d.span == span and d.message == message for d in diagnostics):
 				diagnostics.append(_tc_diag(message=message, severity="error", code=code, span=span))
 
+		def _reject_match_through_ref(scrutinee: H.HField | H.HUnary, ty: TypeId, *, span: Span) -> None:
+			"""`match` consumes a scrutinee that is not of a reference type (spec §10.4, §11.5), and `*r` or a field reached
+			through a reference cannot be moved out (§4.1).  With `ty` not Copy the match would make a second owner, whatever
+			its arms bind.  A match on the reference borrows instead."""
+			if self.type_table.copy_status(ty) is None:
+				_require_copy_value(ty, span=span, expr=scrutinee)
+				return
+			pretty = self._pretty_type_name(ty, current_module=current_module_name)
+			if isinstance(scrutinee, H.HField):
+				text = _owned_field_text(scrutinee)
+				subject = text or scrutinee.name
+				hint = f"borrow the field: match &{text}" if text else "borrow the field: match on & of it"
+			else:
+				ref = _owned_field_text(scrutinee.expr)
+				subject = f"*{ref}" if ref else "*<reference>"
+				hint = f"match on the reference: match {ref}" if ref else "match on the reference, without the *"
+			message = f"cannot match '{subject}' by value through a reference: type '{pretty}' is not Copy ({hint})"
+			# The match can be typed twice (see `_require_owned_field_copy`).
+			if not any(d.code == "E_MATCH_THROUGH_REF" and d.span == span and d.message == message for d in diagnostics):
+				diagnostics.append(_tc_diag(message=message, severity="error", code="E_MATCH_THROUGH_REF", span=span))
+
 		def _require_int_index_type(idx_ty: TypeId | None, *, span: Span) -> bool:
 			if idx_ty is None:
 				return True
@@ -9151,12 +9172,16 @@ class TypeChecker:
 			if hasattr(H, "HMatchExpr") and isinstance(expr, getattr(H, "HMatchExpr")):
 				scrut_ty = type_expr(expr.scrutinee, used_as_value=False)
 				# A bare `match r` on a named owner consumes it.  A field cannot be
-				# consumed (§4.13.1), so matching one by value would have to copy it.
+				# consumed (§4.13.1), nor can anything behind a reference (§4.1), so
+				# matching one by value would have to copy it.
 				if isinstance(expr.scrutinee, (H.HField, H.HIndex, H.HUnary)) and _is_const_share_only(scrut_ty):
 					# Nor can an element or `*r` be consumed: the match takes a duplicate.
 					_require_copy_value(scrut_ty, span=_best_effort_span_for_expr(expr.scrutinee), expr=expr.scrutinee)
-				elif isinstance(expr.scrutinee, H.HField) and scrut_ty is not None and _owned_field_must_copy(scrut_ty) and not _field_read_through_ref(expr.scrutinee):
-					_require_owned_field_copy(expr.scrutinee, scrut_ty, span=_best_effort_span_for_expr(expr.scrutinee))
+				elif isinstance(expr.scrutinee, (H.HField, H.HUnary)) and scrut_ty is not None and _owned_field_must_copy(scrut_ty):
+					if isinstance(expr.scrutinee, H.HField) and not _field_read_through_ref(expr.scrutinee):
+						_require_owned_field_copy(expr.scrutinee, scrut_ty, span=_best_effort_span_for_expr(expr.scrutinee))
+					elif self.type_table.get(scrut_ty).kind is TypeKind.VARIANT:
+						_reject_match_through_ref(expr.scrutinee, scrut_ty, span=_best_effort_span_for_expr(expr.scrutinee))
 				inst = None
 				# Bool scrutinees (`match cond { true => ..., false => ... }`) are
 				# NOT modeled as a variant: Bool is a Copy scalar, and fabricating a
@@ -10455,6 +10480,11 @@ class TypeChecker:
 						# Duplicated with `const_share()` (spec §4.3); `_walk_implicit_cs` puts the call in place of this node.
 						_implicit_const_share_marks.add(int(expr.node_id))
 						return record_expr(expr, duplicate_ty)
+					# A shared reference is always Copy, so the check must look at the `T`: the operand of `copy` has to be
+					# Copy or ConstShare (spec §4.4).  A `T` with an unresolved type parameter (`U`, `Optional<U>`) is checked
+					# in each instantiation: here the query answers False for `Optional<U>` even under `require U is Copy`.
+					if duplicate_ty != inner_ty and _owned_field_must_copy(duplicate_ty):
+						inner_ty = duplicate_ty
 					copy_status = self.type_table.copy_status(inner_ty)
 					if copy_status is None:
 						pretty = self._pretty_type_name(inner_ty, current_module=current_module_name)

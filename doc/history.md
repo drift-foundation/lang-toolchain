@@ -1159,6 +1159,65 @@ changed and then moved, use after move, borrow conflicts, `captures(...)` lists,
 `lang/tests/driver/test_immediate_lambda_copy_struct_capture.py` (a Copy struct that holds a `String`),
 and the Valgrind lane over the same programs, the files of the same names in `lang/tests/memcheck/`.
 
+### A value behind a reference is not duplicated by `copy r` or a by-value `match`
+
+**LANGUAGE_BUG (double destroy from safe code).**  With `r: &Res`, `h: &Holder`
+and types that are neither `Copy` nor `ConstShare`, three reads made a second
+owner of a value that its owner still held, and both destroyed it:
+
+- `copy r`.  The check asked whether `&Res` is `Copy`, which every shared
+  reference is.  It asks about `Res` now, which is what `copy r` duplicates (§4.4).
+- `match *r { .. }` and `match h.slot { .. }`, also without a binder
+  (`Full(_)`).  Nothing checked them.  `match` consumes a scrutinee that is not of
+  a reference type (§10.4, §11.5) and nothing can be moved out of a reference
+  (§4.1), so they are errors now (`E_MATCH_THROUGH_REF`).  0.40.0 did this for a field of an
+  owned value.
+
+In a generic function the type is checked in each instance.  Copy and ConstShare
+values are read as before, through a reference too: `copy r`, `match *r` and
+`match h.slot` duplicate them.  `captures(copy r)` copies the reference itself and
+is unchanged.
+
+A package build rejected valid code: there `Optional<&T>` was not `Copy`, because
+the compiler looked up a reference type under the name of the package being built.
+
+A consumer of packages got wrong answers for generic trait impls that it read
+from a package, because the type parameters of the impl were looked up under
+another name than the impl gives them:
+
+- With another package between the consumer and the stdlib, `implement<T> Copy for &T`
+  matched nothing.  `Optional<&T>` was not `Copy`, and the by-value `match` on such
+  a field, which std.json has too, was an error with the check above.
+- `implement<U> Copy for Pair<U>` for a `struct Pair<T>` matched nothing: a
+  `Pair<String>` from a package was not `Copy`.
+- `implement<B, A> Mark for Marked<B, A> require B is Copy` for a
+  `struct Marked<A, B>` asked whether the *second* argument is `Copy`.  Valid code
+  was rejected and invalid code accepted.  Code of the second kind is an error now
+  (`E_REQUIREMENT_NOT_SATISFIED`), as it always was in a source build.
+
+This holds for every trait, not only `Copy`.  The package format is unchanged.
+
+**Migration.**
+
+| Rejected | Write |
+|---|---|
+| `match *r { .. }` | `match r { .. }`: the binders are references |
+| `match h.slot { .. }` | `match &h.slot { .. }`, or `match &mut h.slot` to change the payload |
+| `copy r` with `r: &Array<T>` (it was a deep copy) | `r.dup()` |
+| `copy r` with `r: &Arc<T>` | `r.clone()` |
+| taking the value out | `std.mem.replace(h.slot, <new value>)` with `h: &mut Holder` |
+
+The stdlib needed no change.  No runtime boundary changed, so
+`DRIFT_RT_ABI_VERSION` stays 23.
+
+Tests: `lang/tests/driver/test_read_through_reference_not_copied.py`,
+`lang/tests/driver/test_copy_query_in_package_consumer.py` (the same answers in source and package builds),
+`lang/tests/memcheck/test_read_through_reference_memcheck.py` and the e2e case
+`read_through_reference_destroyed_once`.  Two e2e cases
+(`mem_replace_named_ref_accepts_scoped_reborrow`, `mem_replace_named_ref_rejects_live_reborrow`)
+and the program in `lang/tests/driver/test_constshare_generic_field_frontend.py` used
+`match *r` on such a type and now use `match r`; what they expect is unchanged.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

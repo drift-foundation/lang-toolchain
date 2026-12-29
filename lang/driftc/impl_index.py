@@ -6,7 +6,7 @@ from typing import Dict, Iterable, List, Tuple, TYPE_CHECKING
 from lang.driftc.core.diagnostics import Diagnostic
 from lang.driftc.core.function_id import FunctionId, function_symbol
 from lang.driftc.core.span import Span
-from lang.driftc.core.types_core import TypeId, TypeKind, TypeTable
+from lang.driftc.core.types_core import TypeId, TypeKind, TypeParamId, TypeTable
 from lang.driftc.method_registry import ModuleId
 if TYPE_CHECKING:
 	from lang.driftc.traits.world import TraitKey
@@ -41,6 +41,8 @@ class ImplMeta:
 	require_expr: object | None = None
 	target_expr: object | None = None
 	impl_type_params: List[str] = field(default_factory=list)
+	# For an impl read from a package: the id that stands for each of `impl_type_params` in `target_type_id` and `trait_args`.
+	impl_type_param_ids: List[TypeParamId] = field(default_factory=list)
 	methods: List[ImplMethodMeta] = field(default_factory=list)
 	loc: Span | None = None
 

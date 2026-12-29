@@ -31,7 +31,7 @@ fn _none_resource() nothrow -> Optional<Resource> {
 }
 
 fn _peek(opt: &Optional<Resource>) nothrow -> Int {
-	match *opt {
+	match opt {
 		Some(r) => { return r.id; },
 		None    => { return -1; }
 	}

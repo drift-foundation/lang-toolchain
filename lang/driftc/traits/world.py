@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Collection, Dict, List, Optional, Tuple, Mapping
+from typing import TYPE_CHECKING, Collection, Dict, List, Optional, Tuple, Mapping
 
 from lang.driftc.core.diagnostics import Diagnostic
 from lang.driftc.core.function_id import FunctionId
 from lang.driftc.core.span import Span
 from lang.driftc.core.types_core import TypeKind, TypeParamId, TypeTable
 from lang.driftc.parser import ast as parser_ast
+
+if TYPE_CHECKING:
+	from lang.driftc.impl_index import ImplMeta
 
 
 @dataclass(frozen=True)
@@ -212,7 +215,9 @@ def type_key_from_expr(
 		pkg = "lang.core"
 	elif mod is not None:
 		pkg = (module_packages or {}).get(mod, default_package)
-	elif name not in BUILTIN_TYPE_NAMES:
+	elif name not in BUILTIN_TYPE_NAMES and name not in {"Ref", "RefMut"}:
+		# A reference belongs to no package, as `type_key_from_typeid` has it.  With the package being built in the
+		# key, `implement<T> Copy for &T` matched nothing there and `Optional<&T>` was not Copy.
 		pkg = default_package
 	fn_throws = typ.fn_throws_raw() if getattr(typ, "name", None) == "fn" else None
 	return TypeKey(
@@ -253,7 +258,9 @@ def _type_id_children(type_table: object, tid: int) -> list[int]:
 	return list(getattr(td, "param_types", []) or [])
 
 
-def type_key_from_typeid(type_table: object, tid: int) -> TypeKey:
+def type_key_from_typeid(type_table: object, tid: int, *, typevar_names: Mapping[TypeParamId, str] | None = None) -> TypeKey:
+	# A type variable is keyed by its display name, or by the name `typevar_names` gives it (see `external_impl_type_keys`).
+	#
 	# Iterative post-order builder. The recursive form (one frame per
 	# type-nesting level) overflowed Python's recursion stack on deeply
 	# nested types like `Array<Array<...<Int>>>` at d≥5000. Surfaced by
@@ -283,7 +290,7 @@ def type_key_from_typeid(type_table: object, tid: int) -> TypeKey:
 			cache[cur_tid] = TypeKey(
 				package_id=package_id,
 				module=module_id,
-				name=getattr(td, "name", ""),
+				name=(typevar_names or {}).get(td.type_param_id) or getattr(td, "name", ""),
 				args=args,
 				fn_throws=fn_throws,
 			)
@@ -296,6 +303,19 @@ def type_key_from_typeid(type_table: object, tid: int) -> TypeKey:
 			if c not in cache:
 				stack.append((c, False))
 	return cache[tid]
+
+
+def external_impl_type_keys(type_table: object, impl: "ImplMeta") -> tuple[TypeKey, tuple[TypeKey, ...]]:
+	"""The target and the trait arguments of an impl read from a package, in the names the impl itself gives its type parameters.
+
+	The solver binds these keys by `impl_type_params`, and `require` uses the same names.  The type table cannot supply them: it
+	has one type variable, with one display name, for everything that shares the parameter.  In `implement<U> Copy for Pair<U>`
+	that is the `T` of `struct Pair<T>`, and a variable that came in with another package's type table is called `T0`.  With
+	those names an impl matches nothing, or, if two parameters are swapped, its `require` is asked about the wrong one.
+	"""
+	names = dict(zip(impl.impl_type_param_ids, impl.impl_type_params, strict=True))
+	target = type_key_from_typeid(type_table, impl.target_type_id, typevar_names=names)
+	return target, tuple(type_key_from_typeid(type_table, tid, typevar_names=names) for tid in impl.trait_args)
 
 
 def normalize_type_key(

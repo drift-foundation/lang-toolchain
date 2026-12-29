@@ -1,0 +1,89 @@
+// Positive companion of lang/tests/driver/test_read_through_reference_not_copied.py: every accepted way to read a value
+// through a reference leaves it with its one owner.  Each `Res` prints when it is destroyed.
+module main;
+
+import std.console as console;
+import std.core as core;
+import std.mem as mem;
+
+pub struct Res { pub name: String }
+implement core.Destructible for Res { pub fn destroy(self: Res) nothrow -> Void { console.println("destroy " + self.name); } }
+pub variant Slot { Full(res: Res), Empty }
+pub variant Shared { Has(c: core.ConstArc<Res>), Nothing }
+pub struct Holder { pub slot: Slot, pub n: Int }
+pub struct Tag { pub label: String, pub n: Int }
+implement core.Copy for Tag {}
+
+fn res(name: String) nothrow -> Res { return Res(name = name + "!"); }
+
+fn match_reference(r: &Slot) nothrow -> Int { return match r { Full(x) => { x.name.byte_length() }, Empty => { 0 } }; }
+fn match_borrowed_field(h: &Holder) nothrow -> Int { return match &h.slot { Full(x) => { x.name.byte_length() }, Empty => { 0 } }; }
+fn match_mut_field(h: &mut Holder) nothrow -> Int { return match &mut h.slot { Full(x) => { x.name = "changed" + "!"; x.name.byte_length() }, Empty => { 0 } }; }
+fn take_payload(h: &mut Holder) nothrow -> Res { return match mem.replace(h.slot, Slot::Empty()) { Full(x) => { move x }, Empty => { res("none") } }; }
+
+fn copy_int(r: &Int) nothrow -> Int { return copy r; }
+fn copy_string(r: &String) nothrow -> String { return copy r; }
+fn copy_struct(r: &Tag) nothrow -> Tag { return copy r; }
+fn copy_generic<T>(r: &T) nothrow -> T { return copy r; }
+fn copy_optional<U>(r: &Optional<U>) nothrow -> Optional<U> require U is core.Copy { return copy r; }
+fn copy_shared(r: &core.ConstArc<Res>) nothrow -> core.ConstArc<Res> { return copy r; }
+fn dup_array(r: &Array<Int>) nothrow -> Array<Int> { return r.dup(); }
+
+fn match_copy(r: &Optional<String>) nothrow -> Int { return match *r { Some(s) => { s.byte_length() }, None => { 0 } }; }
+fn match_shared(r: &Shared) nothrow -> Int { return match *r { Has(c) => { c.get().name.byte_length() }, Nothing => { 0 } }; }
+fn match_generic<T>(r: &Optional<T>) nothrow -> Int { return match *r { Some(_) => { 1 }, None => { 0 } }; }
+fn match_nested(r: &&Slot) nothrow -> Int { return match *r { Full(_) => { 1 }, Empty => { 0 } }; }
+fn match_returned(a: &core.Arc<Holder>) nothrow -> Int { return match &a.get().slot { Full(x) => { x.name.byte_length() }, Empty => { 0 } }; }
+
+fn matches() nothrow -> Int {
+	val slot = Slot::Full(res("reference"));
+	val a = match_reference(slot) + match_reference(slot);
+	val h = Holder(slot = Slot::Full(res("field")), n = 1);
+	return a + match_borrowed_field(h) + match_borrowed_field(h);
+}
+
+fn match_duplicates() nothrow -> Int {
+	val text: Optional<String> = Optional::Some("text" + "!");
+	val shared = Shared::Has(core.const_arc(res("payload")));
+	val slot = Slot::Full(res("nested"));
+	val r = &slot;
+	val a = core.arc(Holder(slot = Slot::Full(res("arc")), n = 1));
+	return match_copy(text) + match_copy(text) + match_shared(shared) + match_shared(shared) + match_generic(text) + match_nested(r) + match_returned(a);
+}
+
+fn mutates() nothrow -> Int {
+	var h = Holder(slot = Slot::Full(res("before")), n = 1);
+	val n = match_mut_field(h);
+	val taken = take_payload(h);
+	console.println("took " + taken.name);
+	return n + match_borrowed_field(h);
+}
+
+fn copies() nothrow -> Int {
+	val name = "tag" + "!";
+	val tag = Tag(label = name, n = 2);
+	val xs = [1, 2, 3];
+	val a = copy_string(name);
+	val b = copy_struct(tag);
+	val c = copy_generic(name);
+	val ys = dup_array(xs);
+	val text: Optional<String> = Optional::Some("optional" + "!");
+	val d = copy_optional(text);
+	return a.byte_length() + b.label.byte_length() + c.byte_length() + copy_generic(tag).n + copy_int(b.n) + xs.len + ys.len + match_copy(d) + match_copy(text);
+}
+
+fn shares() nothrow -> Int {
+	val c = core.const_arc(res("shared"));
+	val d = copy_shared(c);
+	val e = copy_generic(c);
+	return c.get().name.byte_length() + d.get().name.byte_length() + e.get().name.byte_length();
+}
+
+pub fn main() nothrow -> Int {
+	console.println(f"matches = {matches()}");
+	console.println(f"match_duplicates = {match_duplicates()}");
+	console.println(f"mutates = {mutates()}");
+	console.println(f"copies = {copies()}");
+	console.println(f"shares = {shares()}");
+	return 0;
+}

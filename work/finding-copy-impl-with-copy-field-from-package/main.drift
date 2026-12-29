@@ -1,0 +1,6 @@
+module main;
+import std.core as core;
+import klib as k;
+pub struct Shape { pub at: k.Point }
+implement core.Copy for Shape {}
+pub fn main() nothrow -> Int { return 0; }

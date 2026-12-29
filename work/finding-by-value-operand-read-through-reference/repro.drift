@@ -1,0 +1,18 @@
+// Each by-value operand is a field read through a reference: the callee (or the new value) destroys it, and so does `h`.
+module main;
+import std.core as core;
+import std.console as console;
+
+pub struct Res { pub n: Int }
+implement core.Destructible for Res { pub fn destroy(self: Res) nothrow -> Void { console.println(f"destroy {self.n}"); } }
+pub struct Holder { pub res: Res }
+
+fn eat(r: Res) nothrow -> Int { return r.n; }
+fn argument(h: &Holder) nothrow -> Int { return eat(h.res); }
+fn constructor_field(h: &Holder) nothrow -> Int { val q = Optional::Some(h.res); return 1; }
+
+pub fn main() nothrow -> Int {
+	val a = Holder(res = Res(n = 1));
+	val b = Holder(res = Res(n = 2));
+	return argument(a) + constructor_field(b) - 2;
+}

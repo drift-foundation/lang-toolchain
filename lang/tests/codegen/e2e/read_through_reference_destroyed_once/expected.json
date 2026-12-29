@@ -1,0 +1,6 @@
+{
+  "description": "Positive companion of the rejected reads in test_read_through_reference_not_copied.py: match on a reference or a borrowed field, match *r on a Copy or ConstShare variant, mem.replace, Array.dup(), and copy r of a Copy or ConstShare value (also in a generic function) each leave a value behind a reference with one owner; every Res is destroyed once.",
+  "exit_code": 0,
+  "stderr": "",
+  "stdout": "destroy field!\ndestroy reference!\nmatches = 32\ndestroy arc!\ndestroy nested!\ndestroy payload!\nmatch_duplicates = 32\ntook changed!\ndestroy changed!\nmutates = 8\ncopies = 40\ndestroy shared!\nshares = 21\n"
+}
