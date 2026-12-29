@@ -80,19 +80,28 @@ static const char *drift_liveness_wait_str(int wait_kind) {
 	}
 }
 
+/* The directory a program puts temporary files in, by the OS convention:
+ * $TMPDIR when set and non-empty, else /tmp.  Same rule as _os_temp_dir in
+ * stdlib/std/env/env.drift. */
+static const char *drift_liveness_os_temp_dir(void) {
+	const char *dir = getenv("TMPDIR");
+	return (dir && dir[0] != '\0') ? dir : "/tmp";
+}
+
 /* Resolve the JSON output path from env, substituting "%p" with the pid.
- * Precedence: DRIFT_LIVENESS_JSON_PATH > DRIFT_LIVENESS_DUMP_DIR > /tmp.
+ * Precedence: DRIFT_LIVENESS_JSON_PATH > DRIFT_LIVENESS_DUMP_DIR > the OS
+ * temp directory ($TMPDIR, else /tmp; taken literally, no "%p").
  * Returns 1 on success, 0 if the result would not fit. */
 static int drift_liveness_resolve_json_path(char *buf, size_t cap, int pid) {
 	const char *tmpl = getenv("DRIFT_LIVENESS_JSON_PATH");
 	char built[768];
 	if (!tmpl || tmpl[0] == '\0') {
 		const char *dir = getenv("DRIFT_LIVENESS_DUMP_DIR");
-		if (dir && dir[0] != '\0') {
-			snprintf(built, sizeof(built), "%s/drift-runtime.%%p.liveness.json", dir);
-		} else {
-			snprintf(built, sizeof(built), "/tmp/drift-runtime.%%p.liveness.json");
+		if (!dir || dir[0] == '\0') {
+			int n = snprintf(buf, cap, "%s/drift-runtime.%d.liveness.json", drift_liveness_os_temp_dir(), pid);
+			return n >= 0 && (size_t)n < cap;
 		}
+		snprintf(built, sizeof(built), "%s/drift-runtime.%%p.liveness.json", dir);
 		tmpl = built;
 	}
 

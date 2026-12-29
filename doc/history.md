@@ -998,6 +998,19 @@ to preview stale sessions.
 An explicit `DRIFT_TMP_ROOT` still wins. Repo gates keep using
 `build/tmp` and retain failed sessions as before.
 
+### Compiled programs put temporary files in the caller's `TMPDIR`
+
+`std.env.drift_tmp_path(name)` and the `SIGUSR2` liveness dump now use
+`$TMPDIR` when it is set and non-empty, whatever its value, else `/tmp`.
+Before, both ignored `TMPDIR` and used `/tmp`. `DRIFT_TMP_ROOT` for the
+helper, and `DRIFT_LIVENESS_JSON_PATH` and `DRIFT_LIVENESS_DUMP_DIR` for
+the dump, still come first.
+
+Look for liveness dumps in `$TMPDIR` if your service sets it. The
+directory must exist: the runtime does not create it, and a dump that
+cannot be written says so on stderr. The path is on the
+`[drift:liveness] json=` line. ABI unchanged.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

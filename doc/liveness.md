@@ -71,7 +71,9 @@ If the JSON file cannot be written, the stderr summary is still emitted and the
 
 ### JSON file
 
-Default path: `/tmp/drift-runtime.<pid>.liveness.json`. See
+Default path: `$TMPDIR/drift-runtime.<pid>.liveness.json`, or
+`/tmp/drift-runtime.<pid>.liveness.json` when `TMPDIR` is unset or empty. The
+directory must exist; the runtime does not create it. See
 [Environment controls](#environment-controls) to change it. The schema is
 described under [JSON schema](#json-schema-driftlivenessv1). The file is created
 mode `0600` (owner-only — dumps carry runtime state) with `O_NOFOLLOW` (a
@@ -89,10 +91,12 @@ later slice).
 |---|---|---|
 | `DRIFT_LIVENESS_TEXT` | `1` | `0` suppresses the stderr summary (JSON still written). |
 | `DRIFT_LIVENESS_JSON_PATH` | *(unset)* | Output path template; `%p` is replaced with the pid. |
-| `DRIFT_LIVENESS_DUMP_DIR` | `/tmp` | Directory for the default filename when `DRIFT_LIVENESS_JSON_PATH` is unset. |
+| `DRIFT_LIVENESS_DUMP_DIR` | `$TMPDIR`, else `/tmp` | Directory for the default filename when `DRIFT_LIVENESS_JSON_PATH` is unset. |
 
 When `DRIFT_LIVENESS_JSON_PATH` is unset the file is
-`<DRIFT_LIVENESS_DUMP_DIR>/drift-runtime.<pid>.liveness.json`.
+`<DRIFT_LIVENESS_DUMP_DIR>/drift-runtime.<pid>.liveness.json`. An empty
+variable counts as unset. `%p` is replaced in the two `DRIFT_LIVENESS_*` paths;
+`TMPDIR` is used as it is.
 
 ## JSON schema: `drift.liveness.v1`
 
@@ -193,7 +197,7 @@ Key fields:
 
 ## What to include in a bug report / incident
 
-- The full JSON dump file (`/tmp/drift-runtime.<pid>.liveness.json`).
+- The full JSON dump file (the path on the `[drift:liveness] json=` line).
 - The `[drift:liveness]` stderr lines from the container log.
 - **Two** dumps a few seconds apart, so the toolchain team can see whether
   `progress_counter` and any `RUNNING` VT's `age_ms` are moving.

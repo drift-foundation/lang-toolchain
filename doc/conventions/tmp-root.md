@@ -79,7 +79,7 @@ does not run for those.
 Compiled Drift programs do NOT inherit Python's `tempfile.tempdir` or
 pytest's `PYTEST_DEBUG_TEMPROOT` — those redirections live in the
 Python harness, not in the compiled binary.  Drift code that needs
-scratch storage must derive the path from `$DRIFT_TMP_ROOT` itself:
+scratch storage must get its path from the helper:
 
 ```drift
 import std.env as env;
@@ -92,14 +92,19 @@ pub fn main() nothrow -> Int {
 }
 ```
 
-`env.drift_tmp_path(name)` returns `$DRIFT_TMP_ROOT/<name>` when the
-env var is set (the normal case under pytest / the e2e runner / any
-process launched via Drift tooling) and falls back to `/tmp/<name>`
-for direct manual invocation outside a Drift session. This standalone
-fallback does not follow the team policy. Set `DRIFT_TMP_ROOT` before
-launching such a program. For runtime liveness dumps set
-`DRIFT_LIVENESS_DUMP_DIR` to the session root or supply an explicit
-`DRIFT_LIVENESS_JSON_PATH` there.
+A compiled program belongs to whoever runs it, so its temp location is
+the OS convention: `$TMPDIR` when it is set and non-empty, whatever its
+value, else `/tmp`. It never uses `/tmp/drift/`, which is the Drift
+team's own folder. Drift's own variables come first:
+
+| Run-time file | First applicable location |
+|---|---|
+| `env.drift_tmp_path(name)` | `$DRIFT_TMP_ROOT/<name>` (set under pytest, the e2e runner and Drift tooling), `$TMPDIR/<name>`, `/tmp/<name>` |
+| `SIGUSR2` liveness dump | `$DRIFT_LIVENESS_JSON_PATH`, `$DRIFT_LIVENESS_DUMP_DIR/<file>`, `$TMPDIR/<file>`, `/tmp/<file>`, where `<file>` is `drift-runtime.<pid>.liveness.json` |
+
+Neither creates the directory. On a team host, set `TMPDIR` to an
+existing directory in the team's bucket before launching a program;
+without it these files land loose in `/tmp`.
 
 ## Static audit
 
