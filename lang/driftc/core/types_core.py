@@ -3087,6 +3087,18 @@ class TypeTable:
 		if hasattr(self, "_share_cache"):
 			self._share_cache.clear()  # type: ignore[attr-defined]
 
+	def set_const_share_query(self, query) -> None:
+		"""Install the ConstShare-trait query hook: `query(ty)` is True when `ty` proves `std.core.shareable.ConstShare`."""
+		self._const_share_query = query  # type: ignore[attr-defined]
+
+	def is_const_share(self, ty: TypeId) -> bool:
+		"""Return True if `ty` implements `std.core.shareable.ConstShare`.
+
+		Not cached: the impls that the compiler derives are added to the trait world after the hook is installed.
+		"""
+		query = getattr(self, "_const_share_query", None)
+		return query is not None and query(ty) is True
+
 	def is_share(self, ty: TypeId) -> bool:
 		"""Return True if `ty` implements `std.core.shareable.Share`.
 

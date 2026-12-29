@@ -1,0 +1,187 @@
+// By-value reads of ConstShare elements, fields and `*r` in every position that takes a value: constructor, assignment,
+// return, call and callback argument, by-value receiver, consuming intrinsic, branch value, match scrutinee, loop, stored
+// lambda, generic function, interface conversion, discarded statement, and names that another scope shadows.  The source stays usable and each shared `Res` is destroyed exactly once (spec 4.3).
+module main;
+import std.core as core;
+import std.console as console;
+import std.mem as mem;
+
+pub struct Res { pub n: Int }
+implement core.Destructible for Res {
+	pub fn destroy(self: Res) nothrow -> Void { console.println(f"destroy {self.n}"); }
+}
+
+// Derives ConstShare; not Copy.
+pub struct Cfg { pub res: core.ConstArc<Res>, pub k: Int }
+pub variant Slot { Full(res: core.ConstArc<Res>), Empty }
+pub interface Named { fn id(self: &Self) nothrow -> Int; }
+implement Named for Cfg { pub fn id(self: &Cfg) nothrow -> Int { return self.res.get().n; } }
+pub struct Worker { pub cfg: Cfg, pub id: Int }
+pub struct Pair { pub a: core.ConstArc<Res>, pub b: Optional<core.ConstArc<Res>> }
+
+implement Cfg {
+	pub fn consume(self: Cfg) nothrow -> Int { return self.res.get().n + self.k; }
+}
+implement Worker {
+	pub fn cfg_ref(self: &Worker) nothrow -> &Cfg { return &self.cfg; }
+	pub fn me(self: &Worker) nothrow -> &Worker { return self; }
+}
+
+fn mk(n: Int) nothrow -> core.ConstArc<Res> { return core.const_arc<type Res>(Res(n = n)); }
+fn cfg(n: Int) nothrow -> Cfg { return Cfg(res = mk(n), k = 1); }
+fn total(xs: &Array<core.ConstArc<Res>>) nothrow -> Int {
+	var sum = 0;
+	for x in xs { sum = sum + x.get().n; }
+	return sum;
+}
+fn slot_n(s: &Slot) nothrow -> Int { return match s { Full(r) => { r.get().n }, Empty => { 0 } }; }
+
+fn cfg_of(w: &Worker) nothrow -> Cfg { return w.cfg; }
+fn ctor_and_assign() nothrow -> Int {
+	val xs = [mk(1), mk(2)];
+	var b = Pair(a = xs[0], b = Optional::Some(xs[1]));
+	b.a = xs[1];
+	console.println("assigned");
+	val old = mem.replace(b.a, xs[0]);
+	core.drop_value(xs[0]);
+	core.drop_value(b.a);
+	return old.get().n + b.a.get().n + total(xs);
+}
+fn returned() nothrow -> Int {
+	val w = Worker(cfg = cfg(3), id = 1);
+	val a = cfg_of(w);
+	val b = cfg_of(w);
+	return a.res.get().n + b.k + w.cfg.k;
+}
+fn callbacks() nothrow -> Int {
+	val xs = [mk(4)];
+	val w = cfg(5);
+	val f = core.callback1(|c: core.ConstArc<Res>| nothrow => { val ys = [c, c]; return total(ys); });
+	return f.call(xs[0]) + f.call(w.res) + f.call(copy xs[0]) + total(xs);
+}
+fn stored_lambda() nothrow -> Int {
+	val f = |c: core.ConstArc<Res>| nothrow => { val ys = [c, c]; return total(ys); };
+	val g = |c: core.ConstArc<Res>| nothrow => { val ys = [c, c]; val d = copy ys[0]; return total(ys); };
+	val c = mk(6);
+	return f(c) + f(c);
+}
+fn pick<T>(xs: &Array<T>, i: Int) nothrow -> T { return xs[i]; }
+fn twice<T>(x: T) nothrow -> Array<T> { var ys: Array<T> = []; ys.push(x); ys.push(ys[0]); return move ys; }
+fn generics() nothrow -> Int {
+	val xs = [mk(7), mk(8)];
+	val a = pick(xs, 1);
+	val b = twice<type core.ConstArc<Res>>(a);
+	return a.get().n + b.len + total(b) + pick([1, 2], 0);
+}
+fn receivers() nothrow -> Int {
+	val c = cfg(9);
+	val s = c.consume() + c.consume();
+	return s + c.k;
+}
+// The receiver is read through a reference: the duplicate is consumed, the owner keeps its value.
+fn element_receiver(xs: &Array<Cfg>) nothrow -> Int { return xs[0].consume() + xs[0].consume(); }
+fn field_receiver(r: &Worker) nothrow -> Int { return r.cfg.consume() + r.cfg.consume(); }
+fn call_receiver(r: &Worker) nothrow -> Int { return r.me().cfg.consume() + r.cfg_ref().consume(); }
+fn deref_receiver(c: &Cfg) nothrow -> Int { return (*c).consume() + c.consume(); }
+fn receivers_through_references() nothrow -> Int {
+	val xs = [cfg(41)];
+	val w = Worker(cfg = cfg(42), id = 1);
+	val a = element_receiver(xs);
+	val b = field_receiver(w) + call_receiver(w) + deref_receiver(w.cfg);
+	console.println("consumed");
+	return a + b + xs[0].k + w.cfg.k;
+}
+fn captured_array() nothrow -> Int {
+	val xs = [cfg(43)];
+	val a = (| | nothrow => { val c = xs[0]; val ys = [xs[0], c]; return xs[0].consume() + ys.len; })();
+	val b = (| | captures(&xs) nothrow => { val c = copy xs[0]; return c.consume(); })();
+	return a + b + xs[0].k;
+}
+fn branches(k: Int) nothrow -> Int {
+	val w = Worker(cfg = cfg(10), id = 1);
+	val xs = [mk(11)];
+	val a = k == 1 ? w.cfg.res : xs[0];
+	val b = match k { 1 => { xs[0] }, default => { w.cfg.res } };
+	val c = unsafe { xs[0] };
+	val r = &w.cfg.res;
+	val d = k == 1 ? *r : copy r;
+	return a.get().n + b.get().n + c.get().n + d.get().n;
+}
+fn matched() nothrow -> Int {
+	val ss = [Slot::Full(mk(12)), Slot::Empty()];
+	val a = match ss[0] { Full(r) => { r.get().n }, Empty => { 0 } };
+	val b = match copy ss[0] { Full(r) => { r.get().n }, Empty => { 0 } };
+	return a + b + slot_n(ss[0]);
+}
+fn loops() nothrow -> Int {
+	var cur = mk(13);
+	val xs = [mk(14), mk(15)];
+	var i = 0;
+	var sum = 0;
+	while i < 2 { sum = sum + cur.get().n; cur = xs[i]; i = i + 1; }
+	for x in xs { val y = *x; val z = [y, *x]; sum = sum + total(z); }
+	return sum + cur.get().n;
+}
+// The index of a projection is evaluated on its own: the literal inside it owns a share.
+fn pos(items: Array<Cfg>) nothrow -> Int { return items.len - 1; }
+fn nested() nothrow -> Int {
+	val a = cfg(25);
+	val xs = [cfg(26)];
+	val k = xs[pos([a])].k;
+	return k + a.res.get().n;
+}
+fn shadow(c: core.ConstArc<Res>, flag: Bool) nothrow -> Int {
+	if flag {
+		val c = mk(7);
+		val xs = [c];
+		val d = copy c;
+		return xs[0].get().n * 100 + d.get().n;
+	}
+	return c.get().n;
+}
+fn shadow_type(c: Int, flag: Bool) nothrow -> Int {
+	if flag { val c = cfg(8); val xs = [c.res]; val d = c; val f = core.callback0(| | captures(copy c) nothrow => { return c.k; }); return total(xs) + d.k + f.call(); }
+	return c;
+}
+fn as_interface() nothrow -> Int {
+	val v = cfg(27);
+	val i: Named = copy v;
+	val j: Named = v;
+	val w = [v];
+	val l: Named = w[0];
+	return i.id() + j.id() + l.id() + v.k;
+}
+fn ret_named(v: &Cfg) nothrow -> Named { return copy v; }
+fn discarded() nothrow -> Int {
+	val xs = [mk(28)];
+	xs[0];
+	val w = cfg(29);
+	w.res;
+	val r = &w;
+	r.res;
+	return xs[0].get().n;
+}
+pub fn main() nothrow -> Int {
+	console.println(f"ctor_and_assign {ctor_and_assign()}");
+	console.println(f"returned {returned()}");
+	console.println(f"callbacks {callbacks()}");
+	console.println(f"stored_lambda {stored_lambda()}");
+	console.println(f"generics {generics()}");
+	console.println(f"receivers {receivers()}");
+	console.println(f"matched {matched()}");
+	console.println(f"loops {loops()}");
+	console.println(f"branches {branches(1)}");
+	console.println(f"branches {branches(2)}");
+	console.println(f"nested {nested()}");
+	console.println(f"shadow {shadow(mk(3), true)}");
+	console.println(f"shadow {shadow(mk(3), false)}");
+	console.println(f"shadow_type {shadow_type(1, true)}");
+	console.println(f"as_interface {as_interface()}");
+	val v = cfg(40);
+	val named = ret_named(v);
+	console.println(f"ret_named {named.id()}");
+	console.println(f"discarded {discarded()}");
+	console.println(f"receivers_through_references {receivers_through_references()}");
+	console.println(f"captured_array {captured_array()}");
+	return 0;
+}

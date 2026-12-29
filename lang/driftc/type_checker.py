@@ -4291,6 +4291,8 @@ class TypeChecker:
 			return False
 
 		def _is_zero_sized_type(ty_id: TypeId) -> bool:
+			"""True when a value of `ty_id` has no storage: a struct whose fields, at any depth, are all such structs.
+			The fields of an instance of a generic struct are in its `StructInstance`, not in `param_types`."""
 			seen: set[TypeId] = set()
 			stack = [ty_id]
 			while stack:
@@ -4302,9 +4304,13 @@ class TypeChecker:
 				if td.kind in (TypeKind.TYPEVAR, TypeKind.SCALAR, TypeKind.REF, TypeKind.RAW_PTR, TypeKind.ARRAY, TypeKind.ERROR, TypeKind.VARIANT, TypeKind.FNRESULT):
 					return False
 				if td.kind is TypeKind.STRUCT:
-					if not td.param_types:
-						continue
-					stack.extend(list(td.param_types))
+					inst = self.type_table.get_struct_instance(cur)
+					if inst is None:
+						# No layout is known (a generic base, or a type that failed to resolve).
+						return False
+					# `MaybeUninit<T>` declares no field and has the layout of `T`.
+					is_maybe_uninit = td.module_id == "std.mem" and td.name == "MaybeUninit"
+					stack.extend(inst.type_args if is_maybe_uninit else inst.field_types)
 					continue
 				return False
 			return True
@@ -4353,22 +4359,14 @@ class TypeChecker:
 				return True
 			return False
 
-		# TypeIds temporarily exempt from Copy enforcement.  Used when an array
-		# element is being accessed for field projection (entries[i].name) — the
-		# element itself doesn't need to be Copy, only the projected field does.
-		_suppress_copy_type_ids: set = set()
-
-		# Phase 5 implicit ConstShare duplication — node_ids of HVar/HPlaceExpr
-		# reads at value-position sites where the type is non-Copy but proves
-		# `shareable.ConstShare`.  Recorded by `_require_copy_value` so its
-		# parent slot (HLet.value, HReturn.value, HCall.args[i], etc.) can
-		# wrap with `HMethodCall(receiver=..., method_name="const_share")`
-		# and re-route through `resolve_method_call`.  The wrapped call runs
-		# through the same call-resolution path user-written `.const_share()`
-		# does, so call_info / callsite_id tables are populated identically
-		# and HIR→MIR sees a fully-resolved call.  See
-		# `lang/tests/driver/test_const_share_phase5_implicit_duplication.py`.
+		# Implicit ConstShare duplication — node_ids of the expressions that
+		# `_walk_implicit_cs` replaces with a `const_share()` call: by-value reads
+		# whose type is ConstShare and not Copy, and `copy x` of such a type.
 		_implicit_const_share_marks: set[int] = set()
+		# Nodes of a read that is being wrapped in its `const_share()` call.  `type_expr` answers for them from
+		# `expr_types`: the scopes that the read stands in are closed by then, so resolving its names again could
+		# pick another binding with the same name.
+		_settled_expr_ids: set[int] = set()
 
 		def _proves_const_share(ty_id: TypeId | None) -> bool:
 			"""Returns True iff `ty_id` proves `std.core.shareable.ConstShare`
@@ -4401,6 +4399,10 @@ class TypeChecker:
 			)
 			res = prove_is(search_world, env, {}, ty_key, cs_key)
 			return res.status is ProofStatus.PROVED
+
+		def _is_const_share_only(ty_id: TypeId | None) -> bool:
+			"""True when a value of `ty_id` is duplicated with `const_share()`: the type is ConstShare and not Copy."""
+			return ty_id is not None and self.type_table.copy_status(ty_id) is False and _proves_const_share(ty_id)
 
 		def _ref_to_value_coerce_applies(ref_ty: TypeId | None, inner_ty: TypeId | None) -> bool:
 			"""True iff `ref_ty` is `&T`, `inner_ty == T`, and `T` is
@@ -4476,8 +4478,6 @@ class TypeChecker:
 		) -> None:
 			if not used_as_value:
 				return
-			if ty_id is not None and ty_id in _suppress_copy_type_ids:
-				return
 			if ty_id is None:
 				return
 			td = self.type_table.get(ty_id)
@@ -4496,24 +4496,11 @@ class TypeChecker:
 			copy_status = self.type_table.copy_status(ty_id)
 			if copy_status is True:
 				return
-			# Phase 5 implicit ConstShare duplication.  Non-Copy values that
-			# prove `shareable.ConstShare` are accepted at value-position
-			# binding-reads instead of erroring "use move"; a parent slot
-			# that cares (HLet.value, HReturn.value, HCall.args[i], etc.)
-			# wraps the marked node into `HMethodCall(receiver=...,
-			# method_name="const_share")` and re-routes through the normal
-			# call resolver.  Trigger condition is purely type-based
-			# (no liveness): explicit `move` is the user's escape hatch
-			# (HMove sets used_as_value=False, so this hook never fires
-			# under move; same for borrows).  Marker uses node_id so
-			# the parent slot can match by identity, which survives
-			# Python attribute mutations elsewhere in typecheck.
-			if (
-				copy_status is False
-				and expr is not None
-				and getattr(expr, "node_id", None) is not None
-				and _proves_const_share(ty_id)
-			):
+			# A ConstShare value is accepted where Copy is required (spec §4.3).  The
+			# mark makes `_walk_implicit_cs` put a `const_share()` call in the place of
+			# `expr`.  The condition is the type alone, not liveness: under an explicit
+			# `move` or `&` this check does not run.
+			if expr is not None and getattr(expr, "node_id", None) is not None and _is_const_share_only(ty_id):
 				_implicit_const_share_marks.add(int(expr.node_id))
 				return
 			# G4: route binder name through user_facing_binding_name so
@@ -4622,9 +4609,10 @@ class TypeChecker:
 			duplicate the field: the subject keeps it and still destroys it.  Only a Copy type may be duplicated
 			(spec §1.3, §4.1), and moving one field out is not supported (§4.13.1)."""
 			status = self.type_table.copy_status(field_ty)
-			if status is True or (status is None and not _contains_interface_value(field_ty)):
+			if status is True or (status is None and not _contains_interface_value(field_ty)) or _is_const_share_only(field_ty):
 				# Copy: accepted.  Undecided: the general rule defers it to the instantiation or reports it.
-				_require_copy_value(field_ty, span=span)
+				# ConstShare: accepted and marked for the `const_share()` duplicate (spec §4.3).
+				_require_copy_value(field_ty, span=span, expr=expr)
 				return
 			pretty = self._pretty_type_name(field_ty, current_module=current_module_name)
 			place = _owned_field_text(expr)
@@ -7533,6 +7521,8 @@ class TypeChecker:
 			# not a statement).  The two flags are independent; only the
 			# Copy-value side effect below honors `defer_value_use`.
 			_copy_use = used_as_value and not defer_value_use
+			if expr.node_id in _settled_expr_ids and expr.node_id in expr_types:
+				return expr_types[expr.node_id]
 			nonlocal return_type
 			nonlocal catch_depth
 			nonlocal unsafe_context
@@ -8141,6 +8131,9 @@ class TypeChecker:
 							implements_share = False
 							if root_ty == self._unknown:
 								pass
+							elif getattr(cap.share_value, "origin", None) == "implicit_const_share":
+								# `captures(copy x)` of a ConstShare value, already rewritten by `_walk_implicit_cs`.
+								implements_share = True
 							else:
 								# `is_share` runs against the trait prover via
 								# the query hook installed at
@@ -9159,7 +9152,10 @@ class TypeChecker:
 				scrut_ty = type_expr(expr.scrutinee, used_as_value=False)
 				# A bare `match r` on a named owner consumes it.  A field cannot be
 				# consumed (§4.13.1), so matching one by value would have to copy it.
-				if isinstance(expr.scrutinee, H.HField) and scrut_ty is not None and _owned_field_must_copy(scrut_ty) and not _field_read_through_ref(expr.scrutinee):
+				if isinstance(expr.scrutinee, (H.HField, H.HIndex, H.HUnary)) and _is_const_share_only(scrut_ty):
+					# Nor can an element or `*r` be consumed: the match takes a duplicate.
+					_require_copy_value(scrut_ty, span=_best_effort_span_for_expr(expr.scrutinee), expr=expr.scrutinee)
+				elif isinstance(expr.scrutinee, H.HField) and scrut_ty is not None and _owned_field_must_copy(scrut_ty) and not _field_read_through_ref(expr.scrutinee):
 					_require_owned_field_copy(expr.scrutinee, scrut_ty, span=_best_effort_span_for_expr(expr.scrutinee))
 				inst = None
 				# Bool scrutinees (`match cond { true => ..., false => ... }`) are
@@ -10452,6 +10448,13 @@ class TypeChecker:
 					return record_expr(expr, self._unknown)
 				inner_ty = type_expr(expr.subject, used_as_value=False, expected_type=expected_type)
 				if inner_ty is not None:
+					# `copy r` with `r: &T` duplicates the `T`.
+					_subject_def = self.type_table.get(inner_ty)
+					duplicate_ty = _subject_def.param_types[0] if _subject_def.kind is TypeKind.REF and _subject_def.param_types else inner_ty
+					if _is_const_share_only(duplicate_ty):
+						# Duplicated with `const_share()` (spec §4.3); `_walk_implicit_cs` puts the call in place of this node.
+						_implicit_const_share_marks.add(int(expr.node_id))
+						return record_expr(expr, duplicate_ty)
 					copy_status = self.type_table.copy_status(inner_ty)
 					if copy_status is None:
 						pretty = self._pretty_type_name(inner_ty, current_module=current_module_name)
@@ -10485,12 +10488,7 @@ class TypeChecker:
 					# another `HUnary(DEREF)` on top of an
 					# already-dereffed value, and codegen emits
 					# a bogus `load %DriftString, ptr <retain>`.
-					recorded_ty = inner_ty
-					if inner_ty is not None:
-						td_inner = self.type_table.get(inner_ty)
-						if td_inner.kind is TypeKind.REF and td_inner.param_types:
-							recorded_ty = td_inner.param_types[0]
-					return record_expr(expr, recorded_ty)
+					return record_expr(expr, duplicate_ty)
 
 				# Calls.
 			if isinstance(expr, H.HCall):
@@ -11101,8 +11099,8 @@ class TypeChecker:
 						#     rvalue, not a projection through a borrow
 						#   * explicit `move <expr>` — user is signalling
 						#     intent; ownership checker validates the move
-						#   * receivers whose type the checker has already
-						#     classified as Copy (bitwise copy is fine)
+						#   * receivers of a Copy or ConstShare type: the call takes
+						#     a duplicate (spec §4.3), nothing is moved out
 						if (
 							decl_self_mode is SelfMode.SELF_BY_VALUE
 							and not isinstance(expr.receiver, (H.HCall, H.HMethodCall, H.HInvoke))
@@ -11110,7 +11108,7 @@ class TypeChecker:
 							and _expr_reads_through_ref_projection(expr.receiver)
 						):
 							_recv_ty_check = type_expr(expr.receiver, used_as_value=False)
-							if _recv_ty_check is not None and self.type_table.copy_status(_recv_ty_check) is not True:
+							if _recv_ty_check is not None and self.type_table.copy_status(_recv_ty_check) is not True and not _is_const_share_only(_recv_ty_check):
 								_pretty_recv = self._pretty_type_name(_recv_ty_check, current_module=current_module_name)
 								diagnostics.append(
 									_tc_diag(
@@ -11403,32 +11401,11 @@ class TypeChecker:
 				return record_expr(expr, method_res.return_type)
 
 			if isinstance(expr, H.HField):
-				# Suppress Copy checks on the element type when projecting a field
-				# through array indexing (entries[i].name): the element is borrowed
-				# for field access, not copied.  Scoped via try/finally to avoid
-				# leaking the exemption beyond this field projection.
-				_field_suppress_id = None
-				if isinstance(expr.subject, H.HIndex):
-					_idx_subj_ty_hint = None
-					_idx_subj = expr.subject.subject
-					if hasattr(_idx_subj, "node_id") and _idx_subj.node_id in expr_types:
-						_idx_subj_ty_hint = expr_types[_idx_subj.node_id]
-					else:
-						_idx_subj_ty_hint = type_expr(_idx_subj, used_as_value=True, defer_value_use=True)
-					if _idx_subj_ty_hint is not None:
-						_arr_def = self.type_table.get(_idx_subj_ty_hint)
-						if _arr_def.kind is TypeKind.REF and _arr_def.param_types:
-							_arr_def = self.type_table.get(_arr_def.param_types[0])
-						if _arr_def.kind is TypeKind.ARRAY and _arr_def.param_types:
-							_field_suppress_id = _arr_def.param_types[0]
-							_suppress_copy_type_ids.add(_field_suppress_id)
-				try:
-					# Projection base is a VALUE position: an rvalue (match/ternary/call)
-					# subject types to its result, not Void.  Use accounting deferred.
-					sub_ty = type_expr(expr.subject, used_as_value=True, defer_value_use=True)
-				finally:
-					if _field_suppress_id is not None:
-						_suppress_copy_type_ids.discard(_field_suppress_id)
+				# The base of a projection is not consumed: `xs[i].name` borrows the element, so its Copy requirement
+				# is deferred (`defer_value_use`).  That holds for the base only.  The index is evaluated on its own, and
+				# a value read inside it (`xs[pos([a])].name`) must be duplicated like any other.
+				# It is a VALUE position all the same: an rvalue (match/ternary/call) subject types to its result, not Void.
+				sub_ty = type_expr(expr.subject, used_as_value=True, defer_value_use=True)
 				inner_ty = sub_ty
 				inner_def = self.type_table.get(inner_ty)
 				subject_is_ref = False
@@ -11444,7 +11421,7 @@ class TypeChecker:
 						if not _ensure_field_visible(inner_ty, expr.name, getattr(expr, "loc", Span())):
 							return record_expr(expr, self._unknown)
 						if subject_is_ref or _expr_reads_through_ref_projection(expr.subject):
-							_require_copy_value(field_ty, span=_best_effort_span_for_expr(expr), used_as_value=_copy_use)
+							_require_copy_value(field_ty, span=_best_effort_span_for_expr(expr), used_as_value=_copy_use, expr=expr)
 						elif _copy_use:
 							_require_owned_field_copy(expr, field_ty, span=_best_effort_span_for_expr(expr))
 						return record_expr(expr, field_ty)
@@ -11513,7 +11490,7 @@ class TypeChecker:
 						return record_expr(expr, self._unknown)
 					_, field_ty = info
 					if subject_is_ref or _expr_reads_through_ref_projection(expr.subject):
-						_require_copy_value(field_ty, span=_best_effort_span_for_expr(expr), used_as_value=_copy_use)
+						_require_copy_value(field_ty, span=_best_effort_span_for_expr(expr), used_as_value=_copy_use, expr=expr)
 					return record_expr(expr, field_ty)
 				# Slice 5 (slice 3 of impl): typed catch binder field projection.
 				# When the receiver is a typed catch binder (registered in
@@ -11852,7 +11829,7 @@ class TypeChecker:
 						cur = elem_ty
 				if cur is None:
 					return record_expr(expr, self._unknown)
-				_require_copy_value(cur, span=_best_effort_span_for_expr(expr), used_as_value=_copy_use)
+				_require_copy_value(cur, span=_best_effort_span_for_expr(expr), used_as_value=_copy_use, expr=expr)
 				return record_expr(expr, cur)
 
 			if isinstance(expr, H.HIndex):
@@ -12122,7 +12099,10 @@ class TypeChecker:
 				# Copy check for array element access is deferred to MIR lowering,
 				# which can distinguish field projection (borrow) from value use (copy).
 				# Standalone non-Copy element reads are still caught by the MIR lowering
-				# NotImplementedError for non-Copy array index access.
+				# NotImplementedError for non-Copy array index access.  A ConstShare
+				# element read by value is marked here for its `const_share()` duplicate.
+				if _copy_use and _is_const_share_only(elem_ty):
+					_require_copy_value(elem_ty, span=_best_effort_span_for_expr(expr), expr=expr)
 				return record_expr(expr, elem_ty)
 
 			# Slice 7c-3 (ABI 14, 2026-05-06): the user-source
@@ -12164,7 +12144,7 @@ class TypeChecker:
 					inner = _deref_inner_type(sub_ty, span=getattr(expr, "loc", Span()))
 					if inner is None:
 						return record_expr(expr, self._unknown)
-					_require_copy_value(inner, span=getattr(expr, "loc", Span()), used_as_value=_copy_use)
+					_require_copy_value(inner, span=getattr(expr, "loc", Span()), used_as_value=_copy_use, expr=expr)
 					return record_expr(expr, inner)
 				return record_expr(expr, self._unknown)
 
@@ -12428,7 +12408,7 @@ class TypeChecker:
 							)
 						)
 						return record_expr(expr, self._unknown)
-					if not copy_status:
+					if not copy_status and not _proves_const_share(elem_types[0]):
 						diagnostics.append(
 							_tc_diag(
 								message="array literals require Copy element type in v1",
@@ -13700,8 +13680,8 @@ class TypeChecker:
 					elif is_shift and val_ty == tgt_ty:
 						_check_shift_literal_count(stmt.value, tgt_ty)
 			elif isinstance(stmt, H.HExprStmt):
-				# `h.res;` evaluates and drops the field, so it is a by-value read of it.
-				expr_ty = type_expr(stmt.expr, used_as_value=isinstance(stmt.expr, H.HField))
+				# `h.res;` evaluates and drops the field, so it is a by-value read of it; so is `xs[0];`.
+				expr_ty = type_expr(stmt.expr, used_as_value=isinstance(stmt.expr, (H.HField, H.HIndex)))
 				if _auto_try_context() and expr_ty is not None and _is_core_result_variant(expr_ty):
 					stmt.expr = _wrap_auto_try(stmt.expr)
 					type_expr(stmt.expr, used_as_value=False)
@@ -14072,488 +14052,6 @@ class TypeChecker:
 
 		type_block(body)
 
-		# Phase 5 implicit ConstShare duplication — post-typecheck rewrite.
-		#
-		# Walks the body and, at every expression slot the walker has
-		# explicit slot-level handling for (see slot list below), if
-		# the held expression is a bare `HVar` (or `HPlaceExpr` rooted
-		# at `HVar` with no projections) AND its node_id was recorded
-		# in `_implicit_const_share_marks` by `_require_copy_value`
-		# (i.e., the typechecker silently accepted a non-Copy
-		# ConstShare binding-read at value position) AND the parent
-		# isn't `HMove`/`HCopy`/`HBorrow`, swaps the slot with a real
-		# `HMethodCall(receiver=HVar, method_name="const_share")` and
-		# re-routes through `type_expr` (which calls
-		# `resolve_method_call`) so call_info / callsite_id /
-		# call_resolutions tables are populated identically to
-		# user-written `.const_share()`.  HIR→MIR sees a
-		# fully-resolved method call, balanced refcounts.
-		#
-		# Owned-position slots the walker WRAPS at (each holds the
-		# expression by-value; the walker installs the
-		# `const_share()` HCall here when conditions hold):
-		#   - HLet.value
-		#   - HReturn.value
-		#   - HAssign.value
-		#   - HCall.args[i] and HCall.kwargs[i].value
-		#   - HMethodCall.args[i] / HMethodCall.kwargs[i].value
-		#     (receiver is borrow-position, skipped)
-		#   - HInvoke.args[i] / HInvoke.kwargs[i].value
-		#   - HMatchArm.result (value-form match arm result)
-		#   - HTryExprArm.result, HUnsafeExpr.result
-		#   - HTernary.then_expr / HTernary.else_expr
-		#     (cond is bool, not wrapped)
-		#
-		# Slots the walker recurses INTO but never wraps:
-		#   - HExprStmt.expr — `expr;` is typechecked with
-		#     `used_as_value=False` so the typechecker doesn't mark
-		#     it; per the mark-gating model below the walker doesn't
-		#     wrap it either.  Borrow-check's existing implicit-move
-		#     handling continues to apply for non-ConstShare types.
-		#   - HMethodCall.receiver, HField.subject, HIndex.subject
-		#     and similar borrow-positions (auto-borrowed).
-		#   - HBorrow.subject (explicit `&` / `&mut`).
-		#   - HMove/HCopy subjects (explicit user escape hatches).
-		#
-		# Wrap installation is gated on suppression-mark presence
-		# (`_is_suppression_marked`).  The mark set is the single
-		# source of truth for "this is an owned-position binding-
-		# read of non-Copy ConstShare-provable type" and is
-		# populated by TWO sources:
-		#
-		#   1. `_require_copy_value` at typecheck time — for slots
-		#      typed with `used_as_value=True` (HLet.value,
-		#      HReturn.value, HAssign.value,
-		#      HTernary.then_expr/else_expr, HMatchArm.result, the
-		#      regular HVar binding-read paths in `type_expr`).
-		#
-		#   2. The walker's `_consider_implicit_cs_mark_at` at
-		#      typecheck-untyped owned-arg slots — for slots typed
-		#      as VALUES but with `defer_value_use=True` (via
-		#      `_type_user_arg`), so the call resolver determines
-		#      per-param ownedness later (HCall.args[i],
-		#      HMethodCall.args[i], HInvoke.args[i], and the
-		#      corresponding kwargs[i].value).  `defer_value_use`
-		#      keeps `_require_copy_value` from firing at typecheck,
-		#      so these would never be marked by typecheck; the
-		#      walker explicitly marks them just before the gated
-		#      wrap fires.
-		#
-		# A node lacking a mark is never wrapped — that prevents
-		# spurious `const_share()` calls at non-value-consumption
-		# sites (HExprStmt.expr discard, borrow-positions).
-		#
-		# Borrow positions and explicit `move`/`copy`/`borrow`
-		# wrappers are skipped — the user's escape hatch stays
-		# intact and reuse-after-`move` errors continue to fire
-		# from the borrow checker.
-		#
-		# Soundness discipline: any slot the walker doesn't enumerate
-		# above but which `_require_copy_value` does suppress will
-		# leave a leftover mark; the post-walk assertion converts
-		# that into a clear "coverage gap in the walker" error
-		# pointing at the offending HVar's name and span.  Add the
-		# slot here; do not silently accept unwrapped HIR.
-		def _implicit_cs_binding_type(slot: object) -> TypeId | None:
-			"""Type of the binding at the root of `slot`, if `slot` is a
-			bare HVar (no module-id, has binding_id) or HPlaceExpr-rooted-
-			at-HVar with no projections."""
-			if isinstance(slot, H.HVar):
-				bid = slot.binding_id
-				if bid is None:
-					return None
-				if getattr(slot, "module_id", None) is not None:
-					return None
-				return binding_types.get(int(bid))
-			if isinstance(slot, H.HPlaceExpr):
-				if getattr(slot, "projections", None):
-					return None
-				if isinstance(slot.base, H.HVar):
-					bid = slot.base.binding_id
-					if bid is None:
-						return None
-					if getattr(slot.base, "module_id", None) is not None:
-						return None
-					return binding_types.get(int(bid))
-			return None
-
-		def _is_suppression_marked(node: object) -> bool:
-			"""True iff `node`'s node_id is in
-			`_implicit_const_share_marks` — i.e., either
-			`_require_copy_value` suppressed a "use move" diagnostic
-			for this node at typecheck time (value-position binding-
-			read with non-Copy ConstShare-provable type), or the
-			walker's `_consider_implicit_cs_mark_at` populated the
-			mark for an owned-position slot the typechecker doesn't
-			Copy-check (HCall.args[i] etc.).  Wrap installation is
-			gated on this so non-value-consumption sites
-			(HExprStmt.expr, HBorrow.subject, etc.) — not enumerated
-			by the walker AND not suppressed by the typechecker —
-			are never rewritten.
-			"""
-			nid = getattr(node, "node_id", None)
-			if nid is None:
-				return False
-			return int(nid) in _implicit_const_share_marks
-
-		def _consume_implicit_cs_mark(node: object) -> None:
-			nid = getattr(node, "node_id", None)
-			if nid is not None:
-				_implicit_const_share_marks.discard(int(nid))
-
-		# Consume intrinsics: their declared param is consumed (moved)
-		# at lowering, so an implicit-const-share wrap on the arg
-		# would retain a +1 owner that the intrinsic destroys, leaving
-		# the source local LIVE for cleanup_authoring.  See the gate
-		# in `_walk_implicit_cs`'s HCall handler below.
-		_CONSUME_INTRINSIC_KINDS = frozenset({
-			IntrinsicKind.DROP_VALUE,
-			IntrinsicKind.RAW_WRITE,
-			IntrinsicKind.PTR_WRITE,
-			IntrinsicKind.REPLACE,
-			IntrinsicKind.MAYBE_WRITE,
-			IntrinsicKind.RAW_DEALLOC,
-		})
-
-		# Every consume-intrinsic call of the body, at any depth, in walk order.
-		_consume_intrinsic_calls: list[H.HCall] = []
-
-		def _is_consume_intrinsic_call(node: object) -> bool:
-			csid = getattr(node, "callsite_id", None)
-			if csid is None:
-				return False
-			info = call_info_by_callsite_id.get(int(csid))
-			if info is None:
-				return False
-			target = getattr(info, "target", None)
-			if target is None or getattr(target, "kind", None) is not CallTargetKind.INTRINSIC:
-				return False
-			return getattr(target, "intrinsic", None) in _CONSUME_INTRINSIC_KINDS
-
-		def _consider_implicit_cs_mark_at(slot: object) -> None:
-			"""Walker-side mark population for owned-position slots
-			the typechecker doesn't Copy-check at value position
-			(HCall/HMethodCall/HInvoke args, HKwArg.value typed as
-			VALUES with `defer_value_use=True` via `_type_user_arg`,
-			so `_require_copy_value` is deferred).  If `slot` is a binding-read of a
-			non-Copy ConstShare-provable type, add its node_id to
-			the suppression marks set so the gated wrap helpers
-			fire.  No-op if `slot` is not a binding-read or its type
-			isn't eligible — keeps non-ConstShare consumption
-			(borrow-check implicit move) untouched.
-			"""
-			if isinstance(slot, (H.HMove, H.HCopy, H.HBorrow)):
-				return
-			ty = _implicit_cs_binding_type(slot)
-			if ty is None:
-				return
-			td = self.type_table.get(ty)
-			if td.kind is TypeKind.TYPEVAR:
-				return
-			if self.type_table.copy_status(ty) is True:
-				return
-			if not _proves_const_share(ty):
-				return
-			nid = getattr(slot, "node_id", None)
-			if nid is not None:
-				_implicit_const_share_marks.add(int(nid))
-
-		def _wrap_owned_slot(parent: object, attr: str) -> bool:
-			cur = getattr(parent, attr, None)
-			if cur is None:
-				return False
-			# Mark-gated: only wrap nodes that were actually
-			# suppressed by `_require_copy_value`.  A node not in
-			# the marks set was typechecked in a non-value-consumption
-			# context and must not be rewritten.
-			if not _is_suppression_marked(cur):
-				return False
-			if isinstance(cur, (H.HMove, H.HCopy, H.HBorrow)):
-				return False
-			ty = _implicit_cs_binding_type(cur)
-			if ty is None:
-				return False
-			if self.type_table.copy_status(ty) is True:
-				return False
-			if not _proves_const_share(ty):
-				return False
-			wrap = H.HMethodCall(
-				receiver=cur,
-				method_name="const_share",
-				args=[],
-				kwargs=[],
-				origin="implicit_const_share",
-				loc=getattr(cur, "loc", Span()),
-			)
-			wrap.callsite_id = _alloc_callsite_id()
-			_assign_node_id(wrap)
-			setattr(parent, attr, wrap)
-			_consume_implicit_cs_mark(cur)
-			# Re-type the wrap so call_info gets registered.  Visiting
-			# under typed scope re-uses the function-local resolver
-			# context (linked_world, signatures_by_id, etc.).
-			type_expr(wrap)
-			return True
-
-		def _wrap_owned_list_slot(holder: list, idx: int) -> bool:
-			cur = holder[idx]
-			if cur is None:
-				return False
-			if not _is_suppression_marked(cur):
-				return False
-			if isinstance(cur, (H.HMove, H.HCopy, H.HBorrow)):
-				return False
-			ty = _implicit_cs_binding_type(cur)
-			if ty is None:
-				return False
-			if self.type_table.copy_status(ty) is True:
-				return False
-			if not _proves_const_share(ty):
-				return False
-			wrap = H.HMethodCall(
-				receiver=cur,
-				method_name="const_share",
-				args=[],
-				kwargs=[],
-				origin="implicit_const_share",
-				loc=getattr(cur, "loc", Span()),
-			)
-			wrap.callsite_id = _alloc_callsite_id()
-			_assign_node_id(wrap)
-			holder[idx] = wrap
-			_consume_implicit_cs_mark(cur)
-			type_expr(wrap)
-			return True
-
-		def _walk_implicit_cs(node: object) -> None:
-			if node is None:
-				return
-			# Statement-level slots.
-			if isinstance(node, H.HBlock):
-				for s in node.statements:
-					_walk_implicit_cs(s)
-				return
-			if isinstance(node, H.HLet):
-				_wrap_owned_slot(node, "value")
-				_walk_implicit_cs(node.value)
-				return
-			if isinstance(node, H.HReturn):
-				if node.value is not None:
-					_wrap_owned_slot(node, "value")
-					_walk_implicit_cs(node.value)
-				return
-			if isinstance(node, H.HExprStmt):
-				# `expr;` is typechecked with `used_as_value=False`
-				# (`type_checker.py:9978`), so `_require_copy_value`
-				# never suppresses for binding-reads in this slot.
-				# Per Phase 5 walker discipline, no suppression =>
-				# no wrap; recurse without wrapping the slot.
-				_walk_implicit_cs(node.expr)
-				return
-			if isinstance(node, H.HAssign):
-				_wrap_owned_slot(node, "value")
-				_walk_implicit_cs(node.value)
-				_walk_implicit_cs(node.target)
-				return
-			if isinstance(node, H.HIf):
-				_walk_implicit_cs(node.cond)
-				_walk_implicit_cs(node.then_block)
-				if getattr(node, "else_block", None) is not None:
-					_walk_implicit_cs(node.else_block)
-				return
-			if isinstance(node, H.HLoop):
-				_walk_implicit_cs(node.body)
-				return
-			# Expression-level slots.  HCall / HMethodCall / HInvoke
-			# args are typechecked as VALUES with `defer_value_use=
-			# True` (via `_type_user_arg` — a match/ternary arg types
-			# to its result, not Void), the call resolver determines
-			# per-param ownedness later, and the borrow checker does
-			# the implicit-move-in-consuming-position pass, so
-			# `_require_copy_value` doesn't fire at typecheck time.
-			# We mark walker-side via
-			# `_consider_implicit_cs_mark_at` so the mark-gated wrap
-			# helpers fire — keeping the mark set as the single
-			# source of truth for "this is an owned-position
-			# binding-read of non-Copy ConstShare type".
-			if isinstance(node, H.HCall):
-				# LANGUAGE_BUG (consume-intrinsic ownership, 2026-05-06):
-				# Args to consume intrinsics (`core.drop_value`,
-				# `mem.write`, `mem.maybe_write`, `mem.replace`,
-				# `mem.ptr_write`) are CONSUMED by the intrinsic — the
-				# source local must be moved out, not retained.  Without
-				# this gate, the implicit-const-share walker rewrites a
-				# ConstShare `inner` (HVar) to `inner.const_share()`
-				# (HMethodCall) at the consume site, which retains a +1
-				# owner that the intrinsic destroys — leaving the source
-				# still LIVE.  (Before 0.40.0 this double-destroyed types
-				# with a user `core.Destructible` impl, which could then
-				# derive ConstShare; `const_share_synth.py` now excludes
-				# them.)
-				# `cleanup_authoring` then emits a redundant scope-exit
-				# destructor → double-destroy / UAF when destroy()
-				# touches heap.  Pinned by
-				# `lang/tests/stage2/test_drop_value_intrinsic_ownership.py`,
-				# `test_consume_intrinsic_ownership.py`, and
-				# `test_maybe_uninit_local_lowering.py`.
-				#
-				# Skip implicit-const-share wrapping for args at
-				# consume-intrinsic call sites.  A bare non-Copy name is
-				# not a legal operand here (spec §1.3): the calls are
-				# collected and gated below, next to the other by-value
-				# argument checks.
-				if _is_consume_intrinsic_call(node):
-					_consume_intrinsic_calls.append(node)
-					for i in range(len(node.args)):
-						_walk_implicit_cs(node.args[i])
-					for kw in (node.kwargs or []):
-						_walk_implicit_cs(kw.value)
-					_walk_implicit_cs(node.fn)
-					return
-				for i in range(len(node.args)):
-					_consider_implicit_cs_mark_at(node.args[i])
-					_wrap_owned_list_slot(node.args, i)
-					_walk_implicit_cs(node.args[i])
-				for kw in (node.kwargs or []):
-					_consider_implicit_cs_mark_at(kw.value)
-					_wrap_owned_slot(kw, "value")
-					_walk_implicit_cs(kw.value)
-				_walk_implicit_cs(node.fn)
-				return
-			if isinstance(node, H.HMethodCall):
-				# receiver is borrow-position (auto-borrowed); do not wrap.
-				_walk_implicit_cs(node.receiver)
-				for i in range(len(node.args)):
-					_consider_implicit_cs_mark_at(node.args[i])
-					_wrap_owned_list_slot(node.args, i)
-					_walk_implicit_cs(node.args[i])
-				for kw in (getattr(node, "kwargs", []) or []):
-					_consider_implicit_cs_mark_at(kw.value)
-					_wrap_owned_slot(kw, "value")
-					_walk_implicit_cs(kw.value)
-				return
-			if isinstance(node, H.HInvoke):
-				_walk_implicit_cs(node.callee)
-				for i in range(len(node.args)):
-					_consider_implicit_cs_mark_at(node.args[i])
-					_wrap_owned_list_slot(node.args, i)
-					_walk_implicit_cs(node.args[i])
-				for kw in (getattr(node, "kwargs", []) or []):
-					_consider_implicit_cs_mark_at(kw.value)
-					_wrap_owned_slot(kw, "value")
-					_walk_implicit_cs(kw.value)
-				return
-			if isinstance(node, H.HMatchExpr):
-				# Scrutinee is borrow-position (match takes &T or T owned;
-				# arm binders project payload). Skip wrap on scrutinee.
-				_walk_implicit_cs(node.scrutinee)
-				for arm in node.arms:
-					_walk_implicit_cs(arm.block)
-					if arm.result is not None:
-						_wrap_owned_slot(arm, "result")
-						_walk_implicit_cs(arm.result)
-				return
-			if isinstance(node, H.HTryExpr):
-				_walk_implicit_cs(node.attempt)
-				for catch_arm in node.arms:
-					_walk_implicit_cs(catch_arm.block)
-					if catch_arm.result is not None:
-						_wrap_owned_slot(catch_arm, "result")
-						_walk_implicit_cs(catch_arm.result)
-				return
-			if isinstance(node, H.HUnsafeExpr):
-				_walk_implicit_cs(node.body)
-				_wrap_owned_slot(node, "result")
-				_walk_implicit_cs(node.result)
-				return
-			if isinstance(node, H.HTernary):
-				# `cond ? a : b` — both branches yield the ternary's
-				# result value; `then_expr` and `else_expr` are owned
-				# value positions and `_require_copy_value` will
-				# suppress non-Copy ConstShare binding-reads in either
-				# branch (HTernary is typed at
-				# `type_checker.py:9262` with default
-				# `used_as_value=True` for both branches).  Wrap each
-				# branch independently — only one branch executes at
-				# runtime, but both must produce a fresh-share owner
-				# so the result is a valid owned value regardless of
-				# which branch was taken.  `cond` is `Bool` and
-				# never carries a ConstShare type, so it's recursed
-				# without slot-level wrap.
-				_walk_implicit_cs(node.cond)
-				_wrap_owned_slot(node, "then_expr")
-				_walk_implicit_cs(node.then_expr)
-				_wrap_owned_slot(node, "else_expr")
-				_walk_implicit_cs(node.else_expr)
-				return
-			# Generic dataclass walk for nodes we don't need slot-level
-			# control over — recurse into HExpr/HBlock/HStmt/list children.
-			# This recursion does NOT wrap; if a node not handled above
-			# contains an owned-position binding-read of a ConstShare
-			# type, `_require_copy_value` will have suppressed the
-			# error and the post-walk discipline check below will
-			# detect the gap and raise an AssertionError so the
-			# missing slot is fixed instead of silently producing
-			# unsound HIR.
-			if is_dataclass(node):
-				for f in fields(node):
-					val = getattr(node, f.name, None)
-					if isinstance(val, (H.HNode, list)):
-						_walk_implicit_cs(val)
-				return
-			if isinstance(node, list):
-				for item in node:
-					_walk_implicit_cs(item)
-				return
-
-		_walk_implicit_cs(body)
-
-		# Discipline check — every binding-read whose
-		# `_require_copy_value` suppression accepted a non-Copy
-		# ConstShare type at value position MUST have been wrapped
-		# by the walker into a real `const_share()` call (mark gets
-		# discarded by `_consume_implicit_cs_mark`).  Any leftover
-		# mark means a parent slot is not in the walker's coverage
-		# — `_require_copy_value` accepted the read but no
-		# lowering-visible HCall was inserted.  That's a SOUNDNESS
-		# bug: the borrow checker / HIR→MIR sees a bare HVar at
-		# what should be a duplication site.  Fail loudly during
-		# typecheck rather than ship unsound HIR.
-		if _implicit_const_share_marks:
-			# Locate one of the offending nodes for a clearer
-			# diagnostic.  Walk the body again, find a HVar with
-			# matching node_id, and report its name + span.
-			leftover_id = next(iter(_implicit_const_share_marks))
-			leftover_info: list[str] = []
-			def _find_leftover(node: object) -> bool:
-				if isinstance(node, H.HVar) and getattr(node, "node_id", None) == leftover_id:
-					leftover_info.append(
-						f"name={node.name!r} span={getattr(node, 'loc', None)}"
-					)
-					return True
-				if is_dataclass(node):
-					for f in fields(node):
-						val = getattr(node, f.name, None)
-						if isinstance(val, (H.HNode, list)):
-							if _find_leftover(val):
-								return True
-				if isinstance(node, list):
-					for item in node:
-						if _find_leftover(item):
-							return True
-				return False
-			_find_leftover(body)
-			info_str = leftover_info[0] if leftover_info else f"node_id={leftover_id}"
-			raise AssertionError(
-				"implicit ConstShare wrap discipline violated: "
-				f"_require_copy_value suppressed a non-Copy ConstShare "
-				f"binding-read at value position but `_walk_implicit_cs` "
-				f"did not install a wrap.  This is a coverage gap in the "
-				f"walker — add slot-level handling for the parent HIR "
-				f"container holding this read.  Leftover mark: "
-				f"{info_str}; total leftover marks: {len(_implicit_const_share_marks)}."
-			)
-
 		def _apply_fnptr_consts(obj: object) -> object:
 			if isinstance(obj, H.HNode):
 				entry = fnptr_consts_by_node_id.get(obj.node_id)
@@ -14647,6 +14145,62 @@ class TypeChecker:
 			# capture rejection / cannot-infer / typed thin function.
 			_classify_and_type_pending(_pend_bid, _pend_lam, None)
 
+		# Implicit ConstShare duplication — post-typecheck rewrite (spec §4.3).
+		#
+		# `_implicit_const_share_marks` holds every expression that must become a
+		# `const_share()` call: a by-value read (binding, field, element, `*r`) whose
+		# type is ConstShare and not Copy, and a `copy x` of such a type.  Two sources
+		# fill it:
+		#
+		#   1. `type_expr`: `_require_copy_value` for reads typed as values, and the
+		#      `HCopy` branch.
+		#   2. `_mark_by_value_operands` below: call operands are typed with
+		#      `defer_value_use=True`, and only the resolved call tells which of them it
+		#      takes by value.
+		#
+		# `_walk_implicit_cs` then puts `HMethodCall(receiver=<read>,
+		# method_name="const_share")` in the slot of every marked expression, whatever
+		# HIR node the slot belongs to: the mark alone says that the read duplicates.
+		# The call goes through `type_expr`, so its CallInfo is recorded like that of a
+		# call in the source, and HIR→MIR sees a fully resolved call.
+		#
+		# A place is not a read: the subject of `move` or `&`, the base of a place
+		# expression and an assignment target are never replaced (`_PLACE_SLOTS`).  Nor
+		# is anything unmarked, such as the discarded `x;`.  `copy x` is a temporary, not
+		# a place, so it is replaced in every slot (`(copy x).get()` borrows it).
+
+		# Consume intrinsics take their operand over: the source local must be moved
+		# out, not retained.  A bare ConstShare name is not duplicated for them; it is
+		# not a legal operand (spec §1.3), and the calls collected below are gated next
+		# to the other by-value argument checks.  A projection (`xs[0]`, `w.cfg`) names
+		# no local to move out of, so its duplicate is an ordinary owned temporary.
+		# Pinned by `lang/tests/stage2/test_drop_value_intrinsic_ownership.py`,
+		# `test_consume_intrinsic_ownership.py`, and
+		# `test_maybe_uninit_local_lowering.py`.
+		_CONSUME_INTRINSIC_KINDS = frozenset({
+			IntrinsicKind.DROP_VALUE,
+			IntrinsicKind.RAW_WRITE,
+			IntrinsicKind.PTR_WRITE,
+			IntrinsicKind.REPLACE,
+			IntrinsicKind.MAYBE_WRITE,
+			IntrinsicKind.RAW_DEALLOC,
+		})
+
+		# Every consume-intrinsic call of the body, at any depth, in walk order.
+		_consume_intrinsic_calls: list[H.HCall] = []
+
+		def _is_consume_intrinsic_call(node: object) -> bool:
+			csid = getattr(node, "callsite_id", None)
+			if csid is None:
+				return False
+			info = call_info_by_callsite_id.get(int(csid))
+			if info is None:
+				return False
+			target = getattr(info, "target", None)
+			if target is None or getattr(target, "kind", None) is not CallTargetKind.INTRINSIC:
+				return False
+			return getattr(target, "intrinsic", None) in _CONSUME_INTRINSIC_KINDS
+
 		def _by_value_operands(call: H.HCall | H.HMethodCall | H.HInvoke) -> Iterable[H.HExpr]:
 			"""The receiver and arguments that `call` takes by value.  Auto-borrowed operands are `HBorrow` by now; the
 			parameter types cover the rest (the places of `mem.swap` / `mem.replace`)."""
@@ -14668,6 +14222,128 @@ class TypeChecker:
 				param_ty = param_types[idx] if idx < len(param_types) else None
 				if param_ty is None or self.type_table.get(param_ty).kind is not TypeKind.REF:
 					yield arg
+
+		_PLACE_SLOTS = frozenset({(H.HBorrow, "subject"), (H.HMove, "subject"), (H.HCopy, "subject"), (H.HPlaceExpr, "base"), (H.HAssign, "target"), (H.HAugAssign, "target")})
+
+		def _by_value_read_type(expr: H.HExpr) -> TypeId | None:
+			"""The type that `expr` reads when it names a value owned elsewhere; None for a temporary, a constant, and
+			`move` / `copy` / `&`."""
+			if isinstance(expr, H.HPlaceExpr) and not expr.projections:
+				expr = expr.base
+			if isinstance(expr, H.HVar):
+				if expr.binding_id is None or expr.module_id is not None:
+					return None
+				return binding_types.get(int(expr.binding_id))
+			if isinstance(expr, (H.HPlaceExpr, H.HField, H.HIndex)) or (isinstance(expr, H.HUnary) and expr.op is H.UnaryOp.DEREF):
+				return expr_types.get(expr.node_id)
+			return None
+
+		def _mark_by_value_operands(call: H.HCall | H.HMethodCall | H.HInvoke) -> None:
+			consumed = _is_consume_intrinsic_call(call)
+			if consumed:
+				_consume_intrinsic_calls.append(call)
+			for operand in _by_value_operands(call):
+				if consumed and isinstance(operand, H.HVar):
+					continue
+				if _is_const_share_only(_by_value_read_type(operand)):
+					_implicit_const_share_marks.add(int(operand.node_id))
+
+		def _const_share_duplicate(read: H.HExpr) -> H.HExpr:
+			"""The `const_share()` call that takes the place of the marked, already typed `read`."""
+			_implicit_const_share_marks.discard(int(read.node_id))
+			receiver = read.subject if isinstance(read, H.HCopy) else read
+			wrap = H.HMethodCall(
+				receiver=receiver,
+				method_name="const_share",
+				args=[],
+				kwargs=[],
+				origin="implicit_const_share",
+				loc=getattr(read, "loc", Span()),
+			)
+			wrap.callsite_id = _alloc_callsite_id()
+			_assign_node_id(wrap)
+			# What the slot converts (`val i: I = copy v`) is the duplicate, not the read.
+			for coercions in (iface_coercions, borrowed_iface_coercions, ptr_to_ref_coercions):
+				if read.node_id in coercions:
+					coercions[wrap.node_id] = coercions.pop(read.node_id)
+			settled = {node.node_id for node in iter_hir_walk(receiver, should_descend=default_should_descend) if isinstance(node, H.HExpr)} - _settled_expr_ids
+			_settled_expr_ids.update(settled)
+			try:
+				type_expr(wrap)
+			finally:
+				_settled_expr_ids.difference_update(settled)
+			return wrap
+
+		def _walk_implicit_cs(node: object) -> None:
+			if isinstance(node, H.HLambda):
+				# `captures(copy x)` duplicates `x` where the closure is built: the capture carries the call, as
+				# `captures(share x)` does.
+				for cap in node.explicit_captures or []:
+					cap_ty = binding_types.get(cap.binding_id) if cap.kind == "copy" else None
+					if _is_const_share_only(cap_ty):
+						cap_read = H.HVar(name=cap.name, binding_id=cap.binding_id, loc=cap.span)
+						_assign_node_id(cap_read)
+						binding_for_var[cap_read.node_id] = cap.binding_id
+						record_expr(cap_read, cap_ty)
+						cap.kind = "share"
+						cap.share_value = _const_share_duplicate(cap_read)
+			if isinstance(node, (H.HCall, H.HMethodCall, H.HInvoke)):
+				_mark_by_value_operands(node)
+			if isinstance(node, list):
+				slots: list[tuple[int | str, object]] = list(enumerate(node))
+			elif is_dataclass(node):
+				slots = [(f.name, getattr(node, f.name, None)) for f in fields(node)]
+			else:
+				return
+			for slot, child in slots:
+				if not (isinstance(child, (H.HNode, list)) or (isinstance(node, list) and is_dataclass(child))):
+					continue
+				if isinstance(child, H.HExpr) and child.node_id in _implicit_const_share_marks and (isinstance(child, H.HCopy) or (type(node), slot) not in _PLACE_SLOTS):
+					child = _const_share_duplicate(child)
+					if isinstance(node, list):
+						node[slot] = child
+					else:
+						setattr(node, slot, child)
+				_walk_implicit_cs(child)
+
+		_walk_implicit_cs(body)
+
+		# Discipline check: a mark that is left over is a read that was accepted without
+		# a duplicate, which lowering would destroy twice.  It means that the read is not
+		# reachable from `body`, or stands in a place slot.  Fail loudly instead of
+		# shipping unsound HIR.
+		if _implicit_const_share_marks:
+			# Locate one of the offending nodes for a clearer
+			# diagnostic.  Walk the body again, find the expression with
+			# matching node_id, and report it.
+			leftover_id = next(iter(_implicit_const_share_marks))
+			leftover_info: list[str] = []
+			def _find_leftover(node: object) -> bool:
+				if isinstance(node, H.HExpr) and getattr(node, "node_id", None) == leftover_id:
+					leftover_info.append(
+						f"{type(node).__name__} name={getattr(node, 'name', None)!r} span={getattr(node, 'loc', None)}"
+					)
+					return True
+				if is_dataclass(node):
+					for f in fields(node):
+						val = getattr(node, f.name, None)
+						if isinstance(val, (H.HNode, list)):
+							if _find_leftover(val):
+								return True
+				if isinstance(node, list):
+					for item in node:
+						if _find_leftover(item):
+							return True
+				return False
+			_find_leftover(body)
+			info_str = leftover_info[0] if leftover_info else f"node_id={leftover_id}"
+			raise AssertionError(
+				"implicit ConstShare wrap discipline violated: "
+				f"a by-value read of a ConstShare value was accepted but "
+				f"`_walk_implicit_cs` did not put a `const_share()` call in "
+				f"its place.  Leftover mark: "
+				f"{info_str}; total leftover marks: {len(_implicit_const_share_marks)}."
+			)
 
 		def _check_owned_field_call_operands(root: H.HBlock) -> None:
 			"""Reject `f(h.res)`, `h.res.consume()`, `xs.push(make().res)`: a by-value operand is a by-value read, but it
@@ -15306,11 +14982,6 @@ class TypeChecker:
 			    value is rejected by `_check_owned_field_call_operands`.
 			  * Arg's binding type is `Copy` → return.  Implicit
 			    duplication is the documented Copy behavior.
-			  * `_implicit_const_share_marks` already covers the
-			    arg's `node_id` → return.  Phase 5 auto-`ConstShare`
-			    duplication is a permitted implicit duplication
-			    path; the parent slot wraps the marked node into
-			    `Share::share(&x)`.
 			  * Otherwise → emit the friendly
 			    `cannot copy 'X': type 'T' is not Copy (use move X)`
 			    diagnostic.
@@ -15336,11 +15007,6 @@ class TypeChecker:
 					return
 				base = arg_expr.base
 			if not isinstance(base, H.HVar):
-				return
-			# Phase 5 implicit ConstShare duplication marker — if
-			# the type-checker already accepted this node for
-			# implicit duplication, do not re-emit "use move".
-			if getattr(base, "node_id", None) in _implicit_const_share_marks:
 				return
 			bid = getattr(base, "binding_id", None)
 			arg_ty: TypeId | None = None

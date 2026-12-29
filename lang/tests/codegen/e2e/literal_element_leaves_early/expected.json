@@ -1,0 +1,6 @@
+{
+  "description": "An element that throws (a call, an index out of range) or returns in the middle of an array or map literal: the elements, keys and buffer stored before it are destroyed and freed exactly once. They used to leak. Also: a ConstShare element read out of range throws IndexError, which a catch receives, instead of aborting.",
+  "exit_code": 0,
+  "stderr": "",
+  "stdout": "destroy 31\ndestroy 32\ndestroy 30\nliteral_throw 123\ndestroy 31\ndestroy 30\nliteral_throw -1\ndestroy 41\ndestroy 34\ndestroy 33\nliteral_oob 108\ndestroy 41\ndestroy 34\ndestroy 33\nliteral_oob -1\nliteral_strings 6\nliteral_strings -1\ndestroy 43\nliteral_ints 44\nliteral_ints -1\ndestroy 37\ndestroy 36\ndestroy 35\nmap_throw 36\ndestroy 36\ndestroy 35\nmap_throw -1\ndestroy 36\ndestroy 35\nmap_throw -1\ndestroy 38\nliteral_return 1\ndestroy 38\nliteral_return 38\nlen 2\ndestroy 39\nlen 2\ndestroy 39\ndestroy 38\nliteral_return 38\ndestroy 45\ndestroy 44\nindex_caught 44\ndestroy 45\ndestroy 44\nindex_caught 45\n"
+}

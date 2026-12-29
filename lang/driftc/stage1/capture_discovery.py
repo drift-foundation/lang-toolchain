@@ -197,10 +197,10 @@ def discover_captures(
 			return (expr.binding_id, [], expr.name)
 		return None
 
-	def _walk_projected_place(place: H.HExpr, *, usage_kind: str) -> bool:
+	def _walk_projected_place(place: H.HExpr, *, usage_kind: str, duplicated: bool = False) -> bool:
 		"""Record the use of a place that goes on past its field chain through a dereference (`*p`, `(*p).n`) or an index
 		(`xs[0] = 1`, `xs[0].n`, `xs[0].ys.push(1)`): it captures what the field chain names.  A canonical place that goes on
-		with an index is not recorded here.  True when recorded."""
+		with an index is not recorded here, unless the element is `duplicated`.  True when recorded."""
 		whole = place_expr_from_lvalue_expr(place)
 		if whole is None or usage_kind == "move":
 			return False
@@ -210,7 +210,7 @@ def discover_captures(
 				break
 			fields.append(proj.name)
 		mutates = usage_kind in ("write", "borrow_mut", "mutated")
-		if not isinstance(whole.projections[len(fields)], H.HPlaceDeref) and isinstance(place, H.HPlaceExpr):
+		if not duplicated and not isinstance(whole.projections[len(fields)], H.HPlaceDeref) and isinstance(place, H.HPlaceExpr):
 			return False
 		_add_usage(whole.base.binding_id, fields, getattr(place, "loc", Span()), root_name=whole.base.name, read=not mutates, mutated=mutates)
 		for proj in whole.projections:
@@ -263,6 +263,12 @@ def discover_captures(
 		# Skip nested lambdas; captures are per-lambda.
 		if isinstance(e, H.HLambda):
 			return
+		if isinstance(e, H.HMethodCall) and e.origin == "implicit_const_share":
+			# `xs[0]` of a ConstShare element: by now a call that borrows the element, but still a read of `xs`, as the
+			# plain `xs[0]` of a Copy element is.
+			read = e.receiver.subject if isinstance(e.receiver, H.HBorrow) else e.receiver
+			if _flatten_field_chain(read) is None and _walk_projected_place(read, usage_kind="read", duplicated=True):
+				return
 		if isinstance(e, H.HMove):
 			_walk_place_expr(e.subject, usage_kind="move")
 			return

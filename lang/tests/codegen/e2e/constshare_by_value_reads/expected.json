@@ -1,0 +1,6 @@
+{
+  "description": "By-value reads of ConstShare elements, fields and *r at every kind of use: constructor, assignment, return, call and callback argument, by-value receiver (owned, or read through a reference), element of a captured array, mem.replace and core.drop_value, branch value, match scrutinee, loop, stored lambda, generic function, interface conversion, discarded statement, a literal inside an index, and names shadowed in another scope. The source stays usable and each shared Res is destroyed once.",
+  "exit_code": 0,
+  "stderr": "",
+  "stdout": "assigned\ndestroy 1\ndestroy 2\nctor_and_assign 6\ndestroy 3\nreturned 5\ndestroy 5\ndestroy 4\ncallbacks 30\ndestroy 6\nstored_lambda 24\ndestroy 7\ndestroy 8\ngenerics 27\ndestroy 9\nreceivers 21\ndestroy 12\nmatched 36\ndestroy 13\ndestroy 14\ndestroy 15\nloops 100\ndestroy 11\ndestroy 10\nbranches 42\ndestroy 11\ndestroy 10\nbranches 42\ndestroy 26\ndestroy 25\nnested 26\ndestroy 7\ndestroy 3\nshadow 707\ndestroy 3\nshadow 3\ndestroy 8\nshadow_type 10\ndestroy 27\nas_interface 82\nret_named 40\ndestroy 29\ndestroy 28\ndiscarded 28\nconsumed\ndestroy 42\ndestroy 41\nreceivers_through_references 344\ndestroy 43\ncaptured_array 91\ndestroy 40\n"
+}

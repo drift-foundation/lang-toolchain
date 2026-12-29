@@ -36,6 +36,7 @@ from lang.driftc import stage1 as H
 from lang.driftc import debug as drift_debug
 from lang.driftc.stage1 import closures as C
 from lang.driftc.stage1 import hir_flow
+from lang.driftc.stage1.node_ids import default_should_descend, iter_hir_walk
 from lang.driftc.stage1.place_expr import place_expr_from_lvalue_expr
 from lang.driftc.stage1.call_info import (
 	CallInfo,
@@ -395,6 +396,8 @@ class HIRToMIR:
 		self._loop_stack: list[tuple[str, str, int, bool]] = []
 		# Stack of scopes; each scope stores locals that need drop at scope exit.
 		self._scope_stack: list[list[str]] = []
+		# Node id of the index expression of each `xs[i]` that a synthesized `const_share()` call duplicates.
+		self._duplicated_element_indices: set[int] = set()
 		# Parallel to `_scope_stack`: is this an owner-only scope (`_push_scope`)?
 		self._owner_only_scopes: list[bool] = []
 		# Phase 4 site-1 patch 6c (2026-04-24): `_moved_locals`,
@@ -3628,6 +3631,7 @@ class HIRToMIR:
 				array_val = self.b.new_temp()
 				self.b.emit(M.LoadRef(dest=array_val, ptr=cur_ptr, inner_ty=array_ty))
 				index_val = self.lower_expr(index_expr)
+				self._guard_duplicated_element(index_expr, array_val, index_val)
 				next_ptr = self.b.new_temp()
 				self.b.emit(M.AddrOfArrayElem(
 					dest=next_ptr,
@@ -4383,19 +4387,9 @@ class HIRToMIR:
 					self._owned_field_views.add(dest)
 		return dest
 
-	def _visit_expr_HIndex(self, expr: H.HIndex) -> M.ValueId:
-		# Slice 7b (2026-05-05): user-source `e.attrs[k]` / `e.captures[k]`
-		# is rejected at the checker boundary with `E_EXC_ATTRS_REMOVED`
-		# / `E_EXC_CAPTURES_REMOVED`; the legacy DV-bridge lowering paths
-		# that emitted `M.ErrorAttrsGetDV` / `M.ErrorCapturesGetDV` are
-		# retired here.  The corresponding MIR ops + runtime exports are
-		# slated for deletion later in this slice.
-		subject = self.lower_expr(expr.subject)
-		index = self.lower_expr(expr.index)
-		elem_ty = self._infer_array_elem_type(expr.subject)
-
+	def _emit_index_out_of_range(self, array: M.ValueId, index: M.ValueId) -> M.ValueId:
 		len_val = self.b.new_temp()
-		self.b.emit(M.ArrayLen(dest=len_val, array=subject))
+		self.b.emit(M.ArrayLen(dest=len_val, array=array))
 		self._local_types[len_val] = self._int_type
 		zero_val = self.b.new_temp()
 		self.b.emit(M.ConstInt(dest=zero_val, value=0))
@@ -4406,6 +4400,32 @@ class HIRToMIR:
 		self.b.emit(M.BinaryOpInstr(dest=ge_len, op=M.BinaryOp.GE, left=index, right=len_val))
 		oob = self.b.new_temp()
 		self.b.emit(M.BinaryOpInstr(dest=oob, op=M.BinaryOp.OR, left=lt_zero, right=ge_len))
+		return oob
+
+	def _guard_duplicated_element(self, index_expr: H.HExpr, array: M.ValueId, index: M.ValueId) -> None:
+		"""Throw `IndexError` for an `xs[i]` out of range that is read by value through `const_share(&xs[i])`, as
+		`_visit_expr_HIndex` does for a Copy element.  The address of any other element aborts the program."""
+		if index_expr.node_id not in self._duplicated_element_indices:
+			return
+		oob = self._emit_index_out_of_range(array, index)
+		ok_block = self.b.new_block("idx_ok")
+		err_block = self.b.new_block("idx_err")
+		self.b.set_terminator(M.IfTerminator(cond=oob, then_target=err_block.name, else_target=ok_block.name))
+		self.b.set_block(err_block)
+		self._emit_index_error_throw(index_val=index)
+		self.b.set_block(ok_block)
+
+	def _visit_expr_HIndex(self, expr: H.HIndex) -> M.ValueId:
+		# Slice 7b (2026-05-05): user-source `e.attrs[k]` / `e.captures[k]`
+		# is rejected at the checker boundary with `E_EXC_ATTRS_REMOVED`
+		# / `E_EXC_CAPTURES_REMOVED`; the legacy DV-bridge lowering paths
+		# that emitted `M.ErrorAttrsGetDV` / `M.ErrorCapturesGetDV` are
+		# retired here.  The corresponding MIR ops + runtime exports are
+		# slated for deletion later in this slice.
+		subject = self.lower_expr(expr.subject)
+		index = self.lower_expr(expr.index)
+		elem_ty = self._infer_array_elem_type(expr.subject)
+		oob = self._emit_index_out_of_range(subject, index)
 
 		ok_block = self.b.new_block("idx_ok")
 		err_block = self.b.new_block("idx_err")
@@ -4556,6 +4576,29 @@ class HIRToMIR:
 
 		self._propagate_error(err_val)
 
+	def _may_leave_early(self, expr: H.HExpr) -> bool:
+		"""True when evaluating `expr` can leave the enclosing expression instead of producing a value: by a throw (of a
+		call or a bounds check) or by a statement of a nested block.  The body of a lambda counts only where the lambda
+		is called."""
+		for node in iter_hir_walk(expr, should_descend=lambda obj: default_should_descend(obj) and not isinstance(obj, H.HLambda)):
+			if isinstance(node, (H.HIndex, H.HPlaceIndex, H.HReturn, H.HBreak, H.HContinue, H.HThrow, H.HRethrow, H.HAssert)):
+				return True
+			if isinstance(node, (H.HCall, H.HMethodCall, H.HInvoke)):
+				callee = node.fn if isinstance(node, H.HCall) else node.callee if isinstance(node, H.HInvoke) else None
+				if isinstance(callee, H.HLambda):
+					if self._lambda_can_throw(callee):
+						return True
+				elif (info := self._call_info_for_expr_optional(node)) is None or info.sig.can_throw:
+					return True
+		return False
+
+	def _move_out_local(self, local: str) -> M.ValueId:
+		"""Move the value out of a synthesized owner slot."""
+		moved = self.b.new_temp()
+		self.b.emit(M.MoveOut(dest=moved, local=local, ty=self._local_types[local]))
+		self._local_types[moved] = self._local_types[local]
+		return moved
+
 	def _visit_expr_HArrayLiteral(self, expr: H.HArrayLiteral) -> M.ValueId:
 		prev_span = self.b.current_span
 		forced_span = self._current_stmt_span if self._current_stmt_span is not None and self._current_stmt_span != Span() else self.b.current_span
@@ -4611,6 +4654,11 @@ class HIRToMIR:
 		if span is not None and span != Span():
 			alloc.span = span
 		self.b.emit(alloc)
+		# While a later element can leave the literal, the array waits in an owner slot whose length counts the
+		# elements stored so far: the cleanup of the exit destroys those and frees the buffer.
+		lit_local: str | None = None
+		if any(self._may_leave_early(elem_expr) for elem_expr in expr.elements):
+			lit_local = self._materialize_owned_temp(name_prefix="__array_lit", ty=self._type_table.new_array(elem_ty), value=dest)
 		for idx, elem_expr in enumerate(expr.elements):
 			val = self.lower_expr(elem_expr)
 			val_ty = self._infer_expr_type(elem_expr)
@@ -4703,11 +4751,25 @@ class HIRToMIR:
 			idx_val = self.b.new_temp()
 			self.b.emit(M.ConstInt(dest=idx_val, value=idx))
 			self._local_types[idx_val] = self._int_type
+			if lit_local is not None:
+				dest = self._move_out_local(lit_local)
 			init = M.ArrayElemInitUnchecked(elem_ty=elem_ty, array=dest, index=idx_val, value=val)
 			span = self.b.current_span if self.b.current_span is not None and self.b.current_span != Span() else self._current_stmt_span
 			if span is not None and span != Span():
 				init.span = span
 			self.b.emit(init)
+			if lit_local is not None:
+				stored_len = self.b.new_temp()
+				self.b.emit(M.ConstInt(dest=stored_len, value=idx + 1))
+				self._local_types[stored_len] = self._int_type
+				stored_arr = self.b.new_temp()
+				self.b.emit(M.ArraySetLen(dest=stored_arr, array=dest, length=stored_len))
+				self._local_types[stored_arr] = self._local_types[lit_local]
+				self.b.emit(M.StoreLocal(local=lit_local, value=stored_arr))
+		if lit_local is not None:
+			final_arr = self._move_out_local(lit_local)
+			self.b.current_span = prev_span
+			return final_arr
 		final_arr = self.b.new_temp()
 		set_len = M.ArraySetLen(dest=final_arr, array=dest, length=len_val)
 		span = self.b.current_span if self.b.current_span is not None and self.b.current_span != Span() else self._current_stmt_span
@@ -4717,6 +4779,20 @@ class HIRToMIR:
 		self._local_types[final_arr] = self._type_table.new_array(elem_ty)
 		self.b.current_span = prev_span
 		return final_arr
+
+	def _synthetic_owner(self, *, name_prefix: str, ty: TypeId, value: M.ValueId, loc: Span) -> H.HVar:
+		"""`_materialize_owned_temp`, with a binding: the returned name can stand in synthesized HIR."""
+		local = self._materialize_owned_temp(name_prefix=name_prefix, ty=ty, value=value)
+		binding_id = self._next_synth_binding_id
+		self._next_synth_binding_id -= 1
+		self._binding_names[binding_id] = local
+		self._binding_types[binding_id] = ty
+		return H.HVar(name=local, binding_id=binding_id, loc=loc)
+
+	def _move_of_synthetic_owner(self, name_prefix: str, expr: H.HExpr, ty: TypeId, loc: Span) -> H.HMove:
+		"""Evaluate `expr` into an owner slot now; the returned `move` takes the value out where it is lowered."""
+		var = self._synthetic_owner(name_prefix=name_prefix, ty=ty, value=self._copy_if_ref_alias(self.lower_expr(expr, expected_type=ty), ty), loc=loc)
+		return H.HMove(subject=H.HPlaceExpr(base=var, projections=[], loc=loc), loc=loc)
 
 	def _visit_expr_HMapLiteral(self, expr: H.HMapLiteral) -> M.ValueId:
 		map_ty = self._current_expected_type()
@@ -4744,32 +4820,25 @@ class HIRToMIR:
 
 		insert_info = self._resolve_map_insert_call_info(map_ty=map_ty, key_ty=key_ty, value_ty=value_ty)
 
-		# materialize-audit: allow consumed
-		# map_local is built up via iterative inserts then MoveOut'd
-		# to the caller via the explicit MoveOut at the end of this
-		# function; the slot's stake transfers out, no scope cleanup
-		# needed.  Cleanup_authoring's ledger walker sees the MoveOut
-		# and would suppress any drop anyway.
-		map_local = f"__maplit{self.b.new_temp()}"
-		self.b.ensure_local(map_local)
-		self._local_types[map_local] = map_ty
-		map_binding_id = self._next_synth_binding_id
-		self._next_synth_binding_id -= 1
-		self._binding_names[map_binding_id] = map_local
-		self._binding_types[map_binding_id] = map_ty
+		loc = getattr(expr, "loc", Span())
+		# The map lives in an owner slot, and so does a key while its value is evaluated: a throw of a later key,
+		# value or insert destroys them.  The map leaves its slot through the `MoveOut` at the end.
 		zero_map = self.b.new_temp()
 		self.b.emit(M.ZeroValue(dest=zero_map, ty=map_ty))
 		self._local_types[zero_map] = map_ty
-		self.b.emit(M.StoreLocal(local=map_local, value=zero_map))
+		map_var = self._synthetic_owner(name_prefix="__maplit", ty=map_ty, value=zero_map, loc=loc)
+		# The ownership ledger takes a stored `ZeroValue` for an emptied slot, which needs no drop, and does not see
+		# that `insert` fills it through a reference.  Storing the moved-out value again makes the slot an owner.
+		self.b.emit(M.StoreLocal(local=map_var.name, value=self._move_out_local(map_var.name)))
 
 		for entry in expr.entries:
+			args = [entry.key, entry.value]
+			if self._may_leave_early(entry.value):
+				args = [self._move_of_synthetic_owner("__maplit_key", entry.key, key_ty, loc), self._move_of_synthetic_owner("__maplit_value", entry.value, value_ty, loc)]
 			insert_expr = H.HMethodCall(
-				receiver=H.HVar(name=map_local, binding_id=map_binding_id, loc=getattr(expr, "loc", Span())),
+				receiver=map_var,
 				method_name="insert",
-				args=[
-					entry.key,
-					entry.value,
-				],
+				args=args,
 				loc=getattr(expr, "loc", Span()),
 			)
 			insert_res, _insert_sig = self._lower_method_call_with_info(insert_expr, insert_info)
@@ -4779,10 +4848,7 @@ class HIRToMIR:
 					return insert_res
 				self._lower_can_throw_call_stmt(emit_call=emit_insert, ok_ty=insert_info.sig.user_ret_type)
 
-		dest = self.b.new_temp()
-		self.b.emit(M.MoveOut(dest=dest, local=map_local, ty=map_ty))
-		self._local_types[dest] = map_ty
-		return dest
+		return self._move_out_local(map_var.name)
 
 	def _lower_len(self, subj_ty: Optional[TypeId], subj_val: M.ValueId, dest: M.ValueId) -> None:
 		"""Lower length for Array<T> and String to Int."""
@@ -11634,6 +11700,13 @@ class HIRToMIR:
 		if _kw_issues:
 			raise AssertionError(f"{_kw_issues[0].message} reached MIR lowering")
 
+		if expr.origin == "implicit_const_share":
+			read = expr.receiver.subject if isinstance(expr.receiver, H.HBorrow) else expr.receiver
+			if isinstance(read, H.HPlaceExpr) and read.projections:
+				read = read.projections[-1]
+			if isinstance(read, (H.HIndex, H.HPlaceIndex)):
+				self._duplicated_element_indices.add(read.index.node_id)
+
 		if info.target.kind is CallTargetKind.INDIRECT:
 			recv_ty = self._infer_expr_type(expr.receiver)
 			if recv_ty is None and self._expr_types and getattr(expr.receiver, "node_id", None) is not None:
@@ -12914,6 +12987,7 @@ class HIRToMIR:
 				array_val = self.b.new_temp()
 				self.b.emit(M.LoadRef(dest=array_val, ptr=addr, inner_ty=cur_ty))
 				index_val = self.lower_expr(proj.index)
+				self._guard_duplicated_element(proj.index, array_val, index_val)
 				dest = self.b.new_temp()
 				self.b.emit(
 					M.AddrOfArrayElem(

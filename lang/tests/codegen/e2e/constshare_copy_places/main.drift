@@ -1,0 +1,161 @@
+// A ConstShare value (`core.ConstArc<T>`, or a struct or variant made of such values) is accepted wherever a value
+// must be Copy: an array or map literal, an index read, `copy x`, a field read, `*r` (spec 4.3).  Each duplicate is
+// another owner made by `const_share()`: the source stays usable and the shared `Res` is destroyed exactly once, when
+// its last owner goes.
+module main;
+import std.core as core;
+import std.console as console;
+
+pub struct Res { pub n: Int }
+implement core.Destructible for Res {
+	pub fn destroy(self: Res) nothrow -> Void { console.println(f"destroy {self.n}"); }
+}
+
+// Derives ConstShare; not Copy.
+pub struct Cfg { pub res: core.ConstArc<Res>, pub k: Int }
+pub variant Slot { Full(res: core.ConstArc<Res>), Empty }
+pub struct Worker { pub cfg: Cfg, pub id: Int }
+pub struct Gen<T> { pub n: Int }
+implement<T> core.Copy for Gen<T> {}
+pub error Failed { code: Int }
+
+implement Cfg {
+	pub fn consume(self: Cfg) nothrow -> Int { return self.res.get().n + self.k; }
+}
+
+fn mk(n: Int) nothrow -> core.ConstArc<Res> { return core.const_arc<type Res>(Res(n = n)); }
+fn cfg(n: Int) nothrow -> Cfg { return Cfg(res = mk(n), k = 1); }
+fn may(n: Int, fail: Bool) -> core.ConstArc<Res> { if fail { throw Failed(code = n); } return mk(n); }
+fn forward(c: core.ConstArc<Res>) nothrow -> core.ConstArc<Res> { return c; }
+fn eat(c: core.ConstArc<Res>) nothrow -> Int { return c.get().n; }
+fn total(xs: &Array<core.ConstArc<Res>>) nothrow -> Int {
+	var sum = 0;
+	for x in xs { sum = sum + x.get().n; }
+	return sum;
+}
+fn slot_n(s: &Slot) nothrow -> Int { return match s { Full(r) => { r.get().n }, Empty => { 0 } }; }
+
+fn array_literal() nothrow -> Int {
+	val c = mk(1);
+	val xs = [c, c];
+	return total(xs) + c.get().n;
+}
+fn array_literal_struct() nothrow -> Int {
+	val v = cfg(2);
+	val xs = [v, v];
+	return xs[0].res.get().n + xs[1].k + v.res.get().n;
+}
+fn array_literal_variant() nothrow -> Int {
+	val s = Slot::Full(mk(3));
+	val xs = [s, Slot::Empty(), s];
+	return slot_n(xs[0]) + slot_n(xs[1]) + slot_n(s);
+}
+fn array_literal_owned() nothrow -> Int {
+	val c = mk(4);
+	val xs = [move c, mk(5)];
+	return total(xs);
+}
+fn array_literal_branches(yes: Bool) nothrow -> Int {
+	val a = mk(6);
+	val b = mk(7);
+	val xs = [yes ? a : b, match yes { true => { a }, default => { b } }, forward(b)];
+	return total(xs) + a.get().n + b.get().n;
+}
+fn array_literal_throwing(fail: Bool) -> Int {
+	val c = mk(8);
+	val xs = [c, may(9, false), may(10, fail)];
+	return total(xs) + c.get().n;
+}
+fn array_literal_try(fail: Bool) nothrow -> Int {
+	val c = mk(11);
+	val xs = [try may(12, fail) catch { c }];
+	return total(xs) + c.get().n;
+}
+fn array_literal_argument() nothrow -> Int {
+	val c = mk(13);
+	return total([c, c]) + c.get().n;
+}
+fn map_literal() nothrow -> Int {
+	val c = mk(14);
+	val m = { "a": c, "b": c };
+	val a = match m.get("a") { Some(r) => { r.get().n }, None => { 0 } };
+	return a + c.get().n;
+}
+fn index_read() nothrow -> Int {
+	var xs = [mk(15), mk(16)];
+	val a = xs[0];
+	val sum = eat(xs[1]) + eat(xs[1]);
+	xs[1] = xs[0];
+	console.println("replaced");
+	xs.push(xs[0]);
+	val ys = [xs[2], a];
+	return a.get().n + sum + total(xs) + total(ys);
+}
+fn first(xs: &Array<Cfg>) nothrow -> Cfg { return xs[0]; }
+fn index_read_through_reference() nothrow -> Int {
+	val xs = [cfg(17)];
+	val v = first(xs);
+	return v.consume() + v.consume() + xs[0].consume() + xs[0].res.get().n;
+}
+fn explicit_copy() nothrow -> Int {
+	val c = mk(18);
+	val r = &c;
+	val w = Worker(cfg = cfg(19), id = 1);
+	val xs = [c];
+	val a = copy c;
+	val b = copy r;
+	val d = copy w.cfg;
+	val e = copy xs[0];
+	return a.get().n + b.get().n + d.k + e.get().n + eat(copy c) + (copy c).get().n + c.get().n + w.cfg.k;
+}
+fn field_read() nothrow -> Int {
+	val w = Worker(cfg = cfg(20), id = 1);
+	val r = &w;
+	val a = w.cfg;
+	val b = r.cfg;
+	val d = w.cfg.res;
+	w.cfg;
+	return a.k + b.k + eat(w.cfg.res) + eat(r.cfg.res) + w.cfg.consume() + d.get().n + w.cfg.k + cfg(21).res.get().n;
+}
+fn deref_read() nothrow -> Int {
+	val c = mk(22);
+	val r = &c;
+	val a = *r;
+	val b: core.ConstArc<Res> = r;
+	return a.get().n + b.get().n + eat(*r) + eat(r) + c.get().n;
+}
+fn in_lambda() nothrow -> Int {
+	val c = mk(23);
+	val sum = (| | captures(&c) nothrow => { val a = *c; val xs = [*c, a]; val d = copy xs[0]; return total(xs) + d.get().n; })();
+	val sum2 = (| | nothrow => { val xs = [c, c]; return total(xs); })();
+	val f = core.callback0(| | captures(copy c) nothrow => { return c.get().n; });
+	return sum + sum2 + f.call() + f.call() + c.get().n;
+}
+fn generic_struct_literal() nothrow -> Int {
+	val g = Gen<type String>(n = 24);
+	val xs = [g, g];
+	return xs[0].n + xs[1].n + g.n;
+}
+
+pub fn main() nothrow -> Int {
+	console.println(f"array_literal {array_literal()}");
+	console.println(f"array_literal_struct {array_literal_struct()}");
+	console.println(f"array_literal_variant {array_literal_variant()}");
+	console.println(f"array_literal_owned {array_literal_owned()}");
+	console.println(f"array_literal_branches {array_literal_branches(true)}");
+	console.println(f"array_literal_branches {array_literal_branches(false)}");
+	console.println(f"array_literal_throwing {try array_literal_throwing(false) catch { -1 }}");
+	console.println(f"array_literal_throwing {try array_literal_throwing(true) catch { -1 }}");
+	console.println(f"array_literal_try {array_literal_try(false)}");
+	console.println(f"array_literal_try {array_literal_try(true)}");
+	console.println(f"array_literal_argument {array_literal_argument()}");
+	console.println(f"map_literal {map_literal()}");
+	console.println(f"index_read {index_read()}");
+	console.println(f"index_read_through_reference {index_read_through_reference()}");
+	console.println(f"explicit_copy {explicit_copy()}");
+	console.println(f"field_read {field_read()}");
+	console.println(f"deref_read {deref_read()}");
+	console.println(f"in_lambda {in_lambda()}");
+	console.println(f"generic_struct_literal {generic_struct_literal()}");
+	return 0;
+}

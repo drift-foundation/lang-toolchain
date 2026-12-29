@@ -1,0 +1,74 @@
+// An element that throws, or returns, in the middle of an array or map literal leaves the elements before it to be
+// destroyed: each `Res` is destroyed exactly once, and the buffer and the keys are freed (memcheck).
+module main;
+import std.core as core;
+import std.console as console;
+
+pub struct Res { pub n: Int }
+implement core.Destructible for Res { pub fn destroy(self: Res) nothrow -> Void { console.println(f"destroy {self.n}"); } }
+pub error Failed { code: Int }
+
+fn mk(n: Int) nothrow -> core.ConstArc<Res> { return core.const_arc<type Res>(Res(n = n)); }
+fn may(n: Int, fail: Bool) -> core.ConstArc<Res> { if fail { throw Failed(code = n); } return mk(n); }
+fn may_key(k: String, fail: Bool) -> String { if fail { throw Failed(code = 0); } return k + "!"; }
+fn total(xs: &Array<core.ConstArc<Res>>) nothrow -> Int { var sum = 0; for x in xs { sum = sum + x.get().n; } return sum; }
+
+fn literal_throw(fail: Bool) -> Int {
+	val c = mk(30);
+	val xs = [c, may(31, false), may(32, fail)];
+	return total(xs) + c.get().n;
+}
+fn literal_oob(i: Int) -> Int {
+	val c = mk(33);
+	val ys = [mk(34)];
+	val xs = [c, may(41, false), ys[i]];
+	return total(xs);
+}
+fn literal_strings(fail: Bool) -> Int {
+	val s = "a" + "b";
+	val xs = [s, s + "c", may_key("k", false), may_key("l", fail)];
+	return xs.len + s.len;
+}
+fn literal_ints(fail: Bool) -> Int {
+	val xs = [1, 2, may(43, fail).get().n];
+	return xs[0] + xs[2];
+}
+fn map_throw(fail: Bool, fail_key: Bool) -> Int {
+	val c = mk(35);
+	val m = { "a": c, may_key("b", false): may(36, false), may_key("c", fail_key): may(37, fail) };
+	return match m.get("b!") { Some(r) => { r.get().n }, None => { 0 } };
+}
+fn literal_return(k: Int) nothrow -> Int {
+	val c = mk(38);
+	for i in [1, 2] {
+		val xs = [c, unsafe { if k == 1 { return 1; } if k == 2 { break; } mk(39) }];
+		console.println(f"len {xs.len}");
+	}
+	return c.get().n;
+}
+// Reading an element out of range by value throws, as it does for a Copy element.
+fn index_caught(i: Int) nothrow -> Int {
+	val xs = [mk(44)];
+	val c = mk(45);
+	val a = try xs[i] catch { c };
+	return a.get().n;
+}
+pub fn main() nothrow -> Int {
+	console.println(f"literal_throw {try literal_throw(false) catch { -1 }}");
+	console.println(f"literal_throw {try literal_throw(true) catch { -1 }}");
+	console.println(f"literal_oob {try literal_oob(0) catch { -1 }}");
+	console.println(f"literal_oob {try literal_oob(1) catch { -1 }}");
+	console.println(f"literal_strings {try literal_strings(false) catch { -1 }}");
+	console.println(f"literal_strings {try literal_strings(true) catch { -1 }}");
+	console.println(f"literal_ints {try literal_ints(false) catch { -1 }}");
+	console.println(f"literal_ints {try literal_ints(true) catch { -1 }}");
+	console.println(f"map_throw {try map_throw(false, false) catch { -1 }}");
+	console.println(f"map_throw {try map_throw(true, false) catch { -1 }}");
+	console.println(f"map_throw {try map_throw(false, true) catch { -1 }}");
+	console.println(f"literal_return {literal_return(1)}");
+	console.println(f"literal_return {literal_return(2)}");
+	console.println(f"literal_return {literal_return(3)}");
+	console.println(f"index_caught {index_caught(0)}");
+	console.println(f"index_caught {index_caught(1)}");
+	return 0;
+}

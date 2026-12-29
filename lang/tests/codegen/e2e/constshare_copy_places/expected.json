@@ -1,0 +1,6 @@
+{
+  "description": "A ConstShare value is accepted in every place that requires a Copy value: array literal (bare names, move, call results, branch and try values, a later element that throws, literal as an argument), map literal, index read, copy x, field read, *r, copy capture. The source is read again afterwards; each shared Res is destroyed once, when its last owner goes. The bare names in literals used to crash the compiler; the other places were rejected.",
+  "exit_code": 0,
+  "stderr": "",
+  "stdout": "destroy 1\narray_literal 3\ndestroy 2\narray_literal_struct 5\ndestroy 3\narray_literal_variant 6\ndestroy 4\ndestroy 5\narray_literal_owned 9\ndestroy 7\ndestroy 6\narray_literal_branches 32\ndestroy 7\ndestroy 6\narray_literal_branches 34\ndestroy 9\ndestroy 10\ndestroy 8\narray_literal_throwing 35\ndestroy 9\ndestroy 8\narray_literal_throwing -1\ndestroy 12\ndestroy 11\narray_literal_try 23\ndestroy 11\narray_literal_try 22\ndestroy 13\narray_literal_argument 39\ndestroy 14\nmap_literal 28\ndestroy 16\nreplaced\ndestroy 15\nindex_read 122\ndestroy 17\nindex_read_through_reference 71\ndestroy 19\ndestroy 18\nexplicit_copy 110\ndestroy 21\ndestroy 20\nfield_read 105\ndestroy 22\nderef_read 110\ndestroy 23\nin_lambda 184\ngeneric_struct_literal 72\n"
+}

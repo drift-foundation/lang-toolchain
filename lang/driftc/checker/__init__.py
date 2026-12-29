@@ -3998,7 +3998,7 @@ class Checker:
 								code="E-ARRAY-LITERAL-COPY-UNKNOWN",
 							)
 						)
-					elif not copy_status:
+					elif not copy_status and not ctx.table.is_const_share(elem_ty):
 						ctx._append_diag(
 							_chk_diag(
 								message="array literal element type must be Copy",

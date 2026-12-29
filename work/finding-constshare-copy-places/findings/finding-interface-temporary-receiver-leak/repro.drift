@@ -1,0 +1,6 @@
+module main;
+pub struct Cfg { pub a: Int, pub b: String, pub k: Int }
+pub interface Named { fn id(self: &Self) nothrow -> Int; }
+implement Named for Cfg { pub fn id(self: &Cfg) nothrow -> Int { return self.k; } }
+fn mk(k: Int) nothrow -> Named { val c = Cfg(a = 1, b = "x" + "y", k = k); return move c; }
+pub fn main() nothrow -> Int { return mk(5).id() - 5; }

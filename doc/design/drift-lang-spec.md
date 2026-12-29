@@ -34,7 +34,7 @@ This is the authoritative ownership rule.  Every later example, ABI clause, and 
 **The rules:**
 
 - **Every owned value has one current owner.**  When the owner goes out of scope, the value is destroyed (RAII).
-- **`copy x`** — for `Copy` types only — creates a value duplicate.  `x` remains usable; the duplicate is an independent owner of a fresh value.
+- **`copy x`** — for `Copy` and `ConstShare` types only (§4.3) — creates a value duplicate.  `x` remains usable; the duplicate is an independent owner of a fresh value.
 - **`move x`** — for any owned binding — transfers ownership of a *named* owner.  After `move x`, the source `x` is unusable for the rest of its scope.
 - **`share x`** — for `Share` types only — creates a second owner of the same shared value.  Aliasing is explicit at the source.
 - **`&x` / `&mut x`** — borrows — do not transfer ownership.  The owner remains the owner; the borrow temporarily restricts what the owner can do (`&` forbids mutation while borrowed; `&mut` forbids any other use while borrowed).  When the borrow ends, the owner can be moved or rebound again.
@@ -692,7 +692,26 @@ This design keeps ownership transfer locally readable.  Every transfer of a name
 
 ### 4.3. Opting into copying
 
-`Copy` is a marker trait defined in `std.core` (not auto-preluded). Use a qualified trait name (`std.core.Copy`) or import the module when writing trait requirements. A type is `Copy` when the compiler may duplicate it implicitly at duplication points; this must be **O(1)**. `Copy` does **not** imply "no drop": some `Copy` types (e.g., `String`) require semantic copying with retain/release under the hood. The internal `BitCopy` predicate still controls memcpy fast paths.
+`Copy` is a marker trait defined in `std.core` (not auto-preluded). Use a qualified trait name
+(`std.core.Copy`) or import the module when writing trait requirements. A type is `Copy` when the compiler
+may duplicate its values implicitly at duplication points. Duplication must be:
+
+- **O(1):** its cost is fixed by the type (a fixed-size copy plus a fixed number of reference-count
+  retains) and never depends on lengths, counts or contents known only at run time. O(1) promises
+  predictability, not cheapness.
+- **Observationally independent:** nothing done to one duplicate, including dropping it, is visible through
+  another. Duplicates may share storage only if that storage is `Frozen` (deeply immutable) and every
+  duplicate owns it through a reference count. `String` is `Copy` on these terms: its retain/release runs
+  under the hood. `Arc<T>` is not: its owners observe each other's writes, so a second owner is made with
+  `share x` (§1.3.1).
+
+The internal `BitCopy` predicate still controls memcpy fast paths.
+
+**`ConstShare` values are duplicated the same way.** A `ConstShare` type (`std.core.shareable`) has only
+fields that are `ConstArc<U>` with `U: Frozen`, other `ConstShare` types, or `Frozen` `Copy` scalars; the
+compiler derives the trait and it is never written by hand. Such a type meets the guarantee above, so
+wherever this specification requires `Copy` for an implicit duplicate, an element, an index read or a
+`copy x`, a `ConstShare` value is accepted as well and is duplicated with `const_share()`.
 
 ```drift
 struct Job { id: Int }
@@ -705,7 +724,7 @@ var b = a; // ✅ copies `a` because Job is Copy
 
 ### 4.4. Explicit copy expression
 
-Use the `copy <expr>` expression to force a duplicate of a `Copy` value. It fails at compile time if the operand is not `Copy`. The operand must be an **lvalue/place** (local/param/field/index). This works anywhere an expression is allowed (call arguments, closure captures, `val`/`var` bindings) and leaves the original binding usable.
+Use the `copy <expr>` expression to force a duplicate of a `Copy` value. It fails at compile time if the operand is neither `Copy` nor `ConstShare` (§4.3). The operand must be an **lvalue/place** (local/param/field/index). This works anywhere an expression is allowed (call arguments, closure captures, `val`/`var` bindings) and leaves the original binding usable.
 
 For non-`Copy` types, by-value passing of a named owner is *not* an implicit move — see §1.3 and §4.2.  The compiler rejects bare `f(x)` for non-`Copy` `x` with `cannot copy 'x': type 'T' is not Copy (use move x)`; users must write `f(move x)` to transfer ownership.  `copy x` is the explicit duplication form for `Copy` types; `move x` is the explicit transfer form for any owned type.
 
@@ -3021,7 +3040,7 @@ val explicit: Array<Int> = [1, 2, 3]; // annotation still allowed when desired
 
 - `[expr1, expr2, ...]` constructs an `Array<T>` where every element shares the same type `T`. The compiler infers `T` from the elements.
 - Mixed-type literals (`[1, "two"]`) are rejected during type checking (compile-time error).
-- **Restriction:** non-empty array literals require `T` to be `Copy`. Empty literals (`[]`) are allowed only with an explicit `Array<T>` type annotation.
+- **Restriction:** non-empty array literals require `T` to be `Copy` or `ConstShare` (§4.3); a bare named element is duplicated, not moved. Empty literals (`[]`) are allowed only with an explicit `Array<T>` type annotation.
 - Empty literals are reserved for a future constructor; for now, call the stdlib helper once it lands.
 
 **Builtin Array (stepping stone).** `Array<T>` is a builtin container in v1 primarily to support literal syntax and a fixed ABI layout, but its semantics are aligned with the stdlib RawBuffer recipe: uninitialized capacity, initialized prefix `[0..len)`, move-out on pop/remove, and `gen` invalidation only on structural change. Indexing is specified as trait-based (operator lowering) so user containers can implement `[]` without being builtin. The long-term direction is: keep literal syntax as a compiler primitive that lowers to a typed literal payload, and move `Array<T>` into stdlib once the unsafe/Ptr story is fully stabilized; until then, the builtin must stay behaviorally equivalent to the RawBuffer-backed implementation to avoid drift.
@@ -3119,7 +3138,7 @@ val q = &mut arr[i];
 ```
 
 - `get` returns `None` on out-of-range indices (no throw).
-- Direct indexing (`arr[i]`) is **Copy-only**; for non-`Copy` elements, use `get` or borrow the indexed place.
+- Direct indexing (`arr[i]`) requires `Copy` or `ConstShare` elements (§4.3); for other elements, use `get` or borrow the indexed place.
 
 
 Use square brackets to read an element:

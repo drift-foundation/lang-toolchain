@@ -1048,6 +1048,59 @@ change.
 
 Tests: `lang/tests/driver/test_immediate_lambda_return_type.py`.
 
+### A ConstShare value is accepted wherever a Copy value is required
+
+**LANGUAGE_BUG (compiler crash).**  A bare `core.ConstArc<T>` name, or a name
+of a struct or variant that derives `ConstShare`, crashed the compiler as an
+element of an array literal (`[cfg, cfg]`) or as a key or value of a map
+literal (`{ "a": cfg }`): `implicit ConstShare wrap discipline violated`.  Other
+places refused such a value although it can be duplicated: `[move c]` and
+`[core.const_arc(5)]` ("arrays of zero-sized element types are not
+supported"), `val a = xs[0]`, `copy c`, `val a = w.cfg` and `*r`.
+
+The specification now says it (§4.3, with §1.3, §4.4 and §12): wherever a value
+must be `Copy` for an implicit duplicate, an element, an index read or `copy x`,
+a `ConstShare` value is accepted too and is duplicated with `const_share()`.
+Each duplicate is another owner of the same frozen value.  The source stays
+usable, and the shared value is destroyed when its last owner goes.  `Arc<T>`
+and types with a destructor are rejected as before.
+
+- Accepted places: elements of an array literal; keys and values of a map
+  literal; `xs[i]`, `w.cfg` and `*r` read by value, in any position (`val`,
+  assignment, `return`, argument, constructor field, by-value receiver, branch
+  value, `match` scrutinee, the statement `xs[i];`), also through a reference
+  and in a lambda; `copy x` of a name, field, element or reference;
+  `captures(copy x)`.
+- Root cause of the crash: the pass that puts the `const_share()` calls into
+  the HIR had a list of the positions to look at, and the literals were not on
+  it.  It now replaces every read that the type checker marked, wherever it
+  stands.
+- "Zero-sized element types" was reported for the instance of *any* generic
+  struct, `Copy` or not: the check read the field types from a place where such
+  an instance has none.  It now looks at the instance's own fields.
+- Two silent double frees are gone.  `copy r` with `r: &ConstArc<T>`, and
+  `match *r` or `match r.slot` on a `ConstShare` variant behind a reference,
+  copied the value without adding an owner.
+- A literal whose later element throws (`[c, may()]`, `{ "a": c, "b": may() }`), or
+  returns from an `unsafe` block, leaked the elements stored before it and the
+  buffer, for Copy elements too.  They are now destroyed on the way out.
+- `xs[i].k` skipped the Copy check for every value of the element's type inside
+  the index expression.  Only the projected element is exempt now.
+- A bare `ConstShare` name used as a by-value receiver (`c.consume()`) is
+  duplicated, as an argument is.  It was moved out, so a second use failed with
+  `use after move`.
+
+**Migration.**  None required: source that was rejected or crashed now compiles.
+`[c.const_share()]`, `xs[0].const_share()` and the like can be written as `[c]`
+and `xs[0]`.  `Array.extend()` and `Array.dup()` still require `Copy` elements.
+A program that leaked the elements of an abandoned literal now runs their
+destructors.  No runtime boundary changed, so `DRIFT_RT_ABI_VERSION` stays 23.
+
+Tests: `lang/tests/driver/test_const_share_copy_places.py`,
+`lang/tests/memcheck/test_const_share_copy_places_memcheck.py` and the e2e cases
+`constshare_copy_places`, `constshare_by_value_reads` and
+`literal_element_leaves_early`.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

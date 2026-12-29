@@ -679,6 +679,29 @@ def _install_share_query(type_table: TypeTable, linked_world: LinkedWorld) -> No
 	type_table.set_share_query(_query_share, allow_fallback=False)
 
 
+def _install_const_share_query(type_table: TypeTable, linked_world: LinkedWorld) -> None:
+	"""Install the ConstShare-trait query hook on `type_table`, for passes that have no trait world of their own."""
+	const_share_key = _find_trait_key(linked_world.global_world, module="std.core.shareable", name="ConstShare")
+	if const_share_key is None:
+		return
+	env = TraitEnv(
+		default_module=None,
+		default_package=getattr(type_table, "package_id", None),
+		module_packages=getattr(type_table, "module_packages", None) or {},
+		type_table=type_table,
+	)
+	world = linked_world.global_world
+
+	def _query_const_share(tid: int) -> bool:
+		try:
+			subject = type_key_from_typeid(type_table, tid)
+		except Exception:
+			return False
+		return prove_is(world, env, {}, subject, const_share_key).status is ProofStatus.PROVED
+
+	type_table.set_const_share_query(_query_const_share)
+
+
 def _install_destructible_query(type_table: TypeTable, linked_world: LinkedWorld) -> None:
 	destructible_key = _find_trait_key(linked_world.global_world, module="std.core", name="Destructible")
 	if destructible_key is None:
@@ -896,6 +919,7 @@ def _build_linked_world(type_table: TypeTable | None) -> tuple[LinkedWorld | Non
 		_install_diagnostic_query(type_table, linked_world)
 		_install_destructible_query(type_table, linked_world)
 		_install_share_query(type_table, linked_world)
+		_install_const_share_query(type_table, linked_world)
 	default_package = getattr(type_table, "package_id", None)
 	module_packages = getattr(type_table, "module_packages", None)
 	return linked_world, build_require_env(
