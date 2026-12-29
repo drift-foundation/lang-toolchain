@@ -12740,6 +12740,25 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 	semantic_world.external_missing_traits = external_missing_traits
 	semantic_world.advance_to(WorldPhase.READY)
 
+	def _report_type_diags() -> int:
+		_assert_all_phased(type_diags, context="typecheck")
+		if args.json:
+			_emit_compile_json({"exit_code": 1, "diagnostics": [_diag_to_json(d, "typecheck", source_path) for d in type_diags]})
+		else:
+			for d in type_diags:
+				loc = f"{d.span.line if d.span and d.span.line is not None else '?'}:{d.span.column if d.span and d.span.column is not None else '?'}"
+				_code_suffix = f" [{d.code}]" if getattr(d, "code", None) else ""
+				print(f"{_diag_label(d, source_path)}:{loc}: {d.severity}: {d.message}{_code_suffix}", file=sys.stderr)
+		return 1
+
+	# A generic interface header proves no implementation, so checking bodies
+	# (or impl conflicts) against it would only cascade: stop at the header.
+	_generic_iface_diags = type_checker.generic_interface_impl_diagnostics(impl for exp in (module_exports or {}).values() if isinstance(exp, dict) for impl in exp.get("impls", []) or [])
+	_generic_iface_diags.extend(type_checker.generic_interface_impl_diagnostics(external_impl_metas, external=True))
+	if _generic_iface_diags:
+		type_diags.extend(_generic_iface_diags)
+		return _report_type_diags()
+
 	# candidate_signatures_for_diag removed; no name-keyed fallback map
 
 	# Contract: no wrapper sigs should be in the registry.
@@ -13202,20 +13221,7 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 		)
 
 	if type_diags:
-		_assert_all_phased(type_diags, context="typecheck")
-		if args.json:
-			payload = {
-				"exit_code": 1,
-				"diagnostics": [_diag_to_json(d, "typecheck", source_path) for d in type_diags],
-			}
-			_emit_compile_json(payload)
-			return 1
-		else:
-			for d in type_diags:
-				loc = f"{d.span.line if d.span and d.span.line is not None else '?'}:{d.span.column if d.span and d.span.column is not None else '?'}"
-				_code_suffix = f" [{d.code}]" if getattr(d, "code", None) else ""
-				print(f"{_diag_label(d, source_path)}:{loc}: {d.severity}: {d.message}{_code_suffix}", file=sys.stderr)
-			return 1
+		return _report_type_diags()
 
 	# `post_check_analysis` covers post-typecheck infrastructure work:
 	# non-retaining param analysis, stdlib escape annotations, lambda

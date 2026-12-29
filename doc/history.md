@@ -937,6 +937,54 @@ closure environment when lowering a dereference.
 
 No source migration or runtime ABI change is required.
 
+### An interface cannot be implemented for a generic type
+
+**LANGUAGE_BUG.**  `implement<T> I for X<T>` with an interface `I` was
+accepted, but no such implementation can back an interface value.  Once one
+existed, any owned value was allowed to convert to `I`, even an unrelated
+`Int`, and the compiler then crashed (`NotImplementedError: interface impl
+not found for interface value`); a borrowed use (`&X<Int>` for `&I`) was told
+that the type "does not implement" the interface.
+
+Now a header with type parameters whose left side is an interface is rejected
+at the header with `E_GENERIC_INTERFACE_IMPL`, once per header, before any
+function body is checked, whether or not the implementation is used and
+whatever the target is (`X<T>`, `T`, `&X<T>`, `X<Int>` with an unused
+parameter).  A package with such a header is not emitted; a consumer of a
+package published with one by an older compiler gets the same error, naming
+the package and module.  Generic trait implementations, generic inherent
+blocks and concrete interface implementations (`implement I for X<Int>`) are
+unaffected.  The deferral that let the conversions through is gone.  If
+codegen ever meets a conversion without an implementation again, it reports
+an internal compiler error with the two types and the source position instead
+of a traceback.
+
+Two diagnostics of the same programs are corrected:
+
+- Passing `&T` of a type parameter `T` where `&Interface` is expected no
+  longer claims that `T` does not implement the interface; it says that a
+  reference widens to an interface only from a concrete type.
+- An initializer or a returned value that does not fit its declared type is
+  reported with both full types: `'Ref<Dog>' does not match declared type
+  'Ref<Speaker>'` instead of `'Ref' ... 'Ref'`.
+
+Migration: write one implementation without type parameters for each concrete
+type that is used as an interface value (`implement I for X<Int>`,
+`implement I for X<String>`), or make `I` a trait if it is only used as a
+bound or for method calls.  Republish a package that ships such a header.
+No implementation in the stdlib or the examples was affected.
+
+With `Arc.as_interface`: a program with a generic interface header gets the
+header error instead of an error at each `as_interface` call; for concrete
+implementations the calls are checked as before.  A `require` clause that
+names an interface is reported earlier still (`E-REQUIRE-NOT-A-TRAIT`), also
+on such a header.
+
+Tests: `lang/tests/driver/test_generic_interface_impl_target.py`.
+`test_as_interface_generic_impl_proves_nothing` in
+`lang/tests/driver/test_require_interface_impl.py` now expects the header
+error.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

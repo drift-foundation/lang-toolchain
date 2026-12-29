@@ -233,7 +233,7 @@ from lang.driftc.traits.linked_world import (
 	link_trait_worlds,
 )
 from lang.driftc.method_resolver import MethodResolution, ResolutionError
-from lang.driftc.checker.call_resolver import MethodCallResult, PendingLambdaBarrier, _try_wrap_arg_for_callback_field, make_call_ctx, make_method_ctx, make_resolver_ctx, resolve_call_expr, resolve_method_call, resolve_qualified_member_call, resolve_qualified_member_ufcs
+from lang.driftc.checker.call_resolver import MethodCallResult, PendingLambdaBarrier, _iface_widen_type_param_note, _try_wrap_arg_for_callback_field, make_call_ctx, make_method_ctx, make_resolver_ctx, resolve_call_expr, resolve_method_call, resolve_qualified_member_call, resolve_qualified_member_ufcs
 from lang.driftc.parser import ast as parser_ast
 from lang.driftc.traits.solver import (
 	Env as TraitEnv,
@@ -859,16 +859,15 @@ class TypeChecker:
 		# (iface_base, target_type_id) pairs with a NON-generic
 		# `implement Iface for Target` — populated by
 		# `validate_interface_impls`, mirroring codegen's vtable index
-		# (`_build_interface_impl_index`). Bases with any generic impl are tracked
-		# separately so implements-verification DEFERS for them (no
-		# impl-applicability solver for interfaces yet).
+		# (`_build_interface_impl_index`). Generic headers
+		# (`implement<T> I for ...`) are rejected
+		# (`generic_interface_impl_diagnostics`), so this set is complete.
 		# Keys are CANONICAL type-key strings (`type_table.type_key_string`),
 		# not raw TypeIds: the same written type (`Sink<Int>`) can resolve to
 		# different instantiation tids in different resolution contexts
 		# (impl metadata vs fn-body), and the vtable layer already uses the
 		# string keys as its canonical identity.
 		self._iface_impl_pairs: set[tuple[str, str]] = set()
-		self._iface_generic_impl_bases: set[str] = set()
 		# Subset of `_iface_impl_pairs` whose `implement` header carries a
 		# `require` clause.  `Arc.as_interface` refuses these: nothing proves
 		# the condition for an interface impl.
@@ -1857,11 +1856,11 @@ class TypeChecker:
 
 	def _record_iface_impl_relation(self, impl: "ImplMeta", *, resolved_trait_ty: TypeId | None = None) -> None:
 		"""Record one impl into the implements relation used by interface
-		coercions (borrowed views + owned-upcast verification). Non-generic
-		impls yield an exact (iface_base, target_type_id) pair; generic
-		impls mark the base as defer-verify (no impl-applicability solver
-		for interfaces yet) — same posture as codegen's vtable index."""
-		if impl.trait_expr is None:
+		coercions (borrowed views + owned-upcast verification) and by
+		`Arc.as_interface`, as an exact (iface_base, target_type_id) pair. A
+		generic header is a rejected program and proves nothing, so it is
+		never recorded."""
+		if impl.trait_expr is None or impl.impl_type_params:
 			return
 		trait_ty = resolved_trait_ty
 		if trait_ty is None:
@@ -1877,9 +1876,6 @@ class TypeChecker:
 		inst = self.type_table.get_interface_instance(trait_ty)
 		iface_base = inst.base_id if inst is not None else trait_ty
 		if self.type_table.get(iface_base).kind is not TypeKind.INTERFACE:
-			return
-		if getattr(impl, "impl_type_params", None):
-			self._iface_generic_impl_bases.add(self._iface_rel_key(iface_base))
 			return
 		if inst is not None and getattr(inst, "type_args", None):
 			# Concrete impl of a GENERIC INTERFACE INSTANCE
@@ -1921,6 +1917,30 @@ class TypeChecker:
 			if isinstance(impl, ImplMeta):
 				self._record_iface_impl_relation(impl)
 
+	def generic_interface_impl_diagnostics(self, impls: Iterable[object], *, external: bool = False) -> list[Diagnostic]:
+		"""Reject `implement<...> I for ...` when `I` is an interface: an
+		interface value needs the vtable of one concrete implementation, and
+		there is no applicability solver that could instantiate a family.
+		One diagnostic per header, at the header. The interface is looked up
+		by its declaration, so a header with a wrong interface arity (which
+		does not resolve to a type) is still recognized. `external` impls come
+		from packages: their span has no file, so the message names the module
+		and package instead of blaming the consumer's source."""
+		diags: list[Diagnostic] = []
+		for impl in impls:
+			if not isinstance(impl, ImplMeta) or not impl.impl_type_params or impl.trait_expr is None:
+				continue
+			if self.type_table.get_interface_base(module_id=getattr(impl.trait_expr, "module_id", None) or impl.def_module, name=impl.trait_expr.name) is None:
+				continue
+			message = f"`implement<{', '.join(impl.impl_type_params)}>` cannot implement interface '{impl.trait_expr.name}': an interface is implemented for one concrete type at a time (write `implement` without type parameters for each concrete type, or use a trait for a generic implementation)"
+			span = impl.loc or Span()
+			if external:
+				package = (getattr(self.type_table, "module_packages", None) or {}).get(impl.def_module)
+				where = f"module '{impl.def_module}'" + (f" of package '{package}'" if package else "") + (f", line {span.line}" if span.line is not None else "")
+				message, span = f"in {where}: {message}", Span()
+			diags.append(_tc_diag(message=message, code="E_GENERIC_INTERFACE_IMPL", severity="error", span=span))
+		return diags
+
 	def validate_interface_impls(
 		self,
 		impls: Sequence[ImplMeta],
@@ -1928,21 +1948,11 @@ class TypeChecker:
 		signatures_by_id: Mapping[FunctionId, FnSignature],
 		diagnostics: list[Diagnostic],
 	) -> None:
+		diagnostics.extend(self.generic_interface_impl_diagnostics(impls))
 		for impl in impls:
-			if impl.trait_expr is None:
-				continue
-			impl_type_param_ids: dict[str, TypeParamId] = {}
-			if impl.methods:
-				first_sig = signatures_by_id.get(impl.methods[0].fn_id)
-				if first_sig is not None:
-					for tp in getattr(first_sig, "impl_type_params", []) or []:
-						impl_type_param_ids[tp.name] = tp.id
-			trait_type_id = resolve_opaque_type(
-				impl.trait_expr,
-				self.type_table,
-				module_id=impl.def_module,
-				type_params=impl_type_param_ids or None,
-			)
+			if impl.trait_expr is None or impl.impl_type_params:
+				continue  # inherent impl; generic trait impl; generic interface header (reported above)
+			trait_type_id = resolve_opaque_type(impl.trait_expr, self.type_table, module_id=impl.def_module)
 			interface_inst = self.type_table.get_interface_instance(trait_type_id)
 			_rel_trait_ty = trait_type_id  # pre-rebase tid for the implements relation
 			trait_td = self.type_table.get(trait_type_id)
@@ -3297,8 +3307,7 @@ class TypeChecker:
 			# the relation is keyed on the exact canonical instance
 			# (`implement Sink<Int> for Box` widens `&Box` to `&Sink<Int>`
 			# and NEVER to `&Sink<String>`), and the codegen impl index is
-			# instance-keyed to match. Impl-parametric `implement<T>` forms
-			# remain deferred (no interface impl-applicability solver).
+			# instance-keyed to match.
 			self._ensure_iface_impl_relation()
 			iface_base = inst.base_id if inst is not None else p_inner
 			_a_key = self._iface_rel_key(a_inner)
@@ -3713,10 +3722,9 @@ class TypeChecker:
 						# Verify the implements relation BEFORE recording
 						# (0.33.77): an unverified record used to surface
 						# as a codegen ICE ("interface impl not found for
-						# interface value"). Defer for bases with generic
-						# impls (no impl-applicability solver yet) and for
-						# unresolved/typevar args; only reject concrete
-						# nominal/scalar args with no impl.
+						# interface value"). Defer for unresolved/typevar
+						# args; only reject concrete nominal/scalar args
+						# with no impl.
 						self._ensure_iface_impl_relation()
 						_arg_cmp_v = _dealias_zero_param_type(arg_ty)
 						_arg_rel_key = self._iface_rel_key(_arg_cmp_v)
@@ -3725,7 +3733,6 @@ class TypeChecker:
 							not (_param_inst_v is not None and getattr(_param_inst_v, "type_args", None))
 							and (self._iface_rel_key(param_ty), _arg_rel_key) not in self._iface_impl_pairs
 							and (self._iface_rel_key(base_id), _arg_rel_key) not in self._iface_impl_pairs
-							and self._iface_rel_key(base_id) not in self._iface_generic_impl_bases
 							and not self.type_table.has_typevar(_arg_cmp_v)
 							and self.type_table.get(_arg_cmp_v).kind in (TypeKind.STRUCT, TypeKind.VARIANT, TypeKind.SCALAR)
 						):
@@ -4422,7 +4429,7 @@ class TypeChecker:
 			have = self.type_table.get(have_ty)
 			if have.kind is TypeKind.REF and list(have.param_types or []) == [declared_ty] and self.type_table.copy_status(declared_ty) is False:
 				return f"cannot copy value of type '{self._pretty_type_name(declared_ty, current_module=current_module_name)}' (use move <expr>)"
-			return f"{slot} type '{have.name}' does not match declared type '{self.type_table.get(declared_ty).name}'"
+			return f"{slot} type '{self._pretty_type_name(have_ty, current_module=current_module_name)}' does not match declared type '{self._pretty_type_name(declared_ty, current_module=current_module_name)}'"
 
 		def _rewrite_ref_to_value(expr: H.HExpr, inner_ty: TypeId) -> H.HExpr | None:
 			"""Wrap `expr` (whose type is `&inner_ty`) into an
@@ -6529,6 +6536,8 @@ class TypeChecker:
 							continue
 						if _borrowed_iface_view_target(p_ty, a_ty) is not None:
 							continue  # would have coerced — mismatch is elsewhere
+						if self.type_table.has_typevar(a_inner):
+							return _iface_widen_type_param_note(a_inner, a_ty, p_ty, lambda t: self._pretty_type_name(t, current_module=current_module_name))
 						return (
 							f"; note: '{self._pretty_type_name(a_inner, current_module=current_module_name)}' does not implement "
 							f"interface '{self._pretty_type_name(p_inner, current_module=current_module_name)}', so "
@@ -12839,7 +12848,7 @@ class TypeChecker:
 						else:
 							diagnostics.append(
 								_tc_diag(
-									message=f"return type '{self.type_table.get(inferred).name}' does not match declared type '{self.type_table.get(expected_ret).name}'",
+									message=_slot_type_mismatch_message("return", inferred, expected_ret),
 									severity="error",
 									span=span,
 								)
@@ -12859,8 +12868,8 @@ class TypeChecker:
 							# Verify the implements relation BEFORE recording,
 							# exactly as the HLet initializer path does (0.33.77):
 							# an unverified record surfaces as a codegen ICE
-							# ("interface impl not found").  Defer for generic-impl
-							# bases and typevar sources.
+							# ("interface impl not found").  Defer for typevar
+							# sources.
 							self._ensure_iface_impl_relation()
 							_decl_inst_r = self.type_table.get_interface_instance(expected_ret)
 							_decl_base_r = _decl_inst_r.base_id if _decl_inst_r is not None else expected_ret
@@ -12870,7 +12879,6 @@ class TypeChecker:
 								not (_decl_inst_r is not None and getattr(_decl_inst_r, "type_args", None))
 								and (self._iface_rel_key(expected_ret), _src_rel_key_r) not in self._iface_impl_pairs
 								and (self._iface_rel_key(_decl_base_r), _src_rel_key_r) not in self._iface_impl_pairs
-								and self._iface_rel_key(_decl_base_r) not in self._iface_generic_impl_bases
 								and not self.type_table.has_typevar(_src_cmp_r)
 								and self.type_table.get(_src_cmp_r).kind in (TypeKind.STRUCT, TypeKind.VARIANT, TypeKind.SCALAR)
 							):
@@ -13133,7 +13141,7 @@ class TypeChecker:
 								else:
 									diagnostics.append(
 										_tc_diag(
-											message=f"initializer type '{self.type_table.get(inferred_ty).name}' does not match declared type '{self.type_table.get(declared_ty).name}'",
+											message=_slot_type_mismatch_message("initializer", inferred_ty, declared_ty),
 											severity="error",
 											span=getattr(stmt, "loc", Span()),
 										)
@@ -13155,7 +13163,7 @@ class TypeChecker:
 									# recording (0.33.77): an unverified record
 									# used to surface as a codegen ICE
 									# ("interface impl not found"). Defer for
-									# generic-impl bases and typevar sources.
+									# typevar sources.
 									self._ensure_iface_impl_relation()
 									_decl_inst_v = self.type_table.get_interface_instance(declared_ty)
 									_decl_base_v = _decl_inst_v.base_id if _decl_inst_v is not None else declared_ty
@@ -13165,7 +13173,6 @@ class TypeChecker:
 										not (_decl_inst_v is not None and getattr(_decl_inst_v, "type_args", None))
 										and (self._iface_rel_key(declared_ty), _src_rel_key) not in self._iface_impl_pairs
 										and (self._iface_rel_key(_decl_base_v), _src_rel_key) not in self._iface_impl_pairs
-										and self._iface_rel_key(_decl_base_v) not in self._iface_generic_impl_bases
 										and not self.type_table.has_typevar(_src_cmp_v)
 										and self.type_table.get(_src_cmp_v).kind in (TypeKind.STRUCT, TypeKind.VARIANT, TypeKind.SCALAR)
 									):

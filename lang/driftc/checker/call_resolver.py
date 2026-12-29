@@ -112,6 +112,13 @@ def _fmt_overload_args(ctx: object, tys) -> str:
 		return str(tys)
 
 
+def _iface_widen_type_param_note(a_inner, a_ty, p_ty, pretty) -> str:
+	"""Note for a reference whose pointee still mentions a type parameter,
+	offered where `&Interface` is expected. Whether the eventual type
+	implements the interface is unknown here, so do not claim it does not."""
+	return f"; note: '{pretty(a_ty)}' cannot widen to '{pretty(p_ty)}': '{pretty(a_inner)}' depends on a type parameter, and a reference widens to an interface only from a concrete type"
+
+
 def _iface_ref_widen_hint(ctx: object, candidates, arg_types) -> str:
 	"""Targeted note for the `&Concrete` → `&Interface` shape: when a
 	candidate has a `&Interface` param where the arg is a `&Concrete`, name
@@ -148,12 +155,14 @@ def _iface_ref_widen_hint(ctx: object, candidates, arg_types) -> str:
 					continue
 				if tt.get(a_inner).kind is TypeKind.INTERFACE:
 					continue
+				if tt.has_typevar(a_inner):
+					return _iface_widen_type_param_note(a_inner, a_ty, p_ty, lambda t: ctx.pretty_type_name(t, current_module=cm))
 				return (
 					f"; note: '{ctx.pretty_type_name(a_inner, current_module=cm)}' does not implement "
 					f"interface '{ctx.pretty_type_name(p_inner, current_module=cm)}', so "
 					f"'{ctx.pretty_type_name(a_ty, current_module=cm)}' cannot widen to "
 					f"'{ctx.pretty_type_name(p_ty, current_module=cm)}' "
-					f"(reference widening needs a concrete `implement` of that exact interface instance; `implement<T>` forms cannot prove a specific instance yet)"
+					f"(reference widening needs an `implement` of that exact interface instance for that type)"
 				)
 	except Exception:
 		pass

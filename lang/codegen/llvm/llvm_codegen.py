@@ -456,7 +456,7 @@ def _build_interface_impl_index(
 			if impl.trait_expr is None:
 				continue
 			if getattr(impl, "impl_type_params", None):
-				continue
+				continue  # generic trait impl; the checker rejects generic interface headers
 			try:
 				trait_ty = resolve_opaque_type(impl.trait_expr, type_table, module_id=impl.def_module)
 			except Exception:
@@ -7703,7 +7703,7 @@ class _FuncBuilder:
 		lines.append("}")
 		self.module.emit_func("\n".join(lines))
 
-	def _ensure_interface_vtable(self, iface_ty: TypeId, value_ty: TypeId) -> tuple[str, int]:
+	def _ensure_interface_vtable(self, iface_ty: TypeId, value_ty: TypeId, *, span: Span | None = None) -> tuple[str, int]:
 		if self.type_table is None:
 			raise NotImplementedError("LLVM codegen v1: interface vtables require a TypeTable")
 		iface_inst = self.type_table.get_interface_instance(iface_ty)
@@ -7722,7 +7722,9 @@ class _FuncBuilder:
 		drop_ptr = f"ptr @{drop_name}"
 		method_map = self.module.iface_impls.get(_iface_impl_index_key(self.type_table, iface_ty, value_ty))
 		if method_map is None:
-			raise NotImplementedError("interface impl not found for interface value")
+			if span is None or span.line is None:
+				span = Span.from_loc(getattr(self.fn_info.signature, "loc", None))
+			raise AssertionError(f"compiler bug, please report it: no implementation of interface '{self.type_table.type_key_string(iface_ty)}' for '{self.type_table.type_key_string(value_ty)}', converted to an interface value in '{function_symbol(self.func.fn_id)}' near {span.file or '<unknown>'}:{span.line or '?'}:{span.column or '?'}; the checker must reject this conversion")
 		linear = self.type_table.interface_linearization(iface_base)
 		inst_map: dict[TypeId, TypeId] = {}
 		try:
@@ -7835,8 +7837,9 @@ class _FuncBuilder:
 		data_ptr_llvm: str,
 		iface_ty: TypeId,
 		value_ty: TypeId,
+		span: Span | None = None,
 	) -> tuple[str, str]:
-		vtable_name, _slot_count = self._ensure_interface_vtable(iface_ty, value_ty)
+		vtable_name, _slot_count = self._ensure_interface_vtable(iface_ty, value_ty, span=span)
 		return data_ptr_llvm, f"@{vtable_name}"
 
 	def _lower_construct_iface(self, instr: ConstructIface) -> None:
@@ -7884,7 +7887,7 @@ class _FuncBuilder:
 		see the bit."""
 		if self.type_table is None:
 			raise NotImplementedError("LLVM codegen v1: interface views require a TypeTable")
-		vtable_name, _slot_count = self._ensure_interface_vtable(instr.iface_ty, instr.value_ty)
+		vtable_name, _slot_count = self._ensure_interface_vtable(instr.iface_ty, instr.value_ty, span=getattr(instr, "span", None))
 		dest = self._map_value(instr.dest)
 		data_val = self._map_value(instr.data_ref)
 		tmp_ptr = self._ensure_iface_tmp_alloca()
@@ -7910,7 +7913,7 @@ class _FuncBuilder:
 	def _lower_construct_iface_value(self, instr: ConstructIfaceValue) -> None:
 		if self.type_table is None:
 			raise NotImplementedError("LLVM codegen v1: ConstructIfaceValue requires a TypeTable")
-		vtable_name, slot_count = self._ensure_interface_vtable(instr.iface_ty, instr.value_ty)
+		vtable_name, slot_count = self._ensure_interface_vtable(instr.iface_ty, instr.value_ty, span=getattr(instr, "span", None))
 		dest = self._map_value(instr.dest)
 		value_val = self._map_value(instr.value)
 		value_llty = self._llvm_type_for_typeid(instr.value_ty)
@@ -8120,6 +8123,7 @@ class _FuncBuilder:
 			data_ptr_llvm=data,
 			iface_ty=instr.iface_ty,
 			value_ty=instr.concrete_ty,
+			span=getattr(instr, "span", None),
 		)
 
 		# Step 5: insertvalue chain into {ctrl, data, vtable}.

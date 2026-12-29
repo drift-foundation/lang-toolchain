@@ -501,7 +501,7 @@ pub struct Cat {
 	pub n: Int
 }
 
-implement<T> Speaker for Box<T> {
+implement<T> Speaker for Box<T> { // header: Box<T> Speaker
 	pub fn speak(self: &Box<T>) nothrow -> Int {
 		return 1;
 	}
@@ -509,9 +509,9 @@ implement<T> Speaker for Box<T> {
 
 pub fn main() nothrow -> Int {
 	val b = conc.arc(Box<type Int>(v = 1));
-	val _ = b.as_interface<type Speaker>(); // reject: Box<Int> Speaker
+	val _ = b.as_interface<type Speaker>();
 	val c = conc.arc(Cat(n = 1));
-	val _ = c.as_interface<type Speaker>(); // reject: Cat Speaker
+	val _ = c.as_interface<type Speaker>();
 	return 0;
 }
 """.lstrip()
@@ -519,15 +519,13 @@ pub fn main() nothrow -> Int {
 
 def test_as_interface_generic_impl_proves_nothing(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
 	"""A parameterized `implement<T> I for Box<T>` authorizes neither `Box<Int>`
-	(no vtable exists for it) nor an unrelated type: each call has its own error."""
+	(no vtable exists for it) nor an unrelated type: the header itself is the
+	error, and the calls that would rely on it are not checked against it."""
 	rc, errors = _errors(tmp_path, {"main": _GENERIC_IMPL}, capsys)
 	assert rc != 0
-	expected = _marked(_GENERIC_IMPL)
-	assert sorted(e["line"] for e in errors) == sorted(line for line, _, _ in expected), errors
-	by_line = {e["line"]: e for e in errors}
-	for line, concrete, interface in expected:
-		assert by_line[line]["code"] == NOT_IMPLEMENTED, by_line[line]
-		assert by_line[line]["message"].startswith(f"'{concrete}' does not implement interface '{interface}'"), by_line[line]
+	[(line, _, interface)] = _marked(_GENERIC_IMPL, "header")
+	assert [(e["code"], e["line"]) for e in errors] == [("E_GENERIC_INTERFACE_IMPL", line)], errors
+	assert f"cannot implement interface '{interface}'" in errors[0]["message"], errors
 
 
 _GENERIC_CALLER = """

@@ -351,7 +351,7 @@ def test_widened_ref_cannot_escape_in_aggregate(tmp_path: Path) -> None:
 # implements relation AND the codegen impl index are keyed on the exact
 # canonical interface instance (type_key_string: package/module + name +
 # args), so `&Sink<String>` must never accept a `Sink<Int>` impl.
-# Impl-parametric forms (`implement<T> Sink<T> for ...`) remain deferred.
+# Impl-parametric headers (`implement<T> Sink<T> for ...`) are rejected.
 _GENERIC_IFACE_COMMON = """\
 module main;
 
