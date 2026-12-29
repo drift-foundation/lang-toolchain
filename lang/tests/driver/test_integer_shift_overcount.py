@@ -43,6 +43,9 @@ def _run_program(tmp_path: Path, source: str, lane: str) -> dict[str, int]:
 	env.pop("DRIFT_DEBUG", None)
 	if lane == "debug":
 		env["DRIFT_DEBUG"] = "1"
+		# conftest.py's sentinel audit must skip a build that is in the debug
+		# lane on purpose.
+		(tmp_path / ".drift-lane-audit-skip").write_text("", encoding="utf-8")
 	cp = subprocess.run(
 		[sys.executable, "-m", "lang.driftc.driftc", "--dev", "--stdlib-root", str(_ROOT / "stdlib"), str(src), "--entry", "main::main", "-o", str(out_bin)],
 		cwd=str(_ROOT), capture_output=True, text=True, timeout=sanitizer_timeout(240), env=env,
