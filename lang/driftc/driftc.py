@@ -7375,6 +7375,7 @@ def compile_stubbed_funcs(
 			preseed_binding_names: dict[int, str] = {}
 			preseed_binding_mutable: dict[int, bool] = {}
 			preseed_binding_place_kind: dict[int, PlaceKind] = {}
+			preseed_explicit_capture_kinds: dict[int, str] = {}
 			remapped_capture_map: dict[C.HCaptureKey, int] = {}
 			if origin_typed is not None and lam.explicit_captures:
 				name_to_bid: dict[str, int] = {}
@@ -7386,6 +7387,7 @@ def compile_stubbed_funcs(
 			for cap in lam.explicit_captures or []:
 				if getattr(cap, "binding_id", None) is not None and cap.name:
 					preseed_binding_names.setdefault(int(cap.binding_id), cap.name)
+					preseed_explicit_capture_kinds[int(cap.binding_id)] = cap.kind
 				elif cap.name:
 					preseed_scope_env.setdefault(cap.name, shared_type_table.ensure_unknown())
 			for key, slot in getattr(spec, "capture_map", {}).items():
@@ -7408,6 +7410,13 @@ def compile_stubbed_funcs(
 					orig_bid = rev_capture_id_map.get(bid, bid)
 					cap_name = origin_typed.binding_names.get(orig_bid, f"__cap_{orig_bid}")
 					cap_ty = origin_typed.binding_types.get(orig_bid, shared_type_table.ensure_unknown())
+					# An implicit whole-root capture forwards the enclosing slot's
+					# address. Preserve the reference binding across id remapping,
+					# using the inner slot's shared mode for a read-only reborrow.
+					if lam.explicit_captures is None and not cap.key.proj and cap.kind in (C.HCaptureKind.REF, C.HCaptureKind.REF_MUT):
+						outer_kind = origin_typed.explicit_borrow_kinds.get(orig_bid)
+						if outer_kind is not None:
+							preseed_explicit_capture_kinds[bid] = "ref" if cap.kind is C.HCaptureKind.REF else outer_kind
 					if spec.env_field_types is not None:
 						slot = remapped_capture_map.get(cap.key)
 						if slot is not None and slot < len(spec.env_field_types):
@@ -7507,6 +7516,7 @@ def compile_stubbed_funcs(
 				preseed_binding_place_kind=preseed_binding_place_kind,
 				preseed_scope_env=preseed_scope_env,
 				preseed_scope_bindings=preseed_scope_bindings,
+				preseed_explicit_capture_kinds=preseed_explicit_capture_kinds,
 			)
 			if hidden_typed.diagnostics:
 				type_diags.extend(hidden_typed.diagnostics)

@@ -1633,6 +1633,13 @@ class HIRToMIR:
 			return self._mark_ref_alias_if_non_bitcopy(field_val, field_ty)
 		return field_val
 
+	def _reads_capture_reference(self, expr: H.HVar, slot: int) -> bool:
+		"""A reference use has the slot type, a value read has its pointee type.
+
+		Compare the full types: the captured storage may itself hold a reference.
+		"""
+		return self._lambda_env_field_types is not None and self._expr_types.get(expr.node_id) == self._lambda_env_field_types[slot]
+
 	def _is_borrowed_capture(self, base: H.HExpr) -> bool:
 		"""True for a bare name that the lambda being lowered captured `&` or `&mut`.
 
@@ -3364,25 +3371,8 @@ class HIRToMIR:
 			key = self._capture_key_for_expr(expr)
 			if key is not None and key in self._lambda_capture_slots:
 				slot = self._lambda_capture_slots[key]
-				kind = None
-				if self._lambda_capture_kinds is not None and slot < len(self._lambda_capture_kinds):
-					kind = self._lambda_capture_kinds[slot]
-				if kind in (C.HCaptureKind.REF, C.HCaptureKind.REF_MUT):
-					field_ty = self._lambda_env_field_types[slot] if self._lambda_env_field_types is not None else None
-					ptr_val = self._load_capture_slot_value(slot)
-					inner_ty = field_ty or self._infer_expr_type(expr) or unknown
-					if field_ty is not None:
-						td = self._type_table.get(field_ty)
-						if td.kind is TypeKind.REF and td.param_types:
-							inner_ty = td.param_types[0]
-					dest = self.b.new_temp()
-					self.b.emit(M.LoadRef(dest=dest, ptr=ptr_val, inner_ty=inner_ty))
-					# Fourth parallel read path from the Scope A audit: this
-					# inline whole-root REF/REF_MUT capture read duplicated
-					# `_load_capture_from_env`'s LoadRef WITHOUT the alias
-					# mark — a borrowed view escaping unmarked. Same central
-					# contract as every other view-producing read.
-					return self._mark_ref_alias_if_non_bitcopy(dest, inner_ty)
+				if self._is_borrowed_capture(expr) and self._reads_capture_reference(expr, slot):
+					return self._load_capture_slot_value(slot)
 				return self._load_capture_from_env(slot)
 		if expr.binding_id is None and self._lambda_capture_name_to_slot is not None:
 			slot = self._lambda_capture_name_to_slot.get(expr.name)
@@ -12106,6 +12096,8 @@ class HIRToMIR:
 					if self._lambda_capture_kinds is not None and slot < len(self._lambda_capture_kinds):
 						kind = self._lambda_capture_kinds[slot]
 						if kind in (C.HCaptureKind.REF, C.HCaptureKind.REF_MUT):
+							if self._reads_capture_reference(expr, slot):
+								return field_ty
 							td = self._type_table.get(field_ty)
 							if td.kind is TypeKind.REF and td.param_types:
 								return td.param_types[0]
@@ -12620,6 +12612,11 @@ class HIRToMIR:
 					cur_ty = field_ty
 					if _td.kind is TypeKind.REF and _td.param_types:
 						cur_ty = _td.param_types[0]
+					# Loading the slot already gives the address of *x for
+					# an explicit reference binding. An implicit capture of
+					# a pointer still needs the dereference in the loop below.
+					if _consumed < len(expr.projections) and isinstance(expr.projections[_consumed], H.HPlaceDeref) and self._reads_capture_reference(expr.base, slot):
+						_consumed += 1
 				else:
 					env_ptr = self.b.new_temp()
 					self.b.emit(M.LoadLocal(dest=env_ptr, local=self._lambda_env_local))

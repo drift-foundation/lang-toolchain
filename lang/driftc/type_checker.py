@@ -748,6 +748,9 @@ class TypedFn:
 	preseed_type_params: Dict[str, TypeId] = field(default_factory=dict)
 	# Type parameters that the `require` clauses of the function and its impl declare Copy.
 	copy_type_params: frozenset[TypeId] = frozenset()
+	# Hidden-function binding ids whose reference came from an explicit
+	# borrow, including those reborrowed by an intervening implicit lambda.
+	explicit_borrow_kinds: Dict[int, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -2504,6 +2507,7 @@ class TypeChecker:
 		current_module: ModuleId = 0,
 		visibility_provenance: Mapping[ModuleId, tuple[str, ...]] | None = None,
 		visibility_imports: set[str] | None = None,
+		preseed_explicit_capture_kinds: Mapping[int, str] | None = None,
 	) -> TypeCheckResult:
 		# Best-effort current module id in canonical string form.
 		#
@@ -3966,7 +3970,24 @@ class TypeChecker:
 				)
 			except Exception:
 				return False
-		explicit_capture_stack: list[dict[int, str]] = []
+		# Both checks keep the storage type in binding_types. The capture
+		# mode supplies the body binding, including after extraction to a
+		# hidden function where the enclosing HLambda is no longer present.
+		explicit_capture_stack: list[Mapping[int, str]] = []
+
+		def _capture_binding_type(kind: str, storage_ty: TypeId) -> TypeId:
+			if kind == "ref_mut":
+				return self.type_table.ensure_ref_mut(storage_ty)
+			if kind == "ref":
+				return self.type_table.ensure_ref(storage_ty)
+			return storage_ty
+
+		if preseed_explicit_capture_kinds:
+			explicit_capture_stack.append(preseed_explicit_capture_kinds)
+			for bid, kind in preseed_explicit_capture_kinds.items():
+				if bid in binding_types and bid in binding_names:
+					scope_env[-1][binding_names[bid]] = _capture_binding_type(kind, binding_types[bid])
+
 		def _explicit_capture_kind(binding_id: int | None) -> str | None:
 			if binding_id is None:
 				return None
@@ -7830,10 +7851,11 @@ class TypeChecker:
 							_mark_node_unknown_cause(getattr(expr, "node_id", None), "caused-binding-read")
 						cap_kind = _explicit_capture_kind(expr.binding_id)
 						if cap_kind in ("ref", "ref_mut"):
-							if used_as_value:
-								bound = bound
-							else:
-								bound = self.type_table.ensure_ref_mut(bound) if cap_kind == "ref_mut" else self.type_table.ensure_ref(bound)
+							# A dereference operand or reference initializer needs the
+							# reference itself. Preserve existing value reads (e.g. x + 1).
+							ref_ty = _capture_binding_type(cap_kind, bound)
+							if not used_as_value or expected_type == ref_ty:
+								bound = ref_ty
 						binding_for_var[expr.node_id] = expr.binding_id
 						_require_copy_value(bound, span=getattr(expr, "loc", Span()), name=expr.name, used_as_value=_copy_use, expr=expr)
 						return record_expr(expr, bound)
@@ -8081,12 +8103,7 @@ class TypeChecker:
 						if drift_debug.enabled("typecheck"):
 							import sys
 							print(f"[drift:debug] explicit capture '{cap.name}' root_id={root_id} root_ty={root_ty} fn={function_symbol(fn_id)}", file=sys.stderr)
-						if cap.kind == "ref_mut":
-							cap_ty = self.type_table.ensure_ref_mut(root_ty)
-						elif cap.kind == "ref":
-							cap_ty = self.type_table.ensure_ref(root_ty)
-						else:
-							cap_ty = root_ty
+						cap_ty = _capture_binding_type(cap.kind, root_ty)
 						scope_env[-1][cap.name] = cap_ty
 						scope_bindings[-1][cap.name] = root_id
 						if cap.kind == "share":
@@ -11608,6 +11625,11 @@ class TypeChecker:
 
 			if hasattr(H, "HPlaceExpr") and isinstance(expr, getattr(H, "HPlaceExpr")):
 				cur = type_expr(expr.base, used_as_value=False)
+				# A bare capture place (assignment or reborrow) addresses the
+				# owner's storage. A projected place starts at the reference,
+				# so a written * consumes exactly one reference level.
+				if not expr.projections and isinstance(expr.base, H.HVar) and _explicit_capture_kind(expr.base.binding_id) in ("ref", "ref_mut"):
+					cur = binding_types.get(expr.base.binding_id, cur)
 				for proj in expr.projections:
 					if isinstance(proj, H.HPlaceDeref):
 						if cur is None:
@@ -12940,6 +12962,14 @@ class TypeChecker:
 			diagnostics.append(_tc_diag(message=f"'{concrete_name}' does not implement interface '{iface_name}'{hint} (required by `as_interface<type {iface_name}>()`)", code="E_REQUIREMENT_NOT_SATISFIED", severity="error", span=span))
 			return False
 
+		def _assignment_target_type(target: H.HExpr) -> TypeId:
+			# Before place normalization the enclosing check can see a bare
+			# HVar. Both = and op= write to the same captured storage as the
+			# projection-free HPlaceExpr in the hidden function.
+			if isinstance(target, H.HVar) and _explicit_capture_kind(target.binding_id) == "ref_mut":
+				return type_expr(target, defer_value_use=True)
+			return type_expr(target, used_as_value=False)
+
 		def type_stmt(stmt: H.HStmt) -> None:
 			nonlocal catch_depth
 			nonlocal unsafe_context
@@ -13356,7 +13386,7 @@ class TypeChecker:
 						)
 						return
 				_assign_value_ty = type_expr(stmt.value)
-				_assign_target_ty = type_expr(stmt.target, used_as_value=False)
+				_assign_target_ty = _assignment_target_type(stmt.target)
 				# Symmetric `&T → T` coercion at the assignment slot
 				# (mirrors the 0.31.75 let-init / return / binop paths).
 				# Pre-fix, `obj.field = ref_string` (target field
@@ -13529,7 +13559,7 @@ class TypeChecker:
 							)
 						)
 						return
-				tgt_ty = type_expr(stmt.target, used_as_value=False)
+				tgt_ty = _assignment_target_type(stmt.target)
 				is_div_rem = stmt.op in ("/=", "%=")
 				if is_div_rem:
 					_check_integer_divisor(tgt_ty, stmt.value)
@@ -14684,6 +14714,7 @@ class TypeChecker:
 			binding_mutable=binding_mutable,
 			binding_place_kind=binding_place_kind,
 			copy_type_params=copy_type_params,
+			explicit_borrow_kinds={bid: kind for bid, kind in (preseed_explicit_capture_kinds or {}).items() if _capture_kind_is_borrow(kind)},
 			call_resolutions=dict(call_resolutions),
 			# Callsite-indexed tables are detached PARTITIONED by finalized-
 			# body ownership (`_owned_callsite_ids` above): entries recorded

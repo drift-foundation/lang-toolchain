@@ -925,6 +925,18 @@ and under valgrind by `lang/tests/memcheck/test_catch_arm_error_lifetime.py`.
 **Migration.**  None: no source, package or runtime boundary changes.
 `DRIFT_RT_ABI_VERSION` stays 23.
 
+### Dereferencing explicit borrow captures in lambdas
+
+A lambda with `captures(&x)` can read `*x`. With `captures(&mut x)`,
+`*x = 4`, `*x += 4` and `x += 4` update the enclosing variable.
+An immediately invoked inner lambda can also read or update `*x`
+when it implicitly borrows that binding. Shared captures remain
+read-only. The compiler now carries the borrow mode into each
+separate check of a lambda body and uses the reference in the
+closure environment when lowering a dereference.
+
+No source migration or runtime ABI change is required.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`
