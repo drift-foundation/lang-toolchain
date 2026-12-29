@@ -392,7 +392,7 @@ def test_hash_map_ordinary_capacities_unchanged(program: Path) -> None:
 
 @pytest.mark.parametrize("source", ["std/text.drift", "std/containers/array.drift"])
 @pytest.mark.parametrize("word_bits", [32, 64])
-def test_size_guards_use_the_target_word_size(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: str, word_bits: int) -> None:
+def test_size_guards_use_the_target_word_size(tmp_path: Path, source: str, word_bits: int) -> None:
 	"""The guards' `_int_max` is the largest `Int` in 32-bit IR too.  The whole
 	stdlib does not lower for 32 bits, so the function is compiled alone."""
 	import lang.driftc.driftc as driftc
@@ -405,10 +405,9 @@ def test_size_guards_use_the_target_word_size(monkeypatch: pytest.MonkeyPatch, t
 	assert "9223372036854775807" not in re.sub(r"//.*", "", text)
 	src = tmp_path / "main.drift"
 	src.write_text("module main;\n" + found.group(0) + "pub fn main() nothrow -> Int { return _int_max(); }\n", encoding="utf-8")
-	modules, type_table, exc_catalog, module_exports, module_deps, diagnostics = parse_drift_workspace_to_hir([src], module_paths=[tmp_path])
+	modules, type_table, exc_catalog, module_exports, module_deps, diagnostics = parse_drift_workspace_to_hir([src], module_paths=[tmp_path], word_bits=word_bits)
 	assert diagnostics == []
 	func_hirs, signatures, _ = flatten_modules(modules)
-	monkeypatch.setattr(driftc, "host_word_bits", lambda: word_bits)
 	ir, _ = driftc.compile_to_llvm_ir_for_tests(
 		func_hirs, signatures, exc_env=exc_catalog, type_table=type_table, module_exports=module_exports,
 		module_deps=module_deps, entry="main", prelude_enabled=False, debug_enabled=False, root_vt=False,
