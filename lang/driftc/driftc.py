@@ -8548,7 +8548,26 @@ def compile_stubbed_funcs(
 					materialize_lastuse_releases as _materialize_lastuse_releases,
 				)
 				for fn_id, func in mir_funcs_by_id.items():
-					_author_cleanup(func, type_table=shared_type_table)
+					try:
+						_author_cleanup(func, type_table=shared_type_table)
+					except AssertionError as err:
+						# An owner slot that no authority would release
+						# (cleanup_authoring): stop, never leak silently.
+						_append_boundary_contract_diag(
+							checked,
+							phase="cleanup_authoring",
+							prefix="cleanup authoring contract failure",
+							err=err,
+							fn_id=fn_id,
+							signatures_by_id=signatures_by_id,
+							origin_by_fn_id=origin_by_fn_id,
+						)
+						_assert_all_phased(checked.diagnostics, context="compile_stubbed_funcs")
+						if return_checked:
+							if return_ssa:
+								return {}, checked, None
+							return {}, checked
+						return {}
 					# B-arch-1a: materialize by-value String call-arg
 					# copy stakes (CopyValue) BEFORE the ledger rebuild
 					# below, so the ledger that the ownership pipeline consults

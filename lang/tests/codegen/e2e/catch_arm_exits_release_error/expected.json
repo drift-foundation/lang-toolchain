@@ -1,0 +1,6 @@
+{
+  "description": "`break`, `continue`, `return`, a throwing call or `throw` under an outer `try`, and `rethrow` or `move e` on one of two paths each release the caught error once, for every kind of binder.  No allocation is left.",
+  "exit_code": 0,
+  "stdout": "break 6 1 1 2 7\nreturn 5 2\ncall 10 10 10\nthrow 20\nrethrow 3 1 3 1\nmove 10 3\n  drop arm\n  drop round\n  drop outer\nwith_values 1\n  end of arm\n  drop arm\n  end of round\n  drop round\n  drop outer\nwith_values 8\nin_a_lambda 2\n",
+  "alloc_track_leak": true
+}

@@ -1,0 +1,34 @@
+// A temporary made by the value expression of a catch arm belongs to the statement around the `try`, like the temporaries
+// of the attempt: it outlives the arm, and the value may borrow from it.  Only the caught error ends with the arm.
+module main;
+import std.core as core;
+import std.console as console;
+
+pub error A { n: Int, tag: String }
+pub struct D { pub name: String }
+implement core.Destructible for D {
+	pub fn destroy(var self: D) nothrow -> Void { console.println(f"  drop {self.name}"); return; }
+}
+
+fn mk(s: String) nothrow -> D { return D(name = s + "_payload_long_enough_to_be_heap"); }
+fn fa(n: Int) -> Int { if n >= 0 { throw A(n = n, tag = "tag_payload_long_enough_to_be_heap" + "x"); } return n; }
+fn fr(n: Int, k: &String) -> &String { val x = fa(n); return k; }
+fn ln(d: &D) nothrow -> Int { return d.name.byte_length(); }
+fn idn(d: &D) nothrow -> &String { return &d.name; }
+
+fn a_number(n: Int) nothrow -> Int { val r = try fa(n) catch { ln(mk("tmp")) }; console.println("  use"); return r; }
+fn a_number_typed(n: Int) nothrow -> Int { val r = try fa(n) catch A(e) { ln(mk("tmp")) + e.n } catch { 0 }; console.println("  use"); return r; }
+fn a_borrow(n: Int) nothrow -> Int { val k = "short"; val r: &String = try fr(n, k) catch { idn(mk("tmp")) }; console.println("  use"); return r.byte_length(); }
+fn a_borrow_named(n: Int) nothrow -> Int { val k = "short"; val r: &String = try fr(n, k) catch e { idn(mk("tmp")) }; console.println("  use"); return r.byte_length(); }
+fn in_a_block(n: Int) nothrow -> Int { var s = 0; { val r = try fa(n) catch _ { val first = mk("local"); ln(first) + ln(mk("tmp")) }; console.println("  use"); s = r; } console.println("  after block"); return s; }
+
+pub fn main() nothrow -> Int {
+	console.println(f"a_number {a_number(1)}");
+	console.println(f"a_number, no throw {a_number(0 - 1)}");
+	console.println(f"a_number_typed {a_number_typed(1)}");
+	console.println(f"a_borrow {a_borrow(1)}");
+	console.println(f"a_borrow, no throw {a_borrow(0 - 1)}");
+	console.println(f"a_borrow_named {a_borrow_named(1)}");
+	console.println(f"in_a_block {in_a_block(1)}");
+	return 0;
+}

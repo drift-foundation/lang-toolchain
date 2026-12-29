@@ -1,0 +1,119 @@
+// A throw inside a catch arm that an inner `try` of the same arm catches does not touch the arm's own caught error.
+// The throw used to drop it: afterwards the binder read an empty error (`e.tag` empty, `e.n` 0).
+module main;
+import std.core as core;
+import std.console as console;
+
+pub error A { n: Int, tag: String }
+pub error B { n: Int }
+
+fn fa(n: Int) -> Int { if n >= 0 { throw A(n = n, tag = "tag_payload_long_enough_to_be_heap" + "x"); } return n; }
+fn fb(n: Int) -> Int { if n >= 0 { throw B(n = n); } return n; }
+
+fn typed_explicit() nothrow -> Int {
+	var s = 0;
+	try { s = s + fa(7); } catch A(e) {
+		try { throw B(n = 1); } catch B(g) { s = s + g.n; } catch { s = 50; }
+		console.println(f"  {e.tag}");
+		s = s + e.n;
+	} catch { s = 99; }
+	return s;
+}
+
+fn typed_call() nothrow -> Int {
+	var s = 0;
+	try { s = s + fa(7); } catch A(e) {
+		try { s = s + fb(1); } catch B(g) { s = s + g.n; } catch { s = 50; }
+		console.println(f"  {e.tag}");
+		s = s + e.n;
+	} catch { s = 99; }
+	return s;
+}
+
+fn take(e: Error) -> Int { throw e; }
+fn number(e: Error) nothrow -> Int { return try take(move e) catch A(x) { x.n } catch { 77 }; }
+
+fn catch_all_explicit() nothrow -> Int {
+	var s = 0;
+	try { s = s + fa(7); } catch e {
+		try { throw B(n = 1); } catch B(g) { s = s + g.n; } catch { s = 50; }
+		s = s + number(move e);
+	}
+	return s;
+}
+
+fn catch_all_call() nothrow -> Int {
+	var s = 0;
+	try { s = s + fa(7); } catch e {
+		try { s = s + fb(1); } catch g { s = s + 1; }
+		s = s + number(move e);
+	}
+	return s;
+}
+
+fn underscore_explicit() -> Int {
+	try { return fa(7); } catch _ {
+		try { throw B(n = 1); } catch _ { console.println("  inner"); }
+		rethrow;
+	}
+}
+
+// `_` is a binder like any other: the arm may read it.
+fn underscore_read() nothrow -> Int {
+	var s = 0;
+	try { s = s + fa(7); } catch A(_) {
+		try { throw B(n = 1); } catch B(g) { s = s + g.n; } catch { s = 50; }
+		s = s + _.n;
+	} catch { s = 99; }
+	return s;
+}
+
+fn no_binder_call() -> Int {
+	try { return fa(7); } catch {
+		val x = try fb(1) catch { 5 };
+		console.println(f"  inner {x}");
+		rethrow;
+	}
+}
+
+// Three arms deep.  Each reads its own error after the ones inside it are done.
+fn three_levels() nothrow -> Int {
+	var s = 0;
+	try { s = s + fa(1); } catch A(e) {
+		try { s = s + fa(20); } catch A(f) {
+			try { throw A(n = 300, tag = "third_payload_long_enough_to_be_heap" + "x"); } catch A(g) {
+				try { throw B(n = 4000); } catch B(h) { s = s + h.n; } catch { s = 50; }
+				console.println(f"  {g.tag}");
+				s = s + g.n;
+			} catch { s = 50; }
+			console.println(f"  {f.tag}");
+			s = s + f.n;
+		} catch { s = 50; }
+		console.println(f"  {e.tag}");
+		s = s + e.n;
+	} catch { s = 99; }
+	return s;
+}
+
+fn expression_form() nothrow -> Int {
+	return try fa(7) catch A(e) {
+		val inner = try fb(1) catch B(g) { g.n } catch { 50 };
+		console.println(f"  {e.tag}");
+		e.n + inner
+	} catch { 99 };
+}
+
+pub fn main() nothrow -> Int {
+	console.println(f"typed_explicit {typed_explicit()}");
+	console.println(f"typed_call {typed_call()}");
+	console.println(f"catch_all_explicit {catch_all_explicit()}");
+	console.println(f"catch_all_call {catch_all_call()}");
+	val u = try underscore_explicit() catch A(x) { x.n } catch { 77 };
+	console.println(f"underscore_explicit {u}");
+	console.println(f"underscore_read {underscore_read()}");
+	val n = try no_binder_call() catch A(x) { x.n } catch { 77 };
+	console.println(f"no_binder_call {n}");
+	console.println(f"three_levels {three_levels()}");
+	console.println(f"expression_form {expression_form()}");
+	return 0;
+}

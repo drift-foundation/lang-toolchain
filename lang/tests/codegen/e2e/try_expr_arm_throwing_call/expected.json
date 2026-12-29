@@ -1,0 +1,6 @@
+{
+  "description": "A call or a new `throw` in an expression-form catch arm: the caught error ends with the arm, before the new error reaches an outer `try` of the same function, the caller, or a `try` inside the arm.  No allocation is left.",
+  "exit_code": 0,
+  "stdout": "outer 10 20 30 40 50\nin the block 10 20 5\nleaves 1 2 3\ninner 44\nloop 111\n",
+  "alloc_track_leak": true
+}

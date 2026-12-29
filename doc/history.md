@@ -882,6 +882,49 @@ an outer binding has the binder's name.  List the capture (`captures(move e)`,
   `<name>__b<id>`), and a `match` binder `__match_binder_.<N>_<source>`.
 - No runtime boundary changed, so `DRIFT_RT_ABI_VERSION` stays 23.
 
+### The error that a `catch` arm caught is released once, however control leaves the arm
+
+**LANGUAGE_BUG: a caught error was dropped while the arm still used it, or never.**
+Lowering released it where the arm fell through and at every `throw` written in the
+arm, and nowhere else.
+
+- **A `throw` inside the arm that an inner `try` of the arm catches** released the
+  arm's own error although the arm went on.  Afterwards the binder read an empty
+  error (`e.n` 0, `e.tag` empty), and `rethrow` sent one on, which crashed where its
+  fields were read (SIGSEGV).  Example:
+  `catch A(e) { try { throw B(n = 1); } catch B(g) { .. }  use(e.n); }`.
+- **One leaked error each time** for: `break` or `continue` out of an arm with a
+  binder; a call in the arm that throws to an outer `try` of the same function, in
+  both `try` forms; and `rethrow`, `throw e` or `move e` on one of two paths of an
+  arm that does not simply fall through on the other.  Which of these leaked depended
+  on the binder: `catch A(e)`, `catch e` and `catch _` differed from `catch { .. }`.
+
+**Fix.**  A caught error now has one owner slot, in a scope of the arm's own, in both
+`try` forms and for every kind of binder.  Every way out of the arm ends that scope,
+as it does for a local: fall-through, `return`, `break`, `continue`, and an error that
+leaves the arm.  A throw that is caught inside the arm does not leave it.  If the
+program empties the slot on some paths only (`rethrow`, `throw e`, `move e`,
+`core.drop_value(move e)`, `(move e);`), a drop flag decides at the end of the arm.
+Lowering records such slots in `MirFunc.owner_slots`; `drop_flags` and
+`cleanup_authoring` ask that set and not the slot's name, so a binder called `__e` is
+treated like any other.  An owner slot that would leak because nothing decides about
+it stops the compile with an internal error.  The inline cleanup at the end of an arm
+and the separate cleanup at a `throw` are deleted.
+
+On `return` and on propagation the caught error is now released with the arm, before
+the locals around it.  No program can see that: releasing an error runs no user code.
+
+Pinned by `lang/tests/driver/test_catch_arm_owner_scope.py` with the e2e cases
+`catch_arm_inner_try_keeps_error`, `catch_arm_inner_try_then_rethrow`,
+`catch_arm_exits_release_error`, `catch_arm_rethrow_caught_inside`,
+`catch_binder_conditional_discard`, `try_expr_arm_throwing_call`,
+`try_expr_arm_result_moves_binder` and `try_expr_arm_result_temporary` (all with the
+allocation-tracking runtime), by `lang/tests/stage2/test_catch_arm_owner_slots.py`,
+and under valgrind by `lang/tests/memcheck/test_catch_arm_error_lifetime.py`.
+
+**Migration.**  None: no source, package or runtime boundary changes.
+`DRIFT_RT_ABI_VERSION` stays 23.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

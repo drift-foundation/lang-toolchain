@@ -1,0 +1,6 @@
+{
+  "description": "A temporary of a catch arm's value expression belongs to the statement around the `try` and may be borrowed by the value; a local of the arm ends with the arm.  No allocation is left.",
+  "exit_code": 0,
+  "stdout": "  use\n  drop tmp_payload_long_enough_to_be_heap\na_number 34\n  use\na_number, no throw -1\n  use\n  drop tmp_payload_long_enough_to_be_heap\na_number_typed 35\n  use\n  drop tmp_payload_long_enough_to_be_heap\na_borrow 34\n  use\na_borrow, no throw 5\n  use\n  drop tmp_payload_long_enough_to_be_heap\na_borrow_named 34\n  drop local_payload_long_enough_to_be_heap\n  use\n  drop tmp_payload_long_enough_to_be_heap\n  after block\nin_a_block 70\n",
+  "alloc_track_leak": true
+}

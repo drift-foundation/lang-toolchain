@@ -1,0 +1,6 @@
+{
+  "description": "The caught error is thrown away with `core.drop_value(move e)` or `(move e);`, always and on one of two paths, before the arm falls through, returns, continues or calls something that throws; statement and expression form.  Both branches; no allocation is left.",
+  "exit_code": 0,
+  "stdout": "always 2 2\nsome_call 2 2\nsome_statement 2 2\nsome_call_typed 9 9\nsome_statement_typed 9 9\nsome_call_dunder 2 2\nsome_statement_dunder 2 2\nthen_return 3 3\nthen_call_out 4 4\nthen_call_leaves 5 5\nin_loop 3\nexpression_call 2 2\nexpression_statement_dunder 2 2\n  block\n  drop inner\n  end of arm\n  drop outer\n  after\nafter_the_if true 1\n  block\n  drop inner\n  end of arm\n  drop outer\n  after\nafter_the_if false 1\n",
+  "alloc_track_leak": true
+}

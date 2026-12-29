@@ -1,0 +1,69 @@
+// Every way out of a catch arm releases the caught error once: `break`, `continue`, `return`, a new error on its way to an
+// outer `try` of the same function, `rethrow` and `move e` on one of two paths.  Each of these used to leak one error for
+// some kind of binder, because the arm released it only where it fell through.
+module main;
+import std.core as core;
+import std.console as console;
+
+pub error A { n: Int, tag: String }
+pub error B { n: Int }
+pub struct D { pub name: String }
+implement core.Destructible for D {
+	pub fn destroy(var self: D) nothrow -> Void { console.println(f"  drop {self.name}"); return; }
+}
+
+fn fa(n: Int) -> Int { if n >= 0 { throw A(n = n, tag = "tag_payload_long_enough_to_be_heap" + "x"); } return n; }
+fn fb(n: Int) -> Int { if n >= 0 { throw B(n = n); } return n; }
+
+fn break_typed(k: Int) nothrow -> Int { var i = 0; var s = 0; while i < k { i = i + 1; try { s = s + fa(i); } catch A(e) { s = s + e.n; if i == 3 { break; } continue; } catch { s = 99; } } return s; }
+fn break_named(k: Int) nothrow -> Int { var i = 0; while i < k { i = i + 1; try { val x = fa(i); } catch e { break; } } return i; }
+fn break_underscore(k: Int) nothrow -> Int { var i = 0; while i < k { i = i + 1; try { val x = fa(i); } catch _ { break; } } return i; }
+fn break_none(k: Int) nothrow -> Int { var i = 0; while i < k { i = i + 1; try { val x = fa(i); } catch { if i == 2 { break; } } } return i; }
+
+// The loop is inside the arm: `break` does not leave the arm, and the binder is read after it.
+fn break_inside(n: Int) nothrow -> Int { var s = 0; try { s = fa(n); } catch A(e) { while true { s = s + 1; if s == 3 { break; } } s = s + e.n; } catch { s = 99; } return s; }
+
+fn return_typed(n: Int) nothrow -> Int { try { return fa(n); } catch A(e) { return e.n + 1; } catch { return 99; } }
+fn return_underscore(n: Int) nothrow -> Int { try { return fa(n); } catch _ { return 2; } }
+
+fn call_typed() nothrow -> Int { var s = 0; try { try { s = s + fa(1); } catch A(e) { s = s + fb(e.n); } catch { s = 98; } } catch B(g) { s = s + 10 * g.n; } catch { s = 99; } return s; }
+fn call_underscore() nothrow -> Int { var s = 0; try { try { s = s + fa(1); } catch _ { s = s + fb(1); } } catch _ { s = s + 10; } return s; }
+fn call_none() nothrow -> Int { var s = 0; try { try { s = s + fa(1); } catch { s = s + fb(1); } } catch { s = s + 10; } return s; }
+fn throw_typed() nothrow -> Int { var s = 0; try { try { s = s + fa(1); } catch A(e) { throw B(n = e.n + 1); } catch { s = 98; } } catch B(g) { s = s + 10 * g.n; } catch { s = 99; } return s; }
+
+fn rethrow_typed(i: Int) -> Int { try { return fa(i); } catch A(e) { if e.n > 1 { rethrow; } return 1; } }
+fn rethrow_underscore(i: Int) -> Int { try { return fa(i); } catch _ { if i > 1 { rethrow; } return 1; } }
+
+fn move_out(n: Int, k: Bool) nothrow -> core.Result<Int, Error> { try { val q = fa(n); return core.Result<Int, Error>::Ok(q); } catch e { if k { return core.Result<Int, Error>::Err(move e); } return core.Result<Int, Error>::Ok(3); } }
+fn move_out_code(k: Bool) nothrow -> Int { return match move_out(1, k) { Ok(v) => { v }, Err(e) => { 10 } }; }
+
+// With other values in the arm, the function and the lambda around it.
+fn with_values(k: Bool) nothrow -> Int {
+	val outer = D(name = "outer");
+	var s = 0;
+	while s < 1 {
+		s = s + 1;
+		val round = D(name = "round");
+		try { s = s + fa(7); } catch A(e) { val arm = D(name = "arm"); if k { break; } s = s + e.n; console.println("  end of arm"); } catch { s = 99; }
+		console.println("  end of round");
+	}
+	return s;
+}
+fn in_a_lambda() nothrow -> Int { return (|n: Int| nothrow -> Int => { var i = 0; while i < n { i = i + 1; try { i = i + fa(i); } catch A(e) { if e.n == 2 { break; } } catch { return 99; } } return i; })(4); }
+
+pub fn main() nothrow -> Int {
+	console.println(f"break {break_typed(5)} {break_named(5)} {break_underscore(5)} {break_none(5)} {break_inside(4)}");
+	console.println(f"return {return_typed(4)} {return_underscore(4)}");
+	console.println(f"call {call_typed()} {call_underscore()} {call_none()}");
+	console.println(f"throw {throw_typed()}");
+	val a = try rethrow_typed(3) catch A(x) { x.n } catch { 99 };
+	val b = try rethrow_typed(1) catch { 99 };
+	val c = try rethrow_underscore(3) catch A(x) { x.n } catch { 99 };
+	val d = try rethrow_underscore(1) catch { 99 };
+	console.println(f"rethrow {a} {b} {c} {d}");
+	console.println(f"move {move_out_code(true)} {move_out_code(false)}");
+	console.println(f"with_values {with_values(true)}");
+	console.println(f"with_values {with_values(false)}");
+	console.println(f"in_a_lambda {in_a_lambda()}");
+	return 0;
+}

@@ -1,0 +1,6 @@
+{
+  "description": "`rethrow` on one of two paths, caught by a `try` inside the same catch arm, which then goes on, falls through, continues a loop or throws again; and `rethrow` out of the arm on one path.  Every kind of binder, also one called `__e`.  Both branches; no allocation is left.",
+  "exit_code": 0,
+  "stdout": "typed 111 101\ntyped_dunder 111 101\ncatch_all 111 101\ncatch_all_dunder 111 101\nunderscore 111 101\nno_binder 111 101\nloops 316 328\n  inner\nthen_throw 5 5\n  inner\nthen_call 6 6\nout_typed 3 1\nout_typed_dunder 3 1\nout_catch_all_dunder 3 1\nout_underscore 3 1\nout_no_binder 3 1\n  caught inside\n  block\n  drop inner\n  end of arm\n  drop outer\n  after\nafter_the_if true 1\n  block\n  drop inner\n  end of arm\n  drop outer\n  after\nafter_the_if false 1\n",
+  "alloc_track_leak": true
+}

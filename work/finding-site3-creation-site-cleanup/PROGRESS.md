@@ -1,10 +1,193 @@
 # Progress: creation-site cleanup for the site-3-only locals
 
-Implementer-owned. State on 2026-12-28: **slice 1 (slot identity) merged onto main 0.41.0, awaiting review**. The design was accepted with
-the owner's decisions of 2026-12-25 (`DECISIONS.md`). Slices 2-5 are not started.
+Implementer-owned. State on 2026-12-28: **slice 2 (catch-arm owner scope) implemented as 0.40.0, awaiting review**. Slice 1 is on
+main (`edbb04ab`). The design was accepted with the owner's decisions of 2026-12-25 (`DECISIONS.md`). Slices 3-5 are not started.
 
-The first part of this file is the merge of slice 1 onto main, then the log of slice 1 on its old base. The design log follows unchanged under "Design phase"; its source commit is `7e5ac403`
-(driftc 0.39.0, ABI 23), and "prototype" there is the scratch patch it describes.
+Order of this file: slice 2; the merge of slice 1 onto main; the log of slice 1 on its old base; the design log, unchanged, under "Design
+phase". The design's source commit is `7e5ac403` (driftc 0.39.0, ABI 23), and "prototype" there is the scratch patch it describes.
+
+## Slice 2: catch-arm owner scope (0.40.0, ABI 23)
+
+Source commit `edbb04ab`; "base" in this section is that commit, exported to scratch with `git archive`. `F` is
+`lang/driftc/stage2/hir_to_mir.py`. Counts, times and logs of the runs are in the Job handoff.
+
+### Version: 0.40.0, as the Job and `DECISIONS.md` Q4 require
+
+`lang/versions.py` says 0.40.0 and ABI 23, and the note is the last section of the 0.40.0 entry of `doc/history.md`. The source commit had 0.41.0. The first two
+revisions kept that, with the reasons below. The second review found that keeping it needs an explicit amendment by the owner; there is none, so the written
+requirement holds. No runtime signature, layout or calling convention changed.
+
+**For the owner to know before integration.** This takes the version of the tree back, and other text still says 0.41.0:
+
+- `99e7b280` set 0.41.0 and opened its entry; 29 commits followed it, 22 of them with a change to `doc/history.md`. That entry is still the first in the file,
+  with its heading unchanged (AGENTS.md: only the owner edits release headings).
+- Slice 1 (`edbb04ab`), on which this slice builds, has its section there, with "rebuild every package with 0.41.0". Two test files say "0.41.0" in a comment.
+- If 0.41.0 is the right line after all, only the version line and the place of the section have to go back.
+
+### What changed
+
+| `DESIGN.md` 2.2, 3.2, section 5 row 2 | done in |
+|---|---|
+| one owner slot per caught error, in an owner-only scope of the arm; both `try` forms; `catch A(e)`, `catch e`, `catch _`, `catch` | `F` `_open_catch_arm`, `_close_catch_arm`; `_visit_stmt_HTry` and `_visit_expr_HTryExpr` call them |
+| an owner-only scope takes no other local | `F` `_push_scope(owner_only=True)`, `_registering_scope`, used by `_register_drop_local` and `_hand_over_result_temps` |
+| `MirFunc.owner_slots` | `stage2/mir_nodes.py` |
+| drop flag by role, every `MoveOut` of a member counts | `stage2/drop_flags.py` (`is_owner_slot`, `_has_moveout`). The rule for other locals is unchanged |
+| the assertion of 3.2 | `stage2/cleanup_authoring.py`; the driver reports it as `internal: cleanup authoring contract failure (...)`, as it does for its neighbor passes, and not as a traceback |
+| deleted: inline cleanup of both forms, the single-candidate throw hook, the `__discard*` branch of `_canonical_local`, one comment about them | `F` |
+
+Refactor triggers (AGENTS.md): this slice is part of the fired entry "Creation-site lifetime registration for all site-3-only owned
+locals". Scanned again: no other entry matches. The entry's text (classes 1 and 2) is not edited: `doc/refactor_triggers.md` is outside this
+Job's paths, and the design closes the entry in slice 5.
+
+### Claims of the design checked against this tree
+
+| claim | result |
+|---|---|
+| R1-R8 on the base | **Confirmed**, with one difference: R7 leaks three envelopes, not two (net 14 against 10). The conditional `rethrow` out of `catch _` leaks as well now. **Inferred:** since slice 1 the slot is named from the checker's binding of `_` and not `__discard*`, so it gets a flag, and the sweep leaves flagged locals to a hook that did not exist |
+| R22-R24, R37, R46, R47, R49, R64-R67 have no defect on the base | **Confirmed** as printed in `REPROS.md`. **Widened:** followed by a call that throws to an outer `try` of the same function, the same shapes leak on the base on the path that keeps the error (as R4). That is why two fixtures made mostly of these programs fail there |
+| R43 | runs since slice 1 |
+| `catch _` needs no name in the program, so its slot is an invented one (2.2) | **Changed.** `_` is an ordinary binder to the checker: it has a binding id. Lowering names its slot from that id, like any binder's; a program can read and move `_` in the arm (**Observed** on the base and now: `catch A(_) { .. _.n .. }`, `move _`), and with an invented slot it would meet an empty one. Pinned in `catch_arm_inner_try_keeps_error` |
+| the invented slot is called `__caught_err*` (2.2) | **Changed** to `__try_err_caught*`. See "Names" |
+| `drop_flags` skips every `__` name but `__match_binder_*`, so an invented slot or `__e` gets no flag (2.2) | **No longer true.** Since 0.41.0 ("A temporary made in one branch of an expression only is destroyed") an internal name is admitted if a hook sees it path-dependent. So the slots of R22-R24 and R37 would have a flag without the role. The role is still needed: for a discard of a binder with an ordinary name (R64, R65), for criteria 2a and 2c, and for the assertion |
+| an arm's value is lowered outside the arm's block (2.2, "Expression form order") | **No longer true.** Since 0.41.0 the value belongs to the block (`_lower_value_block`) and is stored before the block's scope ends; its temporaries go to the scope around. That scope is now the arm's owner-only scope, so the hand-over passes it by (`_registering_scope(below=1)`). Pinned by `try_expr_arm_result_temporary`, whose output is the same on the base |
+| no slot can reach the assertion | Holds for every program tried here (tests, the fixtures below, the probe's corpus) |
+| the pair `MoveOut` + `DropValue` of an owner slot can only come from the program (2.2) | **Confirmed**: the inline arm cleanup is gone; the other places name `__match_scrut_tmp*` and `__assign_old_*` |
+
+**Names.** `__try_err_caught*` instead of the design's `__caught_err*`. The name has no meaning to any pass: flag and assertion ask
+`owner_slots`. The reason is an existing test: `stage2/test_creation_site_owner_slots.py` (slice 1) finds a binder's slot as "a local, not called
+`__try_err*`, that a caught error is stored in", and expects one. With the design's name nine of its cases also counted the invented slot of the
+`catch { .. }` arm next to it. No test edit is approved for this slice (Q3), and `driver/test_hidden_lambda_local_types.py` already treats
+`__try_err*` as the family of the compiler's own error slots, so the invented slot has a name of that family. If the owner prefers the
+design's name, that helper needs an edit.
+
+### Regression first
+
+The new tests on the base (new files copied in, nothing else changed):
+
+| test file | base | what fails there |
+|---|---|---|
+| `driver/test_catch_arm_owner_scope.py` (8 fixtures) | 6 failed, 2 passed | `catch_arm_inner_try_keeps_error`, `catch_arm_inner_try_then_rethrow`: SIGSEGV. `catch_arm_exits_release_error`, `catch_arm_rethrow_caught_inside`, `catch_binder_conditional_discard`, `try_expr_arm_throwing_call`: allocations left (40, 12, 4 and 24 blocks; one caught error is 4). The two that pass pin today's behavior, as the design has it: `try_expr_arm_result_moves_binder`, `try_expr_arm_result_temporary` |
+| `memcheck/test_catch_arm_error_lifetime.py` | 26 failed, 191 passed | `break` and `continue` with a binder; `rethrow` after an inner throw (all binders); a throwing call under an outer `try` (both forms); `rethrow`, `throw e`, `move e` on one path and `return` on the other; the ASAN case |
+| `stage2/test_catch_arm_owner_slots.py` | all but one fail | no `owner_slots`; the hand-built pins |
+
+The rows of the table that pass on the base are the ones without a defect; the design asks for the whole table. The rows added after the first review
+(unconditional discards, the binder as the arm's value) are of that kind.
+
+### Pins
+
+- 3.1, 3.2 and 4.3 for binders: `stage2/test_catch_arm_owner_slots.py`. It lowers 109 small functions through the driver pipeline (14 shapes for
+  every kind of binder, 13 more for named ones, among them `catch __e`), and follows **every path** of the MIR after cleanup authoring with the drop
+  flags evaluated: an owner slot is never emptied twice, never overwritten while it holds an error, and holds none at a `Return`. That covers
+  both branches of R22, R23, R37 and R64-R67. Next to it: the arm-end hook lists the slot alone; a throw caught inside the arm has no hook with
+  the arm's slot, one that leaves the arm has it after the store of the new error; one flag-guarded drop after the statements that follow the
+  `if`, or one drop on the edge if nothing follows; no second drop after an unconditional discard, for
+  `core.drop_value(move e)` and `(move e);`, in both `try` forms; a binder that is the arm's value (`catch e { move e }`) goes from the slot into the
+  result before the arm's hook and is dropped nowhere; a binder and the parameter or local it
+  shadows end in their own scopes; no site-3 drop in any of them; hooks are built in two places only; the assertion, on hand-built MIR and as a
+  diagnostic of the driver; the flag by role.
+- 4.2: `memcheck/test_catch_arm_error_lifetime.py`, one program with 216 cases, and one ASAN case for R2. A caught error captured by an
+  immediate lambda (6.1) is a row.
+- The negative case for a `break` in an expression-form arm (4.2) belongs to `findings/finding-tryexpr-nested-control-flow` and is not here.
+
+### Site-3 probe
+
+Done again after the first review: the first run left out fixtures whose program exits with 1 on purpose (`void_throw` among them), did not have the
+controls R34, R35 and R72, covered six more names on the candidate than on the base, and this file said wrongly what the six were.
+
+The probe of `DESIGN.md` 1.3 (a wrapper around `build_destructible_plan`, stopped after the plan slot), with the same inputs on both trees: all 342
+fixtures with a `catch` in their own code but the 15 whose `expected.json` declares diagnostics (they must not compile), and 20 programs of
+`REPROS.md`. Single-file fixtures are compiled in groups, each under a module name of its own; every compile has the library's functions too. All 327 fixtures
+and 20 programs reach the plan slot on both trees. **Observed:**
+
+| site-3 drops | base | candidate |
+|---|---|---|
+| class 1 and 2, the caught error | 112: 58 in `std.concurrent`, 41 user binders, 13 `catch _` | **0** |
+| class 3, a capture | 4 | 4, the same: `z` in four immediate lambdas of slice 1's fixtures (slice 3) |
+| owned parameter of an empty lambda body: R34, R35 | 1 each | 1 each (slice 3) |
+| ordinary local discarded on some paths: R72 | 1 | 1 (`finding-conditional-discard-no-flag`) |
+
+The controls show that the probe sees what is left. Not probed: the 15 rejected fixtures, which the records name, and the fixtures without a
+`catch` of their own, where only a library function could be of class 1 or 2.
+
+### Ownership corpus
+
+A sample; it does not establish 4.6 for the whole universe. That is the owner's `just ownership-corpus-verify` (lane rule). The Job handoff has the
+counters of every fixture of the sample on both trees (`corpus-counters.json`).
+
+`tools/drift_corpus_audit.py --only` over 43 fixtures on both trees: every 40th name of the reviewed baseline's 969 (25), eleven chosen for their `catch`
+shapes (one of them is among the 25), and the eight new ones. All compile on both. **Observed:**
+
+- 34 of the 35 old fixtures: `events`, `c3_moveout_owned` and `site_class:moveout_expansion` rise together and nothing else moves. By 7 in 15 of them, also in
+  programs without any `try`: that is the library. By 8, 9 or 10 in the others, which have arms of their own. `algo_binary_search_basic` has 8 as 4.6
+  says; `closures_share_capture_arc_generic` has 7, where 4.6 has 10 for all slices together, 3 of them for the capture.
+- **One rule of 4.6 is too narrow:** `catch_binder_visible_in_arm` moves its binder always (`val moved = move e;`). The deleted inline cleanup emptied
+  the empty slot once more; that `MoveOut` is gone, so `c3_moveout_zero_safe` falls by 1, `c3_moveout_owned` rises by 8, and `events` and
+  `site_class:moveout_expansion` by 7. The three counters do not rise by the same amount in a fixture whose arm always gives its error away.
+- The new fixtures: `c3_moveout_flag_guarded` rises in three (rethrow, discard and move on one path), as 4.6 allows; `c3_moveout_zero_safe` falls in three, as above.
+- **Hard gates:** all zero on the candidate. On the base `c3_moveout_not_owned` is 29, all in five of the new fixtures. **Inferred:** the inline
+  cleanup and the throw hook emptied a slot that `rethrow`, a move or an earlier throw had emptied. The 35 old fixtures have zero on both.
+
+### Test edits (`DECISIONS.md` Q3)
+
+None. Three new test files and eight new e2e fixtures; no existing test or fixture was changed.
+
+### Cost
+
+Each arm now ends in a cleanup hook, and `cleanup_authoring` rebuilds the ledger of the function after every hook it changes. **Observed** on
+one `main` with 60 expression-form `try` of three arms each: 49 s on the base, 60 s now, of which about 27 s are the standard library. One
+measurement; smaller functions were not timed. The rebuild per hook is older than this slice.
+
+### Not changed
+
+- `findings/finding-typed-catch-view-scope`: its scope exists now (`_open_catch_arm`). The view is still registered where it is first used.
+- `findings/finding-rethrow-consumes-caught-error`: a second `rethrow` after one that was caught inside the arm still sends an empty error on
+  (SIGSEGV where it is read), and a read of the binder still gives 0. **Observed** the same on both trees.
+- `findings/finding-tryexpr-nested-control-flow`: the checker still accepts a nested `break`, `return` or `rethrow` in an expression-form arm. Those
+  programs leaked one error (**Observed** on the base, net 6) and do not any more (net 2): the arm's scope covers these exits too.
+- `findings/finding-conditional-discard-no-flag`: the rule for ordinary locals is as it was.
+
+### Verification
+
+The gate with the three new test files as arguments, once on the base (new files copied in) and once on the final candidate, each in a copy under
+`$TMPDIR`. The memcheck file is a new test file of this Job, and the acceptance asks for its result before and after, so it is run by name; the memcheck and ASAN
+**lanes** were not run.
+
+The first attempt also ran unchanged existing files (try/catch lowering, cleanup authoring, drop flags, site 3, catch binders). That is outside the Job's
+verification scope, was not repeated, and is no evidence for this candidate. It did find the name clash described under "Names".
+
+### After the first review
+
+| finding | answer |
+|---|---|
+| release target | kept in that revision; changed to 0.40.0 after the second review, see "Version" |
+| probe and corpus evidence | both done again with the same inputs on both trees; the records are in the handoff; the two sections above are rewritten. Two statements were wrong: what the six extra fixtures were, and that the library accounts for 8 (it is 7) |
+| missing cases | unconditional discards, both spellings, now also in expression form and with `__e` (memcheck file), and for both spellings and forms in the stage-2 pin; a binder that is the arm's value itself, in the stage-2 file, the memcheck file and `try_expr_arm_result_moves_binder`. Source can express that case: the attempt has the type `Error` and throws from its argument (`try made(fa(n)) catch e { move e }`). What cannot be written is an attempt that is itself a throwing function returning `Error`: code generation does not support that result type (older, not part of this) |
+
+No compiler source changed in that revision, and only the version line in the next.
+
+### Not run, for the owner
+
+No full suite, no memcheck, valgrind, ASAN or UBSAN lane, no ownership-corpus run over the whole universe. From `DESIGN.md` 4.5:
+
+```
+just test-memcheck
+DRIFT_ASAN=1 just test                               # or the ASAN half of run-all-tests.sh
+just ownership-matrix-asan && just ownership-matrix-memcheck
+just ownership-corpus-verify                         # eight new fixtures appear as new names; then promote after review
+```
+
+The new file and the eight fixtures alone:
+
+```
+PYTHONPATH=. ./.venv/bin/python3 -m pytest -v lang/tests/memcheck/test_catch_arm_error_lifetime.py
+C="catch_arm_inner_try_keeps_error catch_arm_inner_try_then_rethrow catch_arm_exits_release_error catch_arm_rethrow_caught_inside catch_binder_conditional_discard try_expr_arm_throwing_call try_expr_arm_result_moves_binder try_expr_arm_result_temporary"
+DRIFT_ASAN=1 DRIFT_UBSAN=1 PYTHONPATH=. ./.venv/bin/python3 lang/tests/codegen/e2e/runner.py --summarize $C
+DRIFT_MEMCHECK=1 PYTHONPATH=. ./.venv/bin/python3 lang/tests/codegen/e2e/runner.py --summarize $C
+```
+
+### Next
+
+Review of slice 2. Then slice 3 (`work/finding-edge-drop-before-scope-end` is closed), which adds the captures to `owner_slots`.
 
 ## Slice 1 on main (0.41.0, ABI 23)
 

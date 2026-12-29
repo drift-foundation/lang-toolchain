@@ -1,0 +1,110 @@
+// `rethrow` on one of two paths, caught by a `try` inside the same arm; the arm then goes on.  Where the arm ends, its
+// caught error is there on one path and gone on the other: the inner arm releases it on the first, the outer one on the
+// second, once each.  With every kind of binder, also one that is called `__e`.
+module main;
+import std.core as core;
+import std.console as console;
+
+pub error A { n: Int, tag: String }
+pub error B { n: Int }
+pub struct D { pub name: String }
+implement core.Destructible for D {
+	pub fn destroy(var self: D) nothrow -> Void { console.println(f"  drop {self.name}"); return; }
+}
+
+fn fa(n: Int) -> Int { if n >= 0 { throw A(n = n, tag = "tag_payload_long_enough_to_be_heap" + "x"); } return n; }
+fn fb(n: Int) -> Int { if n >= 0 { throw B(n = n); } return n; }
+
+fn typed(k: Bool) nothrow -> Int { var s = 1; try { val q = fa(1); } catch A(e) { try { if k { rethrow; } } catch A(g) { s = s + 10 * g.n; } catch { s = 0; } s = s + 100; } catch { s = 0; } return s; }
+fn typed_dunder(k: Bool) nothrow -> Int { var s = 1; try { val q = fa(1); } catch A(__e) { try { if k { rethrow; } } catch A(g) { s = s + 10 * g.n; } catch { s = 0; } s = s + 100; } catch { s = 0; } return s; }
+fn catch_all(k: Bool) nothrow -> Int { var s = 1; try { val q = fa(1); } catch e { try { if k { rethrow; } } catch { s = s + 10; } s = s + 100; } return s; }
+fn catch_all_dunder(k: Bool) nothrow -> Int { var s = 1; try { val q = fa(1); } catch __e { try { if k { rethrow; } } catch { s = s + 10; } s = s + 100; } return s; }
+fn underscore(k: Bool) nothrow -> Int { var s = 1; try { val q = fa(1); } catch _ { try { if k { rethrow; } } catch { s = s + 10; } s = s + 100; } return s; }
+fn no_binder(k: Bool) nothrow -> Int { var s = 1; try { val q = fa(1); } catch { try { if k { rethrow; } } catch { s = s + 10; } s = s + 100; } return s; }
+
+// In a loop: each round has a new error in the same slot.
+fn loop_continue() nothrow -> Int {
+	var s = 0;
+	var i = 0;
+	while i < 4 {
+		i = i + 1;
+		try { val q = fa(7); } catch {
+			try { if i % 2 == 0 { rethrow; } s = s + 1; } catch A(g) { s = s + g.n; } catch { s = 0; }
+			if i == 3 { continue; }
+			s = s + 100;
+		}
+	}
+	return s;
+}
+fn loop_continue_dunder() nothrow -> Int {
+	var s = 0;
+	var i = 0;
+	while i < 4 {
+		i = i + 1;
+		try { val q = fa(7); } catch A(__e) {
+			try { if i % 2 == 0 { rethrow; } s = s + __e.n; } catch A(g) { s = s + g.n; } catch { s = 0; }
+			if i == 3 { continue; }
+			s = s + 100;
+		} catch { s = 0; }
+	}
+	return s;
+}
+
+// A new throw after it, out of the arm.
+fn then_throw(k: Bool) -> Int { try { val q = fa(1); } catch _ { try { if k { rethrow; } } catch { console.println("  inner"); } throw B(n = 5); } return 0; }
+fn then_call(k: Bool) nothrow -> Int { var s = 0; try { try { val q = fa(1); } catch __e { try { if k { rethrow; } } catch { console.println("  inner"); } s = s + fb(6); } } catch B(g) { s = s + g.n; } catch { s = 99; } return s; }
+
+// `rethrow` out of the arm on one path.
+fn out_typed(i: Int) -> Int { try { return fa(i); } catch A(e) { if e.n > 1 { rethrow; } return 1; } }
+fn out_typed_dunder(i: Int) -> Int { try { return fa(i); } catch A(__e) { if __e.n > 1 { rethrow; } return 1; } }
+fn out_catch_all_dunder(i: Int) -> Int { try { return fa(i); } catch __e { if i > 1 { rethrow; } return 1; } }
+fn out_underscore(i: Int) -> Int { try { return fa(i); } catch _ { if i > 1 { rethrow; } return 1; } }
+fn out_no_binder(i: Int) -> Int { try { return fa(i); } catch { if i > 1 { rethrow; } return 1; } }
+
+// Statements after the `if` in the arm, with a value of their own.
+fn after_the_if(k: Bool) nothrow -> Int {
+	var s = 0;
+	try { val q = fa(1); } catch e {
+		val outer = D(name = "outer");
+		try { if k { rethrow; } } catch { console.println("  caught inside"); }
+		{ val inner = D(name = "inner"); console.println("  block"); }
+		console.println("  end of arm");
+		s = 1;
+	}
+	console.println("  after");
+	return s;
+}
+
+fn both(name: String, a: Int, b: Int) nothrow -> Void { console.println(f"{name} {a} {b}"); return; }
+
+pub fn main() nothrow -> Int {
+	both("typed", typed(true), typed(false));
+	both("typed_dunder", typed_dunder(true), typed_dunder(false));
+	both("catch_all", catch_all(true), catch_all(false));
+	both("catch_all_dunder", catch_all_dunder(true), catch_all_dunder(false));
+	both("underscore", underscore(true), underscore(false));
+	both("no_binder", no_binder(true), no_binder(false));
+	both("loops", loop_continue(), loop_continue_dunder());
+	val a = try then_throw(true) catch B(x) { x.n } catch { 99 };
+	val b = try then_throw(false) catch B(x) { x.n } catch { 99 };
+	both("then_throw", a, b);
+	both("then_call", then_call(true), then_call(false));
+	val c = try out_typed(3) catch A(x) { x.n } catch { 99 };
+	val d = try out_typed(1) catch { 99 };
+	both("out_typed", c, d);
+	val e = try out_typed_dunder(3) catch A(x) { x.n } catch { 99 };
+	val f = try out_typed_dunder(1) catch { 99 };
+	both("out_typed_dunder", e, f);
+	val g = try out_catch_all_dunder(3) catch A(x) { x.n } catch { 99 };
+	val h = try out_catch_all_dunder(1) catch { 99 };
+	both("out_catch_all_dunder", g, h);
+	val i = try out_underscore(3) catch A(x) { x.n } catch { 99 };
+	val j = try out_underscore(1) catch { 99 };
+	both("out_underscore", i, j);
+	val k = try out_no_binder(3) catch A(x) { x.n } catch { 99 };
+	val l = try out_no_binder(1) catch { 99 };
+	both("out_no_binder", k, l);
+	console.println(f"after_the_if true {after_the_if(true)}");
+	console.println(f"after_the_if false {after_the_if(false)}");
+	return 0;
+}

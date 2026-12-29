@@ -1,0 +1,55 @@
+// The value of an expression-form catch arm is the caught error itself, holds it, or comes from it.  It is taken out before the arm
+// ends, so the arm releases nothing that the value still needs, and releases the error if it was not moved.
+module main;
+import std.core as core;
+import std.console as console;
+
+pub error A { n: Int, tag: String }
+pub error B { n: Int }
+pub struct Held { pub error_value: Error }
+
+fn fa(n: Int) -> Int { if n >= 0 { throw A(n = n, tag = "tag_payload_long_enough_to_be_heap" + "x"); } return n; }
+fn fb(n: Int) -> Int { if n >= 0 { throw B(n = n); } return n; }
+
+fn text(n: Int) -> String { val x = fa(n); return "none"; }
+fn hold(e: Error) nothrow -> Held { return Held(error_value = move e); }
+fn failing(n: Int) -> Held { val x = fa(n); throw B(n = x); }
+fn again(e: Error) -> Int { throw e; }
+fn number(e: Error) nothrow -> Int { return try again(move e) catch A(x) { x.n } catch B(x) { 100 + x.n } catch { 77 }; }
+fn number_or_throw(e: Error) -> Int { val n = number(move e); return fb(n); }
+
+// The attempt has the type `Error` and throws from its argument.
+fn made(n: Int) nothrow -> Error { try { throw B(n = n); } catch e { return move e; } }
+fn itself(n: Int) nothrow -> Int { val r: Error = try made(fa(n)) catch e { move e }; return number(move r); }
+fn itself_dunder(n: Int) nothrow -> Int { val r: Error = try made(fa(n)) catch __e { console.println("  arm"); move __e }; return number(move r); }
+fn itself_typed(n: Int) nothrow -> Int { val r: Error = try made(fa(n)) catch A(e) { move e } catch { made(50) }; return number(move r); }
+fn itself_passed(n: Int) nothrow -> Int { return number(try made(fa(n)) catch e { move e }); }
+
+fn code(h: &Held) nothrow -> String { return h.error_value.encode_compact(); }
+fn the_error(n: Int) nothrow -> String { val held = try failing(n) catch e { hold(move e) }; return code(held); }
+fn the_error_dunder(n: Int) nothrow -> String { val held = try failing(n) catch __e { console.println("  arm"); Held(error_value = move __e) }; return code(held); }
+fn failed(e: Error) nothrow -> core.Result<Int, Error> { return core.Result<Int, Error>::Err(move e); }
+fn done(n: Int) nothrow -> core.Result<Int, Error> { return core.Result<Int, Error>::Ok(n); }
+fn in_a_result(n: Int) nothrow -> Int {
+	val r = try core.Result<Int, Error>::Ok(fa(n)) catch e { core.Result<Int, Error>::Err(move e) };
+	return match r { Ok(v) => { v }, Err(x) => { 1000 } };
+}
+fn on_one_path(n: Int, k: Bool) nothrow -> Int {
+	val r = try core.Result<Int, Error>::Ok(fa(n)) catch e { k ? failed(move e) : done(5) };
+	return match r { Ok(v) => { v }, Err(x) => { 1000 } };
+}
+fn a_field(n: Int) nothrow -> String { return try text(n) catch A(e) { e.tag } catch { "other" }; }
+fn passed_to_a_call(n: Int) nothrow -> Int { return try fa(n) catch e { number(move e) }; }
+fn passed_to_a_throwing_call(n: Int) nothrow -> Int { var s = 0; try { val x = try fa(n) catch e { number_or_throw(move e) }; s = x; } catch B(g) { s = 10 * g.n; } catch { s = 99; } return s; }
+
+pub fn main() nothrow -> Int {
+	console.println(f"itself {itself(3)} {itself(0 - 3)} {itself_dunder(4)} {itself_typed(5)} {itself_passed(6)}");
+	console.println(f"the_error {the_error(3)} {the_error(0 - 3)}");
+	console.println(f"the_error_dunder {the_error_dunder(4)}");
+	console.println(f"in_a_result {in_a_result(1)} {in_a_result(0 - 1)}");
+	console.println(f"on_one_path {on_one_path(1, true)} {on_one_path(1, false)} {on_one_path(0 - 1, true)}");
+	console.println(f"a_field {a_field(1)}");
+	console.println(f"passed_to_a_call {passed_to_a_call(6)}");
+	console.println(f"passed_to_a_throwing_call {passed_to_a_throwing_call(7)}");
+	return 0;
+}

@@ -1,0 +1,48 @@
+// A call in the arm of an expression-form `try` throws.  The error that the arm caught ends with the arm, before the new
+// one reaches its handler: an outer `try` of the same function, the caller, or a `try` inside the arm.
+// With an outer `try` in the same function the caught error used to be left behind (one leaked error per throw).
+module main;
+import std.core as core;
+import std.console as console;
+
+pub error A { n: Int, tag: String }
+pub error B { n: Int }
+
+fn fa(n: Int) -> Int { if n >= 0 { throw A(n = n, tag = "tag_payload_long_enough_to_be_heap" + "x"); } return n; }
+fn fb(n: Int) -> Int { if n >= 0 { throw B(n = n); } return n; }
+
+fn typed_outer(n: Int) nothrow -> Int { var s = 0; try { val x = try fa(n) catch A(e) { fb(e.n) } catch { 1 }; s = s + x; } catch B(g) { s = s + 10 * g.n; } catch { s = 99; } return s; }
+fn catch_all_outer(n: Int) nothrow -> Int { var s = 0; try { val x = try fa(n) catch e { fb(n) }; s = s + x; } catch B(g) { s = s + 10 * g.n; } catch { s = 99; } return s; }
+fn dunder_outer(n: Int) nothrow -> Int { var s = 0; try { val x = try fa(n) catch __e { fb(n) }; s = s + x; } catch B(g) { s = s + 10 * g.n; } catch { s = 99; } return s; }
+fn underscore_outer(n: Int) nothrow -> Int { var s = 0; try { val x = try fa(n) catch _ { fb(n) }; s = s + x; } catch B(g) { s = s + 10 * g.n; } catch { s = 99; } return s; }
+fn none_outer(n: Int) nothrow -> Int { var s = 0; try { val x = try fa(n) catch { fb(n) }; s = s + x; } catch B(g) { s = s + 10 * g.n; } catch { s = 99; } return s; }
+fn statement_in_arm(n: Int) nothrow -> Int { var s = 0; try { val x = try fa(n) catch A(e) { val y = fb(e.n); y + 1 } catch { 1 }; s = s + x; } catch B(g) { s = s + 10 * g.n; } catch { s = 99; } return s; }
+fn new_throw_in_arm(n: Int) nothrow -> Int { var s = 0; try { val x = try fa(n) catch A(e) { if e.n > 0 { throw B(n = e.n); } 5 } catch { 1 }; s = s + x; } catch B(g) { s = s + 10 * g.n; } catch { s = 99; } return s; }
+
+fn typed_leaves(n: Int) -> Int { return try fa(n) catch A(e) { fb(e.n) } catch { 1 }; }
+fn underscore_leaves(n: Int) -> Int { return try fa(n) catch _ { fb(n) }; }
+fn none_leaves(n: Int) -> Int { return try fa(n) catch { fb(n) }; }
+
+fn typed_inner(n: Int) nothrow -> Int { return try fa(n) catch A(e) { val y = try fb(e.n) catch B(g) { 10 * g.n } catch { 50 }; y + e.n } catch { 1 }; }
+
+fn in_loop() nothrow -> Int {
+	var s = 0;
+	var i = 0;
+	while i < 3 {
+		i = i + 1;
+		try { val x = try fa(i) catch A(e) { fb(e.n - 2) } catch { 1 }; s = s + 100 + x; } catch B(g) { s = s + 10 * g.n + 1; } catch { s = 9999; }
+	}
+	return s;
+}
+
+pub fn main() nothrow -> Int {
+	console.println(f"outer {typed_outer(1)} {catch_all_outer(2)} {dunder_outer(3)} {underscore_outer(4)} {none_outer(5)}");
+	console.println(f"in the block {statement_in_arm(1)} {new_throw_in_arm(2)} {new_throw_in_arm(0)}");
+	val a = try typed_leaves(1) catch B(x) { x.n } catch { 99 };
+	val b = try underscore_leaves(2) catch B(x) { x.n } catch { 99 };
+	val c = try none_leaves(3) catch B(x) { x.n } catch { 99 };
+	console.println(f"leaves {a} {b} {c}");
+	console.println(f"inner {typed_inner(4)}");
+	console.println(f"loop {in_loop()}");
+	return 0;
+}

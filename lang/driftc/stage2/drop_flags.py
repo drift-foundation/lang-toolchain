@@ -121,7 +121,12 @@ def insert_drop_flags(
 		# user-assignable, so valid source can conditionally move it and then
 		# overwrite it (`match h { Case(var r) => { if b { sink(move r); } r =
 		# fresh(); ... } }`), which only the full criteria (2c) admit.
-		is_internal = name.startswith("__") and not name.startswith("__match_binder_")
+		#
+		# An OWNER SLOT (`MirFunc.owner_slots`, e.g. the slot of a caught error) is judged by its role and not by its name: it is
+		# registered in the scope that ends its life and the program can move it, so it takes the full criteria too, be it called
+		# `__try_err_caught*`, `e` or `__e`.
+		is_owner_slot = name in func.owner_slots
+		is_internal = name.startswith("__") and not name.startswith("__match_binder_") and not is_owner_slot
 		ty = func.local_types.get(name)
 		if ty is None:
 			continue
@@ -155,7 +160,12 @@ def insert_drop_flags(
 		#       than an immediately-following DropValue).  Without a
 		#       user move, a source local is never PathDependent: its
 		#       declaration dominates every cleanup site of its scope,
-		#       so each of them sees Live.
+		#       so each of them sees Live.  For an owner slot EVERY
+		#       MoveOut counts, also one directly followed by a
+		#       DropValue: before cleanup_authoring that pair is a
+		#       discard written in the program (`core.drop_value(move
+		#       e)`, `(move e);`), never cleanup, which is still a
+		#       CleanupHook here.
 		#
 		#   (2a) FUNCTION-EXIT carrier (the original bucket-6 class).
 		#       The local is potentially live at the pre-terminator
@@ -196,7 +206,7 @@ def insert_drop_flags(
 		# compiler-internal scope-drop MoveOuts on locals with no
 		# user moves, and (b) unconditional user moves whose only
 		# exit is the move point itself (e.g. `return move out;`).
-		if not _has_user_moveout(func, name):
+		if not (_has_moveout(func, name) if is_owner_slot else _has_user_moveout(func, name)):
 			continue
 		if not (
 			_is_potentially_live_at_some_exit(ledger, func, name)
@@ -459,6 +469,11 @@ def is_flag_managed(func: M.MirFunc, local_name: str) -> bool:
 	emission for it at scope-exit.\""""
 	managed: Set[str] = getattr(func, "_drop_flag_managed_locals", None) or set()
 	return local_name in managed
+
+
+def _has_moveout(func: M.MirFunc, local_name: str) -> bool:
+	"""True iff the function contains a `MoveOut` of `local_name`, whatever is done with the result."""
+	return any(isinstance(ins, M.MoveOut) and ins.local == local_name for blk in func.blocks.values() for ins in blk.instructions)
 
 
 def _has_user_moveout(func: M.MirFunc, local_name: str) -> bool:

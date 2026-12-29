@@ -395,6 +395,8 @@ class HIRToMIR:
 		self._loop_stack: list[tuple[str, str, int, bool]] = []
 		# Stack of scopes; each scope stores locals that need drop at scope exit.
 		self._scope_stack: list[list[str]] = []
+		# Parallel to `_scope_stack`: is this an owner-only scope (`_push_scope`)?
+		self._owner_only_scopes: list[bool] = []
 		# Phase 4 site-1 patch 6c (2026-04-24): `_moved_locals`,
 		# `_moved_at_scope_index`, `_local_decl_scope_index`,
 		# `_mark_moved`, `_scope_drop_verdict`, and `_emit_scope_drops`
@@ -413,8 +415,8 @@ class HIRToMIR:
 		self._current_stmt_span: Span | None = None
 		# Stack of try contexts for nested try/catch (innermost on top).
 		self._try_stack: list["_TryCtx"] = []
-		# Error value bound by the innermost catch block (if any) for rethrow.
-		self._current_catch_error: M.ValueId | None = None
+		# Owner slot of the error caught by the innermost catch arm (if any), for `rethrow`; see `_open_catch_arm`.
+		self._current_catch_error: str | None = None
 		# Lazily-materialized typed-catch-binder storage.  Keyed by the
 		# binder's binding_id (globally unique per fn); value is
 		# (storage_local_name, struct_type_id).  Populated on first
@@ -1115,11 +1117,17 @@ class HIRToMIR:
 			return copy
 		return value
 
-	def _push_scope(self, *, include_params: bool) -> None:
+	def _push_scope(self, *, include_params: bool, owner_only: bool = False) -> None:
+		"""Open a cleanup scope.
+
+		An `owner_only` scope holds the owner slots that its creator puts into it (`_open_catch_arm`) and nothing else: a local
+		registered while it is the innermost scope goes to the scope below it (`_register_drop_local`).
+		"""
 		scope: list[str] = []
 		if include_params and self._param_drop_locals:
 			scope.extend(self._param_drop_locals)
 		self._scope_stack.append(scope)
+		self._owner_only_scopes.append(owner_only)
 		self._capture_scope_stack.append([])
 
 	def _pop_scope(self) -> None:
@@ -1129,13 +1137,21 @@ class HIRToMIR:
 		for bid in captured:
 			self._active_captured_locals.pop(int(bid), None)
 		self._scope_stack.pop()
+		self._owner_only_scopes.pop()
+
+	def _registering_scope(self, *, below: int = 0) -> list[str] | None:
+		"""The innermost scope that takes ordinary locals, leaving out the `below` innermost scopes and every owner-only one."""
+		for index in range(len(self._scope_stack) - 1 - below, -1, -1):
+			if not self._owner_only_scopes[index]:
+				return self._scope_stack[index]
+		return None
 
 	def _register_drop_local(self, local_name: str, ty: TypeId) -> None:
-		if not self._scope_stack:
+		scope = self._registering_scope()
+		if scope is None:
 			return
 		if not self._needs_runtime_drop(ty) and not self._type_is_destructible(ty):
 			return
-		scope = self._scope_stack[-1]
 		if local_name in scope:
 			return
 		scope.append(local_name)
@@ -1435,10 +1451,6 @@ class HIRToMIR:
 		form takes this shortcut; a source binding that merely looks like one
 		(`__match_binder_e`) is named like any other.
 		"""
-		if binding_id is None and fallback == "_":
-			name = f"__discard{self.b.new_temp()}"
-			self._reserved_names.add(name)
-			return name
 		if is_match_binder_name(fallback):
 			self._reserved_names.add(fallback)
 			return fallback
@@ -8900,41 +8912,12 @@ class HIRToMIR:
 		# Lower catch arms: bind error if requested, evaluate body+result, jump to join.
 		for arm, cb in catch_blocks:
 			self.b.set_block(cb)
-			err_again = self.b.new_temp()
-			should_drop_caught_error = arm.binder is None
-			catch_error_local = error_local
-			binder_local: str | None = None
-			if arm.binder:
-				self.b.emit(M.MoveOut(dest=err_again, local=error_local, ty=error_ty))
-				self._local_types[err_again] = error_ty
-				binder_local = self._canonical_local(self._catch_binder_id(arm), arm.binder)
-				# materialize-audit: allow consumed
-				# Explicit MoveOut + DropValue at lines ~7295-7299
-				# below handles release at try-expr arm exit; scope
-				# cleanup would not fire on the arm-exit path anyway
-				# (try-expr semantics route through the join block).
-				self.b.ensure_local(binder_local)
-				self._local_types[binder_local] = self._type_table.ensure_error()
-				self.b.emit(M.StoreLocal(local=binder_local, value=err_again))
-				catch_error_local = binder_local
-			else:
-				self.b.emit(M.LoadLocal(dest=err_again, local=error_local))
-			prev_catch_err = self._current_catch_error
-			self._current_catch_error = catch_error_local
 			if arm.result is None:
 				raise RuntimeError("try/catch expression arm must produce a value")
+			outer_catch_error = self._open_catch_arm(arm, error_local)
+			# The result is stored before the arm's scope ends: a value taken from the caught error is out of it by then.
 			self._lower_value_block(arm.block, arm.result, temp_local, try_ty)
-			self._current_catch_error = prev_catch_err
-			if self.b.block.terminator is None and should_drop_caught_error:
-				err_done = self.b.new_temp()
-				self.b.emit(M.MoveOut(dest=err_done, local=error_local, ty=error_ty))
-				self._local_types[err_done] = error_ty
-				self.b.emit(M.DropValue(value=err_done, ty=error_ty))
-			if self.b.block.terminator is None and binder_local is not None:
-				binder_done = self.b.new_temp()
-				self.b.emit(M.MoveOut(dest=binder_done, local=binder_local, ty=error_ty))
-				self._local_types[binder_done] = error_ty
-				self.b.emit(M.DropValue(value=binder_done, ty=error_ty))
+			self._close_catch_arm(outer_catch_error)
 			if self.b.block.terminator is None:
 				self.b.set_terminator(M.Goto(target=join_block.name))
 
@@ -9020,16 +9003,6 @@ class HIRToMIR:
 			return
 		can_throw = self._fn_can_throw() is True
 		fn_is_void = self._ret_type is not None and self._type_table.is_void(self._ret_type)
-		# Phase 4 site-1 patch 6b-B: the legacy inline `caught_error`
-		# drop here was dead code — `_current_catch_error` is only set
-		# inside `_visit_expr_HTryExpr`'s catch arm lowering (set at
-		# line ~6394, restored at line ~6399).  By the time this
-		# post-loop check ran, the catch arm body had completed and
-		# `_current_catch_error` was always None.  The function-exit
-		# `_emit_scope_cleanup_hook(scope_index=...)` above (patch 4a,
-		# line ~6490) covers `caught_error` as a candidate via the
-		# `_register_drop_local` registration at try-expression
-		# lowering time.  Dead-code site removed.
 		if not fn_is_void:
 			if self._body_is_divergent(block):
 				# The checker's reachability-refined terminal-flow pass
@@ -9304,15 +9277,17 @@ class HIRToMIR:
 		`val p = unsafe { mk_cstr().get() };` keeps the string alive as long as `val p = mk_cstr().get();` does.  The value need
 		not show that it depends on a temporary: it can be a reference, a raw pointer, or a plain handle number.  Only a
 		temporary that holds a reference itself, possibly to a local of the block, ends with the block, unless the value can
-		refer to that temporary.
+		refer to that temporary.  A catch arm's own scope is passed over: the caught error ends with the arm, the temporaries
+		of the arm's value do not.
 		"""
-		if len(self._scope_stack) < 2:
+		surrounding = self._registering_scope(below=1)
+		if surrounding is None:
 			return
 		scope = self._scope_stack[-1]
 		temps = scope[first:]
 		if not self._type_can_refer(result_ty):
 			temps = [local for local in temps if self._type_table.contains_ref(self._local_types.get(local, self._unknown_type)) is not ContainsRef.YES]
-		self._scope_stack[-2].extend(temps)
+		surrounding.extend(temps)
 		scope[first:] = [local for local in scope[first:] if local not in temps]
 
 	def _type_can_refer(self, ty: TypeId) -> bool:
@@ -10186,32 +10161,6 @@ class HIRToMIR:
 				# try-result sugar unwrap_err).
 				err_val = self.lower_expr(stmt.value)
 
-		# Phase 4 site-1 patch 6b-B: when throwing a new error from
-		# inside a catch arm, the currently-caught error needs release
-		# unless the catch arm body has already consumed it.  Pre-6b
-		# this was an inline `if not reuses_caught and caught_error
-		# not in self._moved_locals: emit MoveOut + DropValue` —
-		# `_moved_locals` was the skip authority and `reuses_caught`
-		# is unreachable from valid Drift syntax (verified during
-		# audit).  Post-6b: emit a focused `M.CleanupHook` carrying
-		# `caught_error` as the sole candidate.  `cleanup_authoring`
-		# queries `verdict_at(caught_error)` against the post-build
-		# ledger:
-		#   - LIVE → emit canonical MoveOut + DropValue.
-		#   - MOVED_OUT (catch body consumed it) → skip — no
-		#     redundant release on already-zeroed storage.
-		# Required for the outer-try `Goto(dispatch)` path: this
-		# CleanupHook is the ONLY release point for `caught_error`
-		# on that path (no function-exit hook fires when the throw
-		# routes through `_try_stack[-1].dispatch_block`).
-		if self._current_catch_error is not None:
-			error_ty = self._type_table.ensure_error()
-			scope_id = self._cleanup_hook_counter
-			self._cleanup_hook_counter += 1
-			self.b.emit(M.CleanupHook(
-				scope_id=scope_id,
-				candidates=[(self._current_catch_error, error_ty)],
-			))
 		# If we are inside a try, route to the catch block instead of
 		# returning.  Emit captured-frame BEFORE the goto so the frame
 		# is observable in the catch arm; the unwind doesn't propagate
@@ -10312,6 +10261,44 @@ class HIRToMIR:
 		self.b.emit(M.MoveOut(dest=err_val, local=self._current_catch_error, ty=error_ty))
 		self._local_types[err_val] = error_ty
 		self._propagate_error(err_val)
+
+	def _open_catch_arm(self, arm: "H.HCatchArm | H.HTryExprArm", error_local: str) -> str | None:
+		"""Give the caught error its one owner for the arm, and open the scope that ends the owner's life.
+
+		`error_local` only carries the error from the throw to the dispatch.  It is emptied here, before the owner slot is
+		written, and nothing reads it afterwards.  The owner is the binder's slot, or an invented one (`__try_err_caught*`) if
+		the arm has none.  It is the only entry of its own scope, so every way out of the arm drops it where that way leaves
+		the scope: fall-through (`_close_catch_arm`), `return`, `break`, `continue`, and an error that leaves the arm.  A
+		throw that an inner `try` of the arm catches does not leave the scope and does not touch the owner.  `rethrow` and
+		`move e` empty the slot first, on their path only.
+
+		`owner_slots` records what the slot is, for the passes that decide the drops (`MirFunc.owner_slots`).
+
+		The owner becomes `_current_catch_error`.  Returns the one of the surrounding arm, which `_close_catch_arm` puts back.
+		"""
+		error_ty = self._type_table.ensure_error()
+		self._push_scope(include_params=False, owner_only=True)
+		owner = self._canonical_local(self._catch_binder_id(arm), arm.binder) if arm.binder else f"__try_err_caught{self.b.new_temp()}"
+		# materialize-audit: allow registered in the arm's owner-only scope
+		# below; `_register_drop_local` would pass that scope over.
+		self.b.ensure_local(owner)
+		self._local_types[owner] = error_ty
+		self._scope_stack[-1].append(owner)
+		self.b.func.owner_slots.add(owner)
+		caught = self.b.new_temp()
+		self.b.emit(M.MoveOut(dest=caught, local=error_local, ty=error_ty))
+		self._local_types[caught] = error_ty
+		self.b.emit(M.StoreLocal(local=owner, value=caught))
+		outer_catch_error = self._current_catch_error
+		self._current_catch_error = owner
+		return outer_catch_error
+
+	def _close_catch_arm(self, outer_catch_error: str | None) -> None:
+		"""End the scope opened by `_open_catch_arm`; if the arm falls through, the caught error is dropped here."""
+		if self.b.block.terminator is None:
+			self._emit_scope_cleanup_hook(scope_index=len(self._scope_stack) - 1)
+		self._pop_scope()
+		self._current_catch_error = outer_catch_error
 
 	def _visit_stmt_HTry(self, stmt: H.HTry) -> None:
 		"""
@@ -10461,41 +10448,13 @@ class HIRToMIR:
 		# Lower each catch arm: bind error if requested, emit ErrorEvent for handler logic, then body.
 		for arm_idx, (arm, cb) in enumerate(catch_blocks):
 			self.b.set_block(cb)
+			outer_catch_error = self._open_catch_arm(arm, error_local)
 			err_again = self.b.new_temp()
-			should_drop_caught_error = arm.binder is None
-			catch_error_local = error_local
-			binder_local: str | None = None
-			if arm.binder:
-				self.b.emit(M.MoveOut(dest=err_again, local=error_local, ty=error_ty))
-				self._local_types[err_again] = error_ty
-				binder_local = self._canonical_local(self._catch_binder_id(arm), arm.binder)
-				# materialize-audit: allow consumed
-				# Explicit MoveOut + DropValue at lines ~8608-8612
-				# below handles release at catch-arm exit.  Same
-				# pattern as the HTryExpr binder above.
-				self.b.ensure_local(binder_local)
-				self._local_types[binder_local] = self._type_table.ensure_error()
-				self.b.emit(M.StoreLocal(local=binder_local, value=err_again))
-				catch_error_local = binder_local
-			else:
-				self.b.emit(M.LoadLocal(dest=err_again, local=error_local))
+			self.b.emit(M.LoadLocal(dest=err_again, local=self._current_catch_error))
 			code_again = self.b.new_temp()
 			self.b.emit(M.ErrorEvent(dest=code_again, error=err_again))
-			# Make the caught error available to `rethrow` inside this catch arm.
-			prev_catch_err = self._current_catch_error
-			self._current_catch_error = catch_error_local
 			self.lower_block(arm.block)
-			self._current_catch_error = prev_catch_err
-			if self.b.block.terminator is None and should_drop_caught_error:
-				err_done = self.b.new_temp()
-				self.b.emit(M.MoveOut(dest=err_done, local=error_local, ty=error_ty))
-				self._local_types[err_done] = error_ty
-				self.b.emit(M.DropValue(value=err_done, ty=error_ty))
-			if self.b.block.terminator is None and binder_local is not None:
-				binder_done = self.b.new_temp()
-				self.b.emit(M.MoveOut(dest=binder_done, local=binder_local, ty=error_ty))
-				self._local_types[binder_done] = error_ty
-				self.b.emit(M.DropValue(value=binder_done, ty=error_ty))
+			self._close_catch_arm(outer_catch_error)
 			if self.b.block.terminator is None:
 				self.b.set_terminator(M.Goto(target=cont_block.name))
 				cont_reachable = True

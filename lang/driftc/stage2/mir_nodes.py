@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import List, Dict, Optional, Union
+from typing import List, Dict, Optional, Set, Union
 
 from lang.driftc.core.function_id import FunctionId, function_symbol
 from lang.driftc.core.types_core import TypeId
@@ -1752,6 +1752,12 @@ class MirFunc:
 	#   "no_drop"             — Copy type or has_drop=False at lowering time
 	# Empty dict means status was not recorded (e.g. synthesized wrappers).
 	param_drop_status: Dict[str, str] = field(default_factory=dict)
+	# Owner slots: locals that hold a value on behalf of the program although no `val` or `var` declares them, recorded by
+	# HIR-to-MIR lowering where it makes them (today: the slot of the error caught by a `catch` arm).  Each is registered in the
+	# scope that ends its life, and only the program's own moves and discards empty it before that.  `drop_flags` and
+	# `cleanup_authoring` decide by membership here and never by the slot's name: a binder may be called `__e`.  A pass that
+	# renames or splits locals must keep this set in step, or the slot loses its drop flag and the check for it.
+	owner_slots: Set[LocalId] = field(default_factory=set)
 
 	def __post_init__(self) -> None:
 		if self.name != function_symbol(self.fn_id):

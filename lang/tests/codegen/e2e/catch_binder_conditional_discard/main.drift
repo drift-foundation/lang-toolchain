@@ -1,0 +1,76 @@
+// The program throws its caught error away: `core.drop_value(move e)` or `(move e);`, always or on one of two paths.  The
+// error is released at the discard on that path and where the arm ends on the other.
+module main;
+import std.core as core;
+import std.console as console;
+
+pub error A { n: Int, tag: String }
+pub error B { n: Int }
+pub struct D { pub name: String }
+implement core.Destructible for D {
+	pub fn destroy(var self: D) nothrow -> Void { console.println(f"  drop {self.name}"); return; }
+}
+
+fn fa(n: Int) -> Int { if n >= 0 { throw A(n = n, tag = "tag_payload_long_enough_to_be_heap" + "x"); } return n; }
+fn fb(n: Int) -> Int { if n >= 0 { throw B(n = n); } return n; }
+
+fn always_call() nothrow -> Int { var s = 1; try { s = fa(7); } catch e { core.drop_value(move e); s = 2; } return s; }
+fn always_statement() nothrow -> Int { var s = 1; try { s = fa(7); } catch A(__e) { (move __e); s = 2; } catch { s = 99; } return s; }
+
+fn some_call(k: Bool) nothrow -> Int { var s = 1; try { s = fa(7); } catch e { if k { core.drop_value(move e); } s = 2; } return s; }
+fn some_statement(k: Bool) nothrow -> Int { var s = 1; try { s = fa(7); } catch e { if k { (move e); } s = 2; } return s; }
+fn some_call_typed(k: Bool) nothrow -> Int { var s = 1; try { s = fa(7); } catch A(e) { s = e.n; if k { core.drop_value(move e); } s = s + 2; } catch { s = 99; } return s; }
+fn some_statement_typed(k: Bool) nothrow -> Int { var s = 1; try { s = fa(7); } catch A(e) { s = e.n; if k { (move e); } s = s + 2; } catch { s = 99; } return s; }
+fn some_call_dunder(k: Bool) nothrow -> Int { var s = 1; try { s = fa(7); } catch __e { if k { core.drop_value(move __e); } s = 2; } return s; }
+fn some_statement_dunder(k: Bool) nothrow -> Int { var s = 1; try { s = fa(7); } catch __e { if k { (move __e); } s = 2; } return s; }
+
+fn then_return(k: Bool) nothrow -> Int { try { return fa(7); } catch e { if k { core.drop_value(move e); } return 3; } }
+fn then_call_out(k: Bool) nothrow -> Int { var s = 0; try { try { s = fa(7); } catch e { if k { core.drop_value(move e); } s = s + fb(4); } } catch B(g) { s = s + g.n; } catch { s = 99; } return s; }
+fn then_call_leaves(k: Bool) -> Int { try { return fa(7); } catch __e { if k { (move __e); } return fb(5); } }
+
+fn in_loop() nothrow -> Int {
+	var s = 0;
+	var i = 0;
+	while i < 4 {
+		i = i + 1;
+		try { s = s + fa(7); } catch e { if i % 2 == 0 { core.drop_value(move e); } if i == 3 { continue; } s = s + 1; }
+	}
+	return s;
+}
+
+fn expression_call(k: Bool) nothrow -> Int { return try fa(7) catch e { if k { core.drop_value(move e); } 2 }; }
+fn expression_statement_dunder(k: Bool) nothrow -> Int { return try fa(7) catch A(__e) { if k { (move __e); } 2 } catch { 99 }; }
+
+fn after_the_if(k: Bool) nothrow -> Int {
+	try { return fa(7); } catch e {
+		val outer = D(name = "outer");
+		if k { core.drop_value(move e); }
+		{ val inner = D(name = "inner"); console.println("  block"); }
+		console.println("  end of arm");
+	}
+	console.println("  after");
+	return 1;
+}
+
+fn both(name: String, a: Int, b: Int) nothrow -> Void { console.println(f"{name} {a} {b}"); return; }
+
+pub fn main() nothrow -> Int {
+	both("always", always_call(), always_statement());
+	both("some_call", some_call(true), some_call(false));
+	both("some_statement", some_statement(true), some_statement(false));
+	both("some_call_typed", some_call_typed(true), some_call_typed(false));
+	both("some_statement_typed", some_statement_typed(true), some_statement_typed(false));
+	both("some_call_dunder", some_call_dunder(true), some_call_dunder(false));
+	both("some_statement_dunder", some_statement_dunder(true), some_statement_dunder(false));
+	both("then_return", then_return(true), then_return(false));
+	both("then_call_out", then_call_out(true), then_call_out(false));
+	val a = try then_call_leaves(true) catch B(x) { x.n } catch { 99 };
+	val b = try then_call_leaves(false) catch B(x) { x.n } catch { 99 };
+	both("then_call_leaves", a, b);
+	console.println(f"in_loop {in_loop()}");
+	both("expression_call", expression_call(true), expression_call(false));
+	both("expression_statement_dunder", expression_statement_dunder(true), expression_statement_dunder(false));
+	console.println(f"after_the_if true {after_the_if(true)}");
+	console.println(f"after_the_if false {after_the_if(false)}");
+	return 0;
+}

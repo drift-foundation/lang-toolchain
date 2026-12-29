@@ -1,0 +1,6 @@
+{
+  "description": "A throw inside a catch arm that an inner `try` of the arm catches leaves the arm's own caught error alone: explicit throw and throwing call; `catch A(e)`, `catch e`, `catch _`, `catch`; three arms deep; expression form.  No allocation is left.",
+  "exit_code": 0,
+  "stdout": "  tag_payload_long_enough_to_be_heapx\ntyped_explicit 8\n  tag_payload_long_enough_to_be_heapx\ntyped_call 8\ncatch_all_explicit 8\ncatch_all_call 8\n  inner\nunderscore_explicit 7\nunderscore_read 8\n  inner 5\nno_binder_call 7\n  third_payload_long_enough_to_be_heapx\n  tag_payload_long_enough_to_be_heapx\n  tag_payload_long_enough_to_be_heapx\nthree_levels 4321\n  tag_payload_long_enough_to_be_heapx\nexpression_form 8\n",
+  "alloc_track_leak": true
+}

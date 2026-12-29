@@ -1,0 +1,6 @@
+{
+  "description": "The value of an expression-form catch arm is the caught error itself (`catch e { move e }`), holds it, comes from it, or is the result of a call that takes it: it is taken out before the arm ends.  No allocation is left.",
+  "exit_code": 0,
+  "stdout": "  arm\nitself 3 97 4 5 6\nthe_error {\"event_code\":2020527161121356954,\"event_fqn\":\"main:A\",\"params\":{\"n\":3,\"tag\":\"tag_payload_long_enough_to_be_heapx\"},\"context\":[],\"stack\":null} {\"event_code\":1178647330173953364,\"event_fqn\":\"main:B\",\"params\":{\"n\":-3},\"context\":[],\"stack\":null}\n  arm\nthe_error_dunder {\"event_code\":2020527161121356954,\"event_fqn\":\"main:A\",\"params\":{\"n\":4,\"tag\":\"tag_payload_long_enough_to_be_heapx\"},\"context\":[],\"stack\":null}\nin_a_result 1000 -1\non_one_path 1000 5 -1\na_field tag_payload_long_enough_to_be_heapx\npassed_to_a_call 6\npassed_to_a_throwing_call 70\n",
+  "alloc_track_leak": true
+}

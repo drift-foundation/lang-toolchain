@@ -74,7 +74,9 @@ Emission shapes per candidate:
     telemetry record (tag name kept for triage-tooling stability)
     and skips.  Post Bug 2 this fires only for
     shapes `drop_flags` planning did not select; useful as a
-    regression detector if any real Drift code hits it.
+    regression detector if any real Drift code hits it.  An OWNER
+    SLOT (`MirFunc.owner_slots`) must never get here: such a candidate
+    raises, and the driver reports an internal compiler error.
 
 Mutating-hook ledger discipline (K-review, 2026-05-15):
 
@@ -403,6 +405,11 @@ def author_cleanup(
 					kind = _KIND_UNGUARDED
 				elif local in flag_managed and local in flag_for:
 					kind = _KIND_GUARDED
+				elif local in func.owner_slots:
+					raise AssertionError(
+						f"owner slot '{local}' is live on some paths only at a scope exit and has no drop flag "
+						f"(fn={func.name}, block={blk.name}, hook scope_id={hook.scope_id}): its value would leak on those paths"
+					)
 				else:
 					kind = _KIND_SKIP
 			else:
