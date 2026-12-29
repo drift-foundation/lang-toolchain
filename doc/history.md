@@ -2,6 +2,35 @@
 
 ## 2026-12-27 (0.41.0: a deploy never replaces or deletes an existing destination; ABI 23)
 
+### A program that made the borrow checker loop forever now compiles
+
+**LANGUAGE_BUG (compiler hang).**  0.40.0 never finished compiling some
+functions with a reference used in a loop: one CPU at 100%, constant memory, no
+output.  The simplest is a loop with `if c { .. } else { .. uses r .. }`, where
+`r` is used again after the loop.  0.38.0 and 0.39.0 had the same defect in fewer
+programs, for example two such `if`/`else` in one loop, with no use of `r` after it.
+
+To say why a loan is still active ("borrow considered live here because of use
+at ..."), the borrow checker kept a later use of each live reference for every
+block.  A block copied the use found by its first successor and copied it again
+when that changed.  Around a loop the first successors can form a cycle, and
+different uses followed each other round it without end.
+
+The use is now looked up only when the note is printed, by one search from the
+statement in error that enters each block at most once.  Which programs are
+accepted does not change.  The note is more exact: it no longer names a use that
+is already over, a use after the reference was bound to another place, or a
+use that the statement cannot reach, and it appears in some errors that had none.
+
+Every fixed-point loop of the borrow checker now has a bound.  An analysis that
+exceeds it is reported as `internal compiler error: the borrow checker's
+analysis '...' did not converge in function '...'` instead of running forever.
+
+**Migration.**  None.
+
+Tests: `lang/tests/driver/test_borrow_witness_fixed_point.py` and
+`lang/tests/borrow_checker/test_use_witnesses.py`.
+
 ### Integer division and remainder stop on invalid operands
 
 Integer `/`, `%`, `/=` and `%=` previously had undefined behavior for a zero

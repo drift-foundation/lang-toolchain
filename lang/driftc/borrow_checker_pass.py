@@ -29,7 +29,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 from lang.driftc import stage1 as H
 from lang.driftc.stage1 import closures as C
@@ -51,7 +51,7 @@ from lang.driftc.borrow_checker import (
 	places_overlap,
 )
 from lang.driftc.core.diagnostics import Diagnostic
-from lang.driftc.core.function_id import FunctionId
+from lang.driftc.core.function_id import FunctionId, function_symbol
 from lang.driftc.core.span import Span
 from lang.driftc.core.internal_names import is_match_binder_name
 from lang.driftc.core.types_core import ContainsRef, TypeKind, TypeTable, TypeId
@@ -61,7 +61,8 @@ from lang.driftc.method_resolver import MethodResolution, SelfMode
 from lang.driftc.stage1.call_info import CallInfo, CallTargetKind, IntrinsicKind
 from lang.driftc.call_contract import explicit_arg_param_types
 from collections import deque
-from itertools import chain
+from functools import cache, partial
+from itertools import chain, repeat
 
 
 # std.core callback-wrapper functions emitted by the type checker when a call
@@ -136,6 +137,14 @@ class BasicBlock:
 	prefix: List[H.HStmt] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class _Flow:
+	"""The blocks of one flow, and for each exit block a function that finds a use of a ref after that exit."""
+
+	blocks: Dict[int, BasicBlock]
+	exit_uses: Dict[int, Callable[[int], Optional[Span]]]
+
+
 # How control leaves a flow: past its end, by `break` / `continue` of a loop around it, or by a throw into a `catch`
 # around it.
 _EXIT_NEXT, _EXIT_BREAK, _EXIT_CONTINUE, _EXIT_CATCH = "next", "break", "continue", "catch"
@@ -143,6 +152,17 @@ _EXIT_NEXT, _EXIT_BREAK, _EXIT_CONTINUE, _EXIT_CATCH = "next", "break", "continu
 # A longer path through references is tracked as "somewhere inside" the place reached so far, so that a reference
 # advanced in a loop (`cur = &cur.next`) has finitely many loans.
 _MAX_REBORROW_PROJECTIONS = 4
+
+# Added to the bound of every fixed-point loop (`BorrowChecker._bounded`), which otherwise is exact for a monotone analysis.
+_FIXED_POINT_SLACK = 16
+
+
+class _NotConverged(Exception):
+	"""A fixed-point analysis exceeded its bound: a defect of the compiler, reported by `check_block`."""
+
+	def __init__(self, analysis: str) -> None:
+		super().__init__(analysis)
+		self.analysis = analysis
 
 
 class LoanKind(Enum):
@@ -210,6 +230,7 @@ class BorrowChecker:
 	)
 	diagnostics: List[Diagnostic] = field(default_factory=list)
 	enable_auto_borrow: bool = True
+	fn_name: Optional[str] = None  # Names the function in an internal compiler error.
 	_current_block_id: Optional[int] = field(init=False, default=None, repr=False)
 	_current_stmt_span: Optional[Span] = field(init=False, default=None, repr=False)
 	_current_stmt_index: Optional[int] = field(init=False, default=None, repr=False)
@@ -224,7 +245,9 @@ class BorrowChecker:
 	_ref_live_in: Dict[int, Set[int]] = field(init=False, default_factory=dict, repr=False)
 	_ref_live_after_stmt: Dict[int, List[Set[int]]] = field(init=False, default_factory=dict, repr=False)
 	_ref_live_out: Dict[int, Set[int]] = field(init=False, default_factory=dict, repr=False)
-	_ref_witness_in: Optional[Dict[int, Dict[int, Span]]] = field(init=False, default=None, repr=False)
+	# The flow being checked, and a use of the value that a ref holds now, after the current statement or condition.
+	_flow: Optional[_Flow] = field(init=False, default=None, repr=False)
+	_later_use: Callable[[int], Optional[Span]] = field(init=False, default=lambda rid: None, repr=False)
 	# Bindings that are never used, with the blocks of their lexical scope; and those of the enclosing flows.
 	_unused_ref_scopes: Dict[int, frozenset[int]] = field(init=False, default_factory=dict, repr=False)
 	_outer_unused_refs: Set[int] = field(init=False, default_factory=set, repr=False)
@@ -881,6 +904,7 @@ class BorrowChecker:
 			expr_types=getattr(typed_fn, "expr_types", None),
 			base_lookup=base_lookup,
 			module_id=getattr(getattr(typed_fn, "fn_id", None), "module", None),
+			fn_name=function_symbol(typed_fn.fn_id) if isinstance(getattr(typed_fn, "fn_id", None), FunctionId) else None,
 			enable_auto_borrow=enable_auto_borrow,
 			local_const_binding_ids=local_const_bids,
 			copy_type_params=getattr(typed_fn, "copy_type_params", frozenset()),
@@ -976,12 +1000,12 @@ class BorrowChecker:
 			Diagnostic(message=message, severity="note", phase="borrowcheck", span=span or Span())
 		)
 
-	def _emit_loan_notes(self, loan: Loan, block_id: Optional[int]) -> None:
+	def _emit_loan_notes(self, loan: Loan) -> None:
 		"""Attach notes explaining why a conflicting loan is still live."""
 		self._note("borrow created here", loan.origin_span)
-		if loan.ref_binding_id is None or block_id is None or self._ref_witness_in is None:
+		if loan.ref_binding_id is None:
 			return
-		witness = self._ref_witness_in.get(block_id, {}).get(loan.ref_binding_id)
+		witness = self._later_use(loan.ref_binding_id) or self._ref_binding_ids_in_expr(self._current_node).get(loan.ref_binding_id)
 		if witness is None:
 			return
 		self._note("borrow considered live here because of use at (on some path)", witness)
@@ -1011,7 +1035,7 @@ class BorrowChecker:
 				break
 		if mut_loan is not None:
 			self._diagnostic(f"cannot read '{user_facing_binding_name(place.base.name)}' while it is mutably borrowed", span)
-			self._emit_loan_notes(mut_loan, self._current_block_id)
+			self._emit_loan_notes(mut_loan)
 			return
 		ty = self._type_of_place(place)
 		if self._is_copy(ty):
@@ -1135,7 +1159,7 @@ class BorrowChecker:
 			return
 		for loan in self._conflicting_loans(state, place):
 			self._diagnostic(f"cannot move '{user_facing_binding_name(place.base.name)}' while borrowed", span)
-			self._emit_loan_notes(loan, self._current_block_id)
+			self._emit_loan_notes(loan)
 			return
 		self._set_state(state, place, PlaceState.MOVED)
 
@@ -1150,7 +1174,7 @@ class BorrowChecker:
 			return
 		for loan in self._conflicting_loans(state, place):
 			self._diagnostic(f"cannot move '{user_facing_binding_name(place.base.name)}' while borrowed", span)
-			self._emit_loan_notes(loan, self._current_block_id)
+			self._emit_loan_notes(loan)
 			return
 		self._set_state(state, place, PlaceState.MOVED)
 
@@ -1249,7 +1273,10 @@ class BorrowChecker:
 		in_facts: Dict[int, Set[Tuple[int, int]]] = {blk.id: set() for blk in blocks}
 		out_edge: Dict[Tuple[int, int], Set[Tuple[int, int]]] = {}
 		changed = True
+		# The facts of a block only grow, by at most one per branch.
+		sweeps = self._bounded("index inequality facts", len(blocks) * sum(blk.terminator is not None and blk.terminator.kind == "branch" for blk in blocks))
 		while changed:
+			next(sweeps)
 			changed = False
 			new_out: Dict[Tuple[int, int], Set[Tuple[int, int]]] = {}
 			for blk in blocks:
@@ -1348,11 +1375,11 @@ class BorrowChecker:
 					f"cannot take shared borrow while mutable borrow active on '{user_facing_binding_name(place.base.name)}'",
 					span,
 				)
-				self._emit_loan_notes(loan, self._current_block_id)
+				self._emit_loan_notes(loan)
 				return
 			if kind is LoanKind.MUT:
 				self._diagnostic(f"cannot take mutable borrow while borrow active on '{user_facing_binding_name(place.base.name)}'", span)
-				self._emit_loan_notes(loan, self._current_block_id)
+				self._emit_loan_notes(loan)
 				return
 		state.loans.add(
 			Loan(
@@ -1384,7 +1411,7 @@ class BorrowChecker:
 		"""
 		for loan in self._conflicting_loans(state, place):
 			self._diagnostic(f"cannot write to '{user_facing_binding_name(place.base.name)}' while it is borrowed", span)
-			self._emit_loan_notes(loan, self._current_block_id)
+			self._emit_loan_notes(loan)
 			return False
 		return True
 
@@ -1560,27 +1587,25 @@ class BorrowChecker:
 				return sig.param_type_ids
 		return None
 
-	def _build_regions(self, blocks: List[BasicBlock], scopes: List[Set[int]], exit_live: Dict[int, Set[int]], outer_witness: Dict[int, Span]) -> None:
+	def _build_regions(self, blocks: List[BasicBlock], scopes: List[Set[int]], exit_live: Dict[int, Set[int]]) -> None:
 		"""
 		Compute where each ref binding is live in one flow.
 
 		NLL-lite policy: a ref binding is live until its last use, by a fixed-point liveness analysis over the CFG.
-		`exit_live` gives the refs used after the flow, per exit block; `outer_witness` the span of a use of each.
+		`exit_live` gives the refs used after the flow, per exit block.
 		"""
 		let_blocks: Dict[int, int] = {}  # ref bound by a `let` of this flow -> its block
 		used: Set[int] = set()
-		ref_use_spans: Dict[int, Dict[int, Span]] = {}
 		uses_stmt: Dict[int, List[Set[int]]] = {blk.id: [set() for _ in blk.statements] for blk in blocks}
 		defs_stmt: Dict[int, List[Set[int]]] = {blk.id: [set() for _ in blk.statements] for blk in blocks}
 		jumps_stmt: Dict[int, List[bool]] = {blk.id: [blk.break_target is not None and _may_leave_loop(stmt) for stmt in blk.statements] for blk in blocks}
 		uses_term: Dict[int, Set[int]] = {blk.id: set() for blk in blocks}
 		succs: Dict[int, List[int]] = {blk.id: blk.terminator.targets if blk.terminator else [] for blk in blocks}
 
-		def _record_uses(node: object, block_id: int, into: Set[int]) -> None:
-			for rid, span in self._ref_binding_ids_in_expr(node).items():
-				into.add(rid)
-				used.add(rid)
-				ref_use_spans.setdefault(rid, {}).setdefault(block_id, span)
+		def _record_uses(node: object, into: Set[int]) -> None:
+			rids = set(self._ref_binding_ids_in_expr(node))
+			into |= rids
+			used.update(rids)
 
 		for blk in blocks:
 			for stmt_i, stmt in enumerate(blk.statements):
@@ -1589,7 +1614,7 @@ class BorrowChecker:
 					bid = getattr(stmt, "binding_id", None)
 					if bid is not None and (self._call_returns_optional_mut_ref(stmt.value) or getattr(stmt.value, "origin", None) == "for_iter"):
 						self._synthetic_ref_binding_ids.add(int(bid))
-					_record_uses(stmt.value, blk.id, stmt_uses)
+					_record_uses(stmt.value, stmt_uses)
 					if self._is_ref_binding_id(bid):
 						defs_stmt[blk.id][stmt_i].add(int(bid))
 						let_blocks.setdefault(int(bid), blk.id)
@@ -1597,21 +1622,24 @@ class BorrowChecker:
 					tgt_bid = _rebound_binding_id(stmt)
 					if tgt_bid is not None and self._call_returns_optional_mut_ref(stmt.value):
 						self._synthetic_ref_binding_ids.add(int(tgt_bid))
-					_record_uses(stmt, blk.id, stmt_uses)
+					_record_uses(stmt, stmt_uses)
 					if self._is_ref_binding_id(tgt_bid):
 						defs_stmt[blk.id][stmt_i].add(int(tgt_bid))
 				else:
 					# `r += 1` through a ref reads it; it does not bind it to another place.
-					_record_uses(stmt, blk.id, stmt_uses)
+					_record_uses(stmt, stmt_uses)
 			if blk.terminator:
-				_record_uses(blk.terminator.cond, blk.id, uses_term[blk.id])
-				_record_uses(blk.terminator.value, blk.id, uses_term[blk.id])
+				_record_uses(blk.terminator.cond, uses_term[blk.id])
+				_record_uses(blk.terminator.value, uses_term[blk.id])
 
 		live_in: Dict[int, Set[int]] = {blk.id: set(exit_live.get(blk.id, ())) for blk in blocks}
 		live_out: Dict[int, Set[int]] = {blk.id: set() for blk in blocks}
 		live_after: Dict[int, List[Set[int]]] = {blk.id: [set() for _ in blk.statements] for blk in blocks}
 		changed = True
+		# The live refs of a block only grow.
+		sweeps = self._bounded("reference liveness", len(blocks) * len(used.union(*exit_live.values())))
 		while changed:
+			next(sweeps)
 			changed = False
 			for blk in reversed(blocks):
 				if blk.id in exit_live:
@@ -1644,27 +1672,54 @@ class BorrowChecker:
 			if rid not in used and not (isinstance(name, str) and name.startswith("_")):
 				self._unused_ref_scopes[rid] = frozenset(min((s for s in scopes if def_block in s), key=len))
 
-		witness_in: Dict[int, Dict[int, Span]] = {blk.id: {rid: outer_witness[rid] for rid in exit_live.get(blk.id, ()) if rid in outer_witness} for blk in blocks}
-		changed = True
-		while changed:
-			changed = False
-			for blk in reversed(blocks):
-				if blk.id in exit_live:
+	def _find_use(self, flow: _Flow, start: int, step: Optional[int], rid: int) -> Optional[Span]:
+		"""
+		The span of a later use of the value that ref `rid` holds in block `start` of `flow`: at the start of the block, or,
+		with `step`, during that statement (or, after the last one, the branch condition), whose own uses do not count.
+
+		Follows the steps by which `_build_regions` finds a ref live, depth-first with the successors in order: a use after
+		`r = ..` is one of another value, and what `r` held before goes on only by a throw or by leaving a loop up to there.
+		The search ends because it enters each block at most once.
+		"""
+		rounds = self._bounded("use of a reference", len(flow.blocks))
+		entered: Set[int] = set()
+		pending: List[Tuple[int, Optional[int]]] = [(start, step)]
+		while pending:
+			block_id, step = pending.pop()
+			if step is None:
+				if block_id in entered:
 					continue
-				new_map: Dict[int, Span] = {}
-				for rid in live_in[blk.id] | {rid for rid, spans in ref_use_spans.items() if blk.id in spans}:
-					span = ref_use_spans.get(rid, {}).get(blk.id)
-					if span is not None:
-						new_map[rid] = span
-						continue
-					for succ in [*succs[blk.id], *blk.handlers, blk.break_target, blk.continue_target]:
-						if succ is not None and rid in witness_in[succ]:
-							new_map[rid] = witness_in[succ][rid]
-							break
-				if new_map != witness_in[blk.id]:
-					witness_in[blk.id] = new_map
-					changed = True
-		self._ref_witness_in = witness_in
+				entered.add(block_id)
+			next(rounds)
+			if block_id in flow.exit_uses:
+				span = flow.exit_uses[block_id](rid)
+				if span is not None:
+					return span
+				continue
+			blk = flow.blocks[block_id]
+			term = blk.terminator
+			leaves = bound = False
+			for i in range(step or 0, len(blk.statements)):
+				stmt = blk.statements[i]
+				span = self._ref_binding_ids_in_expr(stmt.value if isinstance(stmt, H.HLet) else stmt).get(rid) if i != step else None
+				if span is not None:
+					return span
+				leaves = leaves or _may_leave_loop(stmt)
+				if (stmt.binding_id if isinstance(stmt, H.HLet) else _rebound_binding_id(stmt) if isinstance(stmt, H.HAssign) else None) == rid:
+					bound = True
+					break
+			targets: List[Optional[int]] = []
+			if term is not None and not bound:
+				span = self._ref_binding_ids_in_expr([term.cond, term.value]).get(rid) if step != len(blk.statements) else None
+				if span is not None:
+					return span
+				leaves = leaves or _may_leave_loop(term.cond)
+				targets.extend(term.targets)
+			targets.extend(blk.handlers)
+			if leaves:
+				targets.extend((blk.break_target, blk.continue_target))
+			pending.extend((target, None) for target in reversed(targets) if target is not None)
+		return None
 
 	def _ref_binding_ids_in_expr(self, node: object, *, skip: Optional[object] = None) -> Dict[int, Span]:
 		"""The ref bindings used anywhere in `node`, each with the span of its first use.
@@ -2903,7 +2958,13 @@ class BorrowChecker:
 			targets = {_EXIT_BREAK: (around.break_target,), _EXIT_CONTINUE: (around.continue_target,), _EXIT_CATCH: around.handlers}
 			targets = {name: ids for name, ids in targets.items() if ids and ids[0] is not None}
 			exits.update({name: set().union(*(self._ref_live_in.get(i, set()) for i in ids)) for name, ids in targets.items()})
-		ends = self._run_flow(block, in_state, exits, nested=True)
+		# Where a ref is used after each way out, looked up only for a note.
+		flow, node, later_use = self._flow, self._current_node, self._later_use
+		use_after = cache(lambda rid: later_use(rid) or self._ref_binding_ids_in_expr(node, skip=owner).get(rid))
+		exit_uses: Dict[str, Callable[[int], Optional[Span]]] = {_EXIT_NEXT: lambda rid: self._ref_binding_ids_in_expr(result).get(rid) or use_after(rid)}
+		if flow is not None:
+			exit_uses.update({name: cache(lambda rid, ids=ids: next(filter(None, (self._find_use(flow, i, None, rid) for i in ids)), None)) for name, ids in targets.items()})
+		ends = self._run_flow(block, in_state, exits, exit_uses, nested=True)
 		for name, ids in targets.items():
 			if name in ends:
 				# Leaving the statement ends its temporaries.
@@ -2913,11 +2974,11 @@ class BorrowChecker:
 		if state is None:
 			return None
 		if result is not None:
-			prev_node, prev_live_after = self._current_node, self._current_live_after
-			self._current_node, self._current_live_after = result, live_after
+			prev_live_after = self._current_live_after
+			self._current_node, self._current_live_after, self._later_use = result, live_after, use_after
 			self._visit_expr(state, result, consume=consume, escapes=escapes)
 			self._result_loans.setdefault(id(owner), set()).update(self._carried_loans(state, result))
-			self._current_node, self._current_live_after = prev_node, prev_live_after
+			self._current_node, self._current_live_after, self._later_use = node, prev_live_after, later_use
 		# What the block borrowed ends with it, except for the refs that are used later.
 		state.loans = {ln for ln in state.loans if (ln in in_state.loans if ln.ref_binding_id is None else ln.ref_binding_id in live_after or ln.ref_binding_id in self._unused_ref_scopes or ln.ref_binding_id in self._outer_unused_refs)}
 		return state
@@ -2943,6 +3004,7 @@ class BorrowChecker:
 		prev_block_stmts = self._current_block_stmts
 		prev_node = self._current_node
 		prev_live_after = self._current_live_after
+		prev_later_use = self._later_use
 		prev_around = self._current_block
 		prev_statement_loans = self._statement_loans
 		self._current_block = block
@@ -2975,6 +3037,7 @@ class BorrowChecker:
 				self._current_stmt_index = len(block.prefix) + stmt_i
 				self._current_node = stmt.value if isinstance(stmt, H.HLet) or (isinstance(stmt, H.HAssign) and _rebound_binding_id(stmt) is not None) else stmt
 				self._current_live_after = self._ref_live_after_stmt[block.id][stmt_i]
+				self._later_use = partial(self._find_use, self._flow, block.id, stmt_i)
 				self._statement_loans = set(state.loans)
 				if isinstance(stmt, H.HLet):
 					if isinstance(stmt.value, H.HBorrow):
@@ -3102,6 +3165,7 @@ class BorrowChecker:
 			if term and term.kind == "branch" and term.cond is not None:
 				self._current_node = term.cond
 				self._current_live_after = self._ref_live_out[block.id]
+				self._later_use = partial(self._find_use, self._flow, block.id, len(block.statements))
 				self._statement_loans = set(state.loans)
 				self._eval_temporary(state, term.cond)
 			# return/throw values were evaluated (and temp-borrow dropped) in the stmt loop
@@ -3117,6 +3181,7 @@ class BorrowChecker:
 			self._current_block_stmts = prev_block_stmts
 			self._current_node = prev_node
 			self._current_live_after = prev_live_after
+			self._later_use = prev_later_use
 			self._statement_loans = prev_statement_loans
 
 	def _add_throw_exits(self, block: BasicBlock, state: _FlowState) -> None:
@@ -3162,29 +3227,41 @@ class BorrowChecker:
 			place = self._place_from_capture_key(cap.key) if cap.kind is C.HCaptureKind.REF else None
 			if place is not None:
 				entry_state.loans.add(Loan(place=place, kind=LoanKind.SHARED, origin_span=cap.span))
-		self._run_flow(block, entry_state, {_EXIT_NEXT: set()}, nested=False)
+		try:
+			self._run_flow(block, entry_state, {_EXIT_NEXT: set()}, {}, nested=False)
+		except _NotConverged as err:
+			span = next((stmt.loc for stmt in block.statements if getattr(getattr(stmt, "loc", None), "line", None) is not None), Span())
+			message = f"internal compiler error: the borrow checker's analysis '{err.analysis}' did not converge in function '{self.fn_name or '<unknown>'}'; this is a defect of the compiler, not of the program: please report it with the source of this function"
+			return [Diagnostic(message=message, severity="error", phase="borrowcheck", span=span)]
 		return self.diagnostics
 
-	def _run_flow(self, block: H.HBlock, in_state: _FlowState, live_exits: Dict[str, Set[int]], *, nested: bool) -> Dict[str, _FlowState]:
+	@staticmethod
+	def _bounded(analysis: str, limit: int) -> Iterator[None]:
+		"""One item per round of a fixed-point loop; asking for more than `limit` (and some slack) raises `_NotConverged`."""
+		yield from repeat(None, max(0, limit + _FIXED_POINT_SLACK))
+		raise _NotConverged(analysis)
+
+	def _run_flow(self, block: H.HBlock, in_state: _FlowState, live_exits: Dict[str, Set[int]], exit_uses: Dict[str, Callable[[int], Optional[Span]]], *, nested: bool) -> Dict[str, _FlowState]:
 		"""
 		Flow states through one block until they are stable.
 
-		`live_exits` names the ways out that exist here, with the refs used after each.  Returns the states of those that
-		are reached.  A nested flow starts in the middle of the block that contains it and restores that block's context.
+		`live_exits` names the ways out that exist here, with the refs used after each; `exit_uses` finds such a use.
+		Returns the states of those that are reached.  A nested flow starts in the middle of the block that contains it and restores that block's context.
 		"""
 		blocks, entry_id, scopes, exit_ids = self._build_cfg(block, exits=list(live_exits), nested=nested)
-		saved = (self._ref_live_in, self._ref_live_out, self._ref_live_after_stmt, self._ref_witness_in, self._unused_ref_scopes, self._outer_unused_refs, self._block_facts_in, self._early_exits, self.diagnostics)
+		saved = (self._ref_live_in, self._ref_live_out, self._ref_live_after_stmt, self._flow, self._unused_ref_scopes, self._outer_unused_refs, self._block_facts_in, self._early_exits, self.diagnostics)
 		outer_block = self._current_block_id
 		base_facts = (self._block_facts_in or {}).get(outer_block, set()) if nested else set()
-		outer_witness = (self._ref_witness_in or {}).get(outer_block, {}) if nested else {}
 		if nested:
 			self._outer_unused_refs = self._outer_unused_refs | set(self._unused_ref_scopes)
 		# Borrow bindings live until last use within their lexical scope.  Each nested HIR block corresponds to a set of CFG
 		# blocks; `scopes` approximates the lexical scopes by those sets.
-		self._build_regions(list(blocks.values()), scopes, {exit_ids[name]: live for name, live in live_exits.items()}, outer_witness)
+		self._build_regions(list(blocks.values()), scopes, {exit_ids[name]: live for name, live in live_exits.items()})
+		self._flow = _Flow(blocks, {exit_ids[name]: find for name, find in exit_uses.items()})
 		self._block_facts_in = self._build_block_facts(list(blocks.values()), base_facts)
 		reached: Dict[int, _FlowState] = {entry_id: in_state}
 		found: Dict[int, List[Diagnostic]] = {}
+		growths: Dict[int, int] = {}
 		worklist = [entry_id]
 		while worklist:
 			bid = worklist.pop()
@@ -3198,9 +3275,13 @@ class BorrowChecker:
 				prev = reached.get(succ)
 				merged = self._merge_states(prev if prev is not None else _FlowState(), state, succ)
 				if merged != prev:
+					# A state only grows: each time by a loan, or by a place that is new or moves up in `merge_place_state`.
+					growths[succ] = growths.get(succ, 0) + 1
+					if growths[succ] > len(merged.loans) + 3 * len(merged.place_states) + _FIXED_POINT_SLACK:
+						raise _NotConverged("move and loan states")
 					reached[succ] = merged
 					worklist.append(succ)
-		self._ref_live_in, self._ref_live_out, self._ref_live_after_stmt, self._ref_witness_in, self._unused_ref_scopes, self._outer_unused_refs, self._block_facts_in, self._early_exits, self.diagnostics = saved
+		self._ref_live_in, self._ref_live_out, self._ref_live_after_stmt, self._flow, self._unused_ref_scopes, self._outer_unused_refs, self._block_facts_in, self._early_exits, self.diagnostics = saved
 		self.diagnostics.extend(chain.from_iterable(found.values()))
 		return {name: reached[exit_id] for name, exit_id in exit_ids.items() if exit_id in reached}
 
