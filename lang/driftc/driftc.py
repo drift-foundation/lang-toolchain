@@ -192,6 +192,7 @@ from lang.driftc.traits.world import TypeKey, TraitKey, type_key_from_typeid
 from lang.driftc.traits.solver import Env as TraitEnv, ProofStatus, prove_is
 from lang.codegen.llvm import lower_module_to_llvm, ENTRY_WRAPPER_IMPLICIT_DEPS
 from lang.codegen.llvm.test_utils import host_word_bits
+from lang.test_support.drift_tmp import tool_scratch
 from lang.language_runtime import (
 	build_runtime_archive,
 	get_runtime_sources,
@@ -14815,7 +14816,8 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 		alloc_track_enabled=False,
 	)
 	try:
-		with _events.timed("runtime_archive_build"):
+		# Clang preprocesses .S through a temporary assembly file even with -c.
+		with tool_scratch(), _events.timed("runtime_archive_build"):
 			archive_path = build_runtime_archive(ROOT, clang=clang, variant=variant)
 	except Exception as ex:
 		msg = f"runtime archive build failed: {ex}"
@@ -14845,7 +14847,8 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 			"-o",
 			str(ir_obj),
 		]
-		ir_compile = subprocess.run(ir_compile_cmd, capture_output=True, text=True, cwd=ROOT)
+		with tool_scratch():
+			ir_compile = subprocess.run(ir_compile_cmd, capture_output=True, text=True, cwd=ROOT)
 		if ir_compile.returncode != 0:
 			msg = f"clang failed: {ir_compile.stderr.strip()}"
 			if args.json:
@@ -14907,7 +14910,8 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 		for _plib in _pkg_native_libs:
 			link_cmd.extend([f"-l{_plib}"])
 	print("[driftc] link:", " ".join(link_cmd), file=sys.stderr)
-	with _events.timed("link"):
+	# The combined IR compile and link puts its intermediate object in TMPDIR.
+	with tool_scratch(), _events.timed("link"):
 		link_res = subprocess.run(link_cmd, capture_output=True, text=True, cwd=ROOT)
 	if link_res.returncode != 0:
 		msg = f"clang failed: {link_res.stderr.strip()}"

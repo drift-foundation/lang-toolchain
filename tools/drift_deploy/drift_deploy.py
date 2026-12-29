@@ -17,10 +17,12 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
 from lang.driftc import _events as _events
+from lang.test_support.drift_tmp import drift_mkstemp, tool_scratch
 from tools.drift_deploy.build_cmd import UserPath, build_app_cmd, build_package_cmd, resolve_driftc
 from tools.drift_deploy.lockfile import (
 	expand_to_dep_flags,
@@ -832,7 +834,7 @@ def _build_package(
 		# mkstemp returns (fd, path); close the fd to avoid leaking
 		# descriptors across artifacts.  driftc overwrites the file
 		# via Path.write_text() once the child compile finishes.
-		_fd, _path = tempfile.mkstemp(  # drift-tmp-root-audit: allow tmpdir-env gates export TMPDIR=session root; standalone deploys keep the system default
+		_fd, _path = drift_mkstemp(
 			prefix=f"drift-deploy-{art.name}-{timing_prefix.replace('.', '-')}-",
 			suffix=".timing.json",
 		)
@@ -900,7 +902,7 @@ def _build_app(
 		# mkstemp returns (fd, path); close the fd to avoid leaking
 		# descriptors across artifacts.  driftc overwrites the file
 		# via Path.write_text() once the child compile finishes.
-		_fd, _path = tempfile.mkstemp(  # drift-tmp-root-audit: allow tmpdir-env gates export TMPDIR=session root; standalone deploys keep the system default
+		_fd, _path = drift_mkstemp(
 			prefix=f"drift-deploy-{art.name}-{timing_prefix.replace('.', '-')}-",
 			suffix=".timing.json",
 		)
@@ -1704,7 +1706,7 @@ def _run_baseline_smoke_package(
 	# Path.write_text() when the child compile finishes.
 	timing_out_path: Path | None = None
 	if timing:
-		_fd, _path = tempfile.mkstemp(  # drift-tmp-root-audit: allow tmpdir-env gates export TMPDIR=session root; standalone deploys keep the system default
+		_fd, _path = drift_mkstemp(
 			prefix=f"drift-deploy-{art.name}-smoke-compile-",
 			suffix=".timing.json",
 		)
@@ -2533,7 +2535,8 @@ def run(argv: list[str] | None = None) -> int:
 	args = parser.parse_args(argv)
 
 	try:
-		return _run_impl(args)
+		with tool_scratch() if args.timing else nullcontext():
+			return _run_impl(args)
 	except DeployError as e:
 		print(f"error: {e}", file=sys.stderr)
 		return 1

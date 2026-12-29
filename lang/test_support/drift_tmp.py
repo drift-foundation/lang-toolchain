@@ -43,20 +43,18 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 _ENV = "DRIFT_TMP_ROOT"
 _KEEP_ENV = "DRIFT_KEEP_TMP"
+_DEFAULT_BASE = Path("/tmp/drift/ttl/1d")  # drift-tmp-root-audit: allow Drift's daily scratch bucket
 
 # A kept session older than this is deleted when a later session starts.
 RETENTION_DAYS = 7
 
-# The names session_root() gives: session-<pid>-<unix start time>.
+# Only prune sessions under a dedicated test base, never a shared TMPDIR.
 _SESSION_NAME_RE = re.compile(r"session-(\d+)-(\d+)")
-
-
-def _resolve_user() -> str:
-	return os.environ.get("USER") or os.environ.get("LOGNAME") or "unknown"
 
 
 def session_root(base: "str | os.PathLike[str] | None" = None) -> Path:
@@ -64,18 +62,14 @@ def session_root(base: "str | os.PathLike[str] | None" = None) -> Path:
 
 	If $DRIFT_TMP_ROOT is already set (parent shell, agent harness, or an
 	earlier call in this process), reuse it verbatim — a user override
-	always wins.  Otherwise pick a fresh
-	``<base>/session-$PID-$timestamp`` when ``base`` is given, falling
-	back to ``/tmp/drift-$USER/session-$PID-$timestamp`` when it is  ## drift-tmp-root-audit: allow namespace docstring
-	not, and export the choice so child processes inherit the same root.
+	always wins.  Otherwise create a session and export the choice so
+	child processes inherit the same root.
 
-	``base`` exists for REPO GATE entrypoints (root ``conftest.py``, the
-	e2e runners, repo tooling): they pass a repo-local, disk-backed
-	``<repo>/build/tmp`` so full-suite compiles (.ll scratch, objects,
-	package builds, pytest tmp_path trees) cannot exhaust a
-	memory-backed /tmp.  Direct/non-repo tooling that calls
-	``session_root()`` with no ``base`` keeps the legacy /tmp namespace;
-	the janitor-safe ``session-*`` layout is identical under either root.
+	Repo gates pass a disk-backed ``<repo>/build/tmp`` base for their
+	``session-$PID-$timestamp`` directories.  Without a base, use
+	``$TMPDIR/drift-session-$PID-$timestamp`` to distinguish Drift scratch
+	from other tools in the caller's bucket.  An unset, empty or plain
+	/tmp TMPDIR selects Drift's daily bucket with the session- prefix.
 
 	The returned directory exists.  A picked one is always new: a name that
 	is already taken (another container sharing ``base`` can have the same
@@ -86,14 +80,18 @@ def session_root(base: "str | os.PathLike[str] | None" = None) -> Path:
 		p = Path(root)
 		p.mkdir(parents=True, exist_ok=True)
 		return p
+	prefix = "session"
 	if base is None:
-		# The one legitimate hard-coded /tmp/ literal in the repo: this  # drift-tmp-root-audit: allow namespace origin comment
-		# helper IS the source of truth for the DRIFT_TMP_ROOT namespace.
-		base = f"/tmp/drift-{_resolve_user()}"  # drift-tmp-root-audit: allow namespace origin
+		tmpdir = os.environ.get("TMPDIR")
+		if tmpdir and Path(tmpdir).resolve() != Path("/tmp").resolve():
+			base = Path(tmpdir).absolute()
+			prefix = "drift-session"
+		else:
+			base = _DEFAULT_BASE
 	Path(base).mkdir(parents=True, exist_ok=True)
 	stamp = int(time.time())
 	while True:
-		p = Path(base) / f"session-{os.getpid()}-{stamp}"
+		p = Path(base) / f"{prefix}-{os.getpid()}-{stamp}"
 		try:
 			p.mkdir()  # exclusive: fails if the name exists
 			break
@@ -101,6 +99,30 @@ def session_root(base: "str | os.PathLike[str] | None" = None) -> Path:
 			stamp += 1
 	os.environ[_ENV] = str(p)
 	return p
+
+
+@contextmanager
+def tool_scratch(base: "str | os.PathLike[str] | None" = None):
+	"""Give CLI subprocesses that only read TMPDIR the Drift session root.
+
+	Restore the process environment even on failure. Only remove an empty
+	root we created here. Caller-owned roots and test sessions retain their
+	own lifecycle, and leftover artifacts remain available for inspection.
+	"""
+	previous = {key: os.environ.get(key) for key in (_ENV, "TMPDIR")}
+	root = session_root(base=base).absolute()
+	try:
+		os.environ["TMPDIR"] = str(root)
+		yield root
+	finally:
+		for key, value in previous.items():
+			if value is None:
+				os.environ.pop(key, None)
+			else:
+				os.environ[key] = value
+		if not previous[_ENV]:
+			with suppress(OSError):
+				root.rmdir()
 
 
 def drift_tempdir(prefix: str = "tmp", suffix: str = "") -> "tempfile.TemporaryDirectory[str]":
@@ -297,4 +319,4 @@ def begin_session(base: "str | os.PathLike[str]") -> TmpSession:
 	return TmpSession(base)
 
 
-__all__ = ("RETENTION_DAYS", "TmpSession", "begin_session", "prune_old_sessions", "session_root", "drift_tempdir", "drift_mkdtemp", "drift_mkstemp")
+__all__ = ("RETENTION_DAYS", "TmpSession", "begin_session", "prune_old_sessions", "session_root", "tool_scratch", "drift_tempdir", "drift_mkdtemp", "drift_mkstemp")

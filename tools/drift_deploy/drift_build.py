@@ -25,9 +25,11 @@ import shutil
 import subprocess
 import sys
 from typing import Any
+from contextlib import nullcontext
 from pathlib import Path
 
 from lang.driftc import _events as _events
+from lang.test_support.drift_tmp import drift_mkstemp, tool_scratch
 from tools.drift_deploy.build_cmd import UserPath, build_app_cmd, build_package_cmd, resolve_driftc
 from tools.drift_deploy.lockfile import read_lock, verify_lock_compatibility
 from tools.drift_deploy.manifest import (
@@ -499,7 +501,8 @@ def run(argv: list[str] | None = None) -> int:
 	args = parser.parse_args(argv)
 
 	try:
-		return _run_impl(args, extra_flags)
+		with tool_scratch() if args.timing else nullcontext():
+			return _run_impl(args, extra_flags)
 	except BuildError as e:
 		print(f"error: {e}", file=sys.stderr)
 		return 1
@@ -663,12 +666,11 @@ def _run_impl(args: argparse.Namespace, extra_flags: list[str]) -> int:
 		combined_extra.extend(["--sanitize", args.sanitize])
 	if build_timing_enabled:
 		wrapper_sink = _events.EventSink()
-		import tempfile as _tf
 		# mkstemp returns (fd, path); close the fd to avoid leaking
 		# descriptors across repeated build invocations.  driftc will
 		# overwrite the file via Path.write_text() once the compile
 		# finishes.
-		_fd, _path = _tf.mkstemp(
+		_fd, _path = drift_mkstemp(
 			prefix=f"drift-build-{art.name}-",
 			suffix=".timing.json",
 		)

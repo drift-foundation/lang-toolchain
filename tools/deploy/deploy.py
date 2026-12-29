@@ -203,8 +203,10 @@ def _build_runtime_archives(repo_root: Path, clang: str) -> None:
 	sys.path.insert(0, str(repo_root))
 	try:
 		from lang.language_runtime import build_runtime_archive
-		for variant in RUNTIME_VARIANTS:
-			build_runtime_archive(repo_root, clang=clang, variant=variant)
+		from lang.test_support.drift_tmp import tool_scratch
+		with tool_scratch(base=repo_root / "build" / "tmp"):
+			for variant in RUNTIME_VARIANTS:
+				build_runtime_archive(repo_root, clang=clang, variant=variant)
 	finally:
 		sys.path.pop(0)
 

@@ -228,7 +228,9 @@ def prebuild_runtime(root: Path, extra_args=()) -> dict:
 	clang = cc.resolve_clang()
 	if clang is None:
 		raise RuntimeError("clang not available — cannot prebuild the runtime archive")
-	archive_path = Path(build_runtime_archive(root, clang=clang, variant=variant))
+	from lang.test_support.drift_tmp import tool_scratch
+	with tool_scratch(base=root / "build" / "tmp"):
+		archive_path = Path(build_runtime_archive(root, clang=clang, variant=variant))
 	cache_root = runtime_archive_cache_root(root)
 	return {
 		"variant": variant,

@@ -94,6 +94,12 @@ def bundle_compiler(repo_root: Path, dist: Path) -> None:
 		if src.exists():
 			shutil.copy2(str(src), str(compiler_lib / "lang" / top_mod))
 
+	# Build and deploy timing files use the shared scratch helper. Ship
+	# just that module, without the test suite or checker test helpers.
+	support = compiler_lib / "lang" / "test_support"
+	support.mkdir(exist_ok=True)
+	shutil.copy2(repo_root / "lang" / "test_support" / "drift_tmp.py", support)
+
 	# Stamp the source commit into the bundled versions.py so that deployed
 	# toolchains report the exact commit they were built from.
 	bundled_versions = compiler_lib / "lang" / "versions.py"
@@ -385,8 +391,8 @@ _EXAMPLES_README = """\
 Compile and run:
 
 ```bash
-driftc examples/hello.drift -o /tmp/hello   # drift-tmp-root-audit: allow docstring example
-/tmp/hello                                   # drift-tmp-root-audit: allow docstring example
+driftc examples/hello.drift -o hello
+./hello
 ```
 
 Expected output: `hello, drift!` with exit code 0.

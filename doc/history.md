@@ -985,6 +985,19 @@ Tests: `lang/tests/driver/test_generic_interface_impl_target.py`.
 `lang/tests/driver/test_require_interface_impl.py` now expects the header
 error.
 
+### Direct tooling uses the caller’s scratch bucket
+
+Downstream teams should set `TMPDIR` to their own TTL bucket, for example
+`/tmp/<team>/ttl/4h`, before running Drift tools. Direct sessions now use
+`$TMPDIR/drift-session-<pid>-<stamp>`. With `TMPDIR` unset, empty or set
+to `/tmp`, they use `/tmp/drift/ttl/1d/session-<pid>-<stamp>`. Clang
+intermediates and timing files from `drift build` and `drift deploy`
+follow the same rule. Run `tools/drift_janitor.sh` with the same `TMPDIR`
+to preview stale sessions.
+
+An explicit `DRIFT_TMP_ROOT` still wins. Repo gates keep using
+`build/tmp` and retain failed sessions as before.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

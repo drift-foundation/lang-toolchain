@@ -2,41 +2,41 @@
 
 ## Invariant
 
-> Any artifact a Drift process writes under `/tmp` must live inside a
-> predictable Drift-owned namespace, so a janitor can later sweep it
-> regardless of whether the process exited cleanly, was OOM-killed, or
-> was SIGKILLed.
+> Keep session scratch together under `$DRIFT_TMP_ROOT`. On the host,
+> each team owns its own subtree of `/tmp`. Never create loose files or
+> session directories at the top of `/tmp`.
 
-The motivation is **not** graceful cleanup. `/tmp` is tmpfs (RAM-backed)
-on most Linux setups, and cleanup hooks — `try/finally`,
-`tempfile.TemporaryDirectory`, shell `trap` — do not run on `SIGKILL` or
-OOM-kill. A predictable namespace is the only reliable safety net.
+The host's `/tmp` is a 20 GiB tmpfs. A process killed by SIGKILL or the
+OOM killer cannot run cleanup hooks. A session directory gives the host
+cleaner and the Drift janitor a unit they can reclaim.
 
 ## Namespace
 
-`$DRIFT_TMP_ROOT` is the canonical env var. If set, all Drift tooling
-honors it verbatim — a user override always wins. If unset, the helper
-picks a `session-$PID-$timestamp` dir and writes the chosen value back
-into `os.environ` so child processes inherit it. WHERE that session dir
-lands depends on the entrypoint:
+An explicit nonempty `DRIFT_TMP_ROOT` always wins. The helper creates
+that directory if needed and uses it verbatim. Otherwise `session_root()`
+creates a fresh directory and exports its path as `DRIFT_TMP_ROOT` for
+child processes. The first applicable row wins.
 
-```
-<repo>/build/tmp/session-$PID-$timestamp/     # repo gates (default)
-/tmp/drift-$USER/session-$PID-$timestamp/     # direct/non-repo tooling
-```
+| Condition | Session directory |
+|---|---|
+| Repo gate supplies `base=<repo>/build/tmp` | `<repo>/build/tmp/session-$PID-$timestamp` |
+| No base, caller sets a team `TMPDIR` | `$TMPDIR/drift-session-$PID-$timestamp` |
+| No base, `TMPDIR` unset, empty or plain `/tmp` | `/tmp/drift/ttl/1d/session-$PID-$timestamp` |
 
-**Repo gate entrypoints** (root `conftest.py`, the e2e runners,
-`tools/deps_check.py`) pass `base=<repo>/build/tmp` to `session_root()`,
-so full gates scratch on **repo-local disk**, not tmpfs. Rationale: a
-full-suite run writes enough `.ll` scratch, objects, package builds, and
-pytest `tmp_path` trees to exhaust a memory-backed `/tmp` — the
-2026-07-08 full gate died on ENOSPC mid-compile exactly this way. The
-`session-*` layout (and thus janitor semantics) is identical under
-either root; `build/` is gitignored.
+Repo gates (root `conftest.py`, e2e runners and `tools/deps_check.py`)
+use disk-backed `build/tmp` because full-suite compiler output can
+exhaust tmpfs. Test entrypoints delete their own root after a clean run.
+A failed run or `DRIFT_KEEP_TMP=1` keeps it and prints its path to stderr
+when Python can run the exit handler. A caller-supplied root stays under
+the caller's control. Host TTL cleanup still applies to retained scratch.
 
-Tooling invoked outside the repo gates (or anything calling
-`session_root()` with no `base`) keeps the legacy `/tmp/drift-$USER/`
-namespace.
+Native compiler steps set `TMPDIR` to the absolute session root while
+clang runs. This covers both the object produced during a combined
+compile and link and temporary assembly from preprocessing runtime
+sources. Timed `drift build` and `drift deploy` commands share their
+session with child compilers. These tools restore the previous environment
+and remove any empty session directory they created. They leave
+caller-owned roots and nonempty directories in place.
 
 ## Rules
 
@@ -44,10 +44,8 @@ namespace.
    `$DRIFT_TMP_ROOT`. Pass `dir=session_root()` to
    `tempfile.TemporaryDirectory` / `mkdtemp` / `mkstemp`, or use the
    `drift_*` wrappers (below).
-2. `tempfile.TemporaryDirectory()` (no `dir=`) is **fine in practice**
-   only because the top-level `conftest.py` sets `tempfile.tempdir`
-   and `TMPDIR` to the session root — but write new code with an
-   explicit `dir=session_root()` for greppability.
+2. Use an explicit `dir=session_root()` even under pytest. The top-level
+   `conftest.py` pins `tempfile.tempdir` and sets `TMPDIR` if absent.
 3. Pytest tests should keep using `tmp_path` / `tmp_path_factory`. The
    `conftest.py` sets `PYTEST_DEBUG_TEMPROOT=$DRIFT_TMP_ROOT/pytest`
    so these land inside the Drift namespace automatically.
@@ -97,7 +95,11 @@ pub fn main() nothrow -> Int {
 `env.drift_tmp_path(name)` returns `$DRIFT_TMP_ROOT/<name>` when the
 env var is set (the normal case under pytest / the e2e runner / any
 process launched via Drift tooling) and falls back to `/tmp/<name>`
-for direct manual invocation outside a Drift session.
+for direct manual invocation outside a Drift session. This standalone
+fallback does not follow the team policy. Set `DRIFT_TMP_ROOT` before
+launching such a program. For runtime liveness dumps set
+`DRIFT_LIVENESS_DUMP_DIR` to the session root or supply an explicit
+`DRIFT_LIVENESS_JSON_PATH` there.
 
 ## Static audit
 
@@ -140,47 +142,53 @@ Use **only** for genuinely safe cases:
 
 Any other use is a regression.
 
-## Setup (interactive shells, agents, downstream projects)
+## Setup for downstream teams
+
+Set `TMPDIR` to your team's TTL bucket before launching Drift tools.
+For example, replace `myteam` with your team name.
 
 ```bash
-export DRIFT_TMP_ROOT="/tmp/drift-$USER/session-$$-$(date +%s)"
-mkdir -p "$DRIFT_TMP_ROOT"
-# trap-based cleanup is welcome but not load-bearing — the janitor is
-# the actual safety net.
+export TMPDIR=/tmp/myteam/ttl/4h
 ```
 
-For pytest invocations driven outside this repo, also set:
+The host removes a scratch entry when nothing inside it has changed for
+its bucket's interval (`15m`, `1h`, `4h` or `1d`). Use
+`/tmp/<team>/keeper/` for items that require no TTL. The host-wide
+`/tmp/keepers` directory is reserved for flocker locks.
+
+To manage a session explicitly for standalone programs or external
+pytest runs, create a fresh directory inside the bucket. An existing
+`DRIFT_TMP_ROOT` takes precedence over `TMPDIR`.
 
 ```bash
+mkdir -p "$TMPDIR"
+export DRIFT_TMP_ROOT="$TMPDIR/drift-session-$$-$(date +%s)"
+mkdir "$DRIFT_TMP_ROOT" || exit 1
 export PYTEST_DEBUG_TEMPROOT="$DRIFT_TMP_ROOT/pytest"
 export TMPDIR="$DRIFT_TMP_ROOT"
 ```
 
 ## Janitor
 
-`tools/drift_janitor.sh` sweeps session dirs older than 6 hours by
-default. Dry-run is the default:
+`tools/drift_janitor.sh` previews direct child directories whose mtime
+is older than six hours. Use the same `TMPDIR` as the direct tooling
+run. In a shared bucket the janitor matches only
+`drift-session-<pid>-<stamp>`. With an unset, empty or plain `/tmp`
+value it uses `/tmp/drift/ttl/1d`. That bucket and dedicated `--base`
+directories also admit `session-<pid>-<stamp>`. Both fields must be
+numeric. The janitor ignores symlink entries.
 
 ```bash
-# preview (no deletion)
 tools/drift_janitor.sh
-
-# apply
-tools/drift_janitor.sh --apply
-
-# tune the age threshold
-tools/drift_janitor.sh --minutes 1440 --apply   # 24h
+tools/drift_janitor.sh --minutes 1440 --apply
+tools/drift_janitor.sh --base "$PWD/build/tmp"
 ```
 
-The underlying find pattern is hard-coded to `session-*` under
-`/tmp/drift-$USER/`, with `-xdev -prune`, so the janitor cannot
-accidentally touch anything outside the Drift namespace.
-
-Repo-local gate sessions (`build/tmp/session-*`) are NOT swept by the
-janitor — they are disk-backed, so stale ones are a disk-space concern,
-not a wedge-the-box concern. Reclaim them with `rm -rf build/tmp` (or
-any build-dir clean); nothing outside the current run holds state
-there.
+Use `--base` only for a dedicated directory. To sweep a different shared
+bucket, set `TMPDIR` for that command. Check the preview before applying
+a sweep. The manual age check uses directory mtime and can include a
+running session. Repo gates separately prune week-old, inactive sessions
+under their own base at startup.
 
 ## Related env vars (unchanged)
 

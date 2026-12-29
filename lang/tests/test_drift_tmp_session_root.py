@@ -8,9 +8,8 @@ Contract:
   2. With the env unset and `base` given, the session dir lands under
      `base` with the janitor-safe `session-<pid>-<ts>` layout, and the
      choice is exported so children inherit it.
-  3. With the env unset and no `base`, the legacy `/tmp/drift-$USER/`  ## drift-tmp-root-audit: allow docs contract description
-     namespace still applies (non-repo/direct tooling keeps its
-     behavior).
+  3. Without either, use drift-session-* in the caller's TMPDIR or
+     session-* in Drift's own daily bucket for an unset or plain /tmp.
 
 These tests must not disturb the ambient session root, so they
 save/restore the env var around each scenario (the module under test
@@ -62,18 +61,27 @@ def test_base_used_when_env_unset(_isolated_env, tmp_path: Path) -> None:
 	assert os.environ[_ENV] == str(got)
 
 
-def test_legacy_tmp_namespace_without_base(_isolated_env) -> None:
+@pytest.mark.parametrize("setting", ["team", None, "/tmp"])
+def test_tmp_namespace_without_base(_isolated_env, tmp_path: Path, monkeypatch, setting) -> None:
+	from lang.test_support import drift_tmp
+
+	team = tmp_path / "team" / "ttl" / "4h"
+	default = tmp_path / "drift" / "ttl" / "1d"
+	monkeypatch.setattr(drift_tmp, "_DEFAULT_BASE", default)
+	monkeypatch.setattr(drift_tmp.time, "time", lambda: 2000000000.5)
+	if setting is None:
+		monkeypatch.delenv("TMPDIR", raising=False)
+	else:
+		monkeypatch.setenv("TMPDIR", str(team) if setting == "team" else setting)
 	os.environ.pop(_ENV, None)
 	got = session_root()
-	try:
-		assert str(got).startswith("/tmp/drift-"), got  # drift-tmp-root-audit: allow negative-test asserts the legacy namespace shape, dir created then removed
-		assert _SESSION_RE.match(got.name), got.name
-	finally:
-		# Don't leave an empty legacy session dir behind.
-		try:
-			got.rmdir()
-		except OSError:
-			pass
+	name = f"session-{os.getpid()}-2000000000"
+	assert got == (team / f"drift-{name}" if setting == "team" else default / name)
+	assert got.is_dir() and os.environ[_ENV] == str(got)
+
+	override = tmp_path / "caller"
+	os.environ[_ENV] = str(override)
+	assert session_root() == override and override.is_dir()
 
 
 def test_second_call_reuses_first_choice(_isolated_env, tmp_path: Path) -> None:
