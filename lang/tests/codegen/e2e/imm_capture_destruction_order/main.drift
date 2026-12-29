@@ -1,0 +1,162 @@
+// The captures of an immediately called lambda are destroyed after its body's locals and its parameters, the last one of
+// the capture list first.  They used to be destroyed before the parameters.  The variables are declared `m, z, a`: neither
+// that order nor its reverse is the order of the names.  The `permuted_*` functions list them in another order than they are
+// declared: the list decides, for the evaluation (left to right) and for the destruction.  The order of the declarations
+// used to decide both.
+// A captured value that the body moves on one path only is destroyed at the same place on the other path.  It used to
+// be destroyed on neither.
+module main;
+import std.core as core;
+import std.concurrent as conc;
+import std.core.shareable as shareable;
+import std.console as console;
+
+pub error Odd { n: Int }
+
+pub struct D { pub name: String }
+implement core.Destructible for D {
+	pub fn destroy(var self: D) nothrow -> Void { console.println(f"  drop {self.name}"); return; }
+}
+struct Holder { d: D }
+// Prints when a second owner is made, so that the evaluation order of a capture list shows.
+pub struct S { pub name: String }
+implement core.Destructible for S {
+	pub fn destroy(var self: S) nothrow -> Void { console.println(f"  drop {self.name}"); return; }
+}
+implement shareable.Share for S {
+	pub fn share(self: &S) nothrow -> S { console.println(f"  share {self.name}"); return S(name = self.name + "2"); }
+}
+
+fn mk(s: String) nothrow -> D { return D(name = s + "_"); }
+fn some(s: String) nothrow -> Optional<D> { return Optional::Some(mk(s)); }
+fn list(s: String) nothrow -> Array<D> { var a: Array<D> = []; a.push(mk(s)); return move a; }
+fn eat(d: D) nothrow -> Int { return d.name.byte_length(); }
+fn odd(n: Int) -> Int { if n == 1 { throw Odd(n = n); } return n; }
+fn say(s: String) nothrow -> Void { console.println(f"  {s}"); return; }
+
+fn block_body() nothrow -> Int {
+	val m = mk("cap_m"); val z = mk("cap_z"); val a = mk("cap_a");
+	return (|p: D, q: D| captures(move m, move z, move a) nothrow => { val b = mk("body_b"); val c = mk("body_c"); return 0; })(mk("par_p"), mk("par_q"));
+}
+
+fn expression_body() nothrow -> Int {
+	val m = mk("cap_m"); val z = mk("cap_z"); val a = mk("cap_a");
+	return (|p: D| captures(move m, move z, move a) nothrow => z.name.byte_length())(mk("par_p"));
+}
+
+fn void_body() nothrow -> Int {
+	val m = mk("cap_m"); val z = mk("cap_z");
+	(|p: D| captures(move m, move z) nothrow => { say("body"); })(mk("par_p"));
+	return 0;
+}
+
+// The parameter and the captures of the kinds that own a `D` indirectly.
+fn other_kinds() nothrow -> Int {
+	val m = some("cap_optional"); val z = list("cap_array"); val a = Holder(d = mk("cap_struct")); val r = conc.arc(mk("cap_arc"));
+	(|p: Optional<D>, q: Array<D>, s: Holder| captures(move m, move z, move a, move r) nothrow => { val b = mk("body_b"); return 0; })(some("par_optional"), list("par_array"), Holder(d = mk("par_struct")));
+	return 0;
+}
+
+// The lambda holds the last stake of `r`.
+fn shared() nothrow -> Int {
+	val r = conc.arc(mk("cap_arc")); val a = mk("cap_a");
+	return (|p: D, q: conc.Arc<D>| captures(share r, move a) nothrow => { return 0; })(mk("par_p"), move r);
+}
+
+fn moved_on_one_path(k: Bool) nothrow -> Int {
+	val m = mk("cap_m"); val z = mk("cap_z"); val a = mk("cap_a");
+	return (|p: D| captures(copy k, move m, move z, move a) nothrow => { val b = mk("body_b"); if k { eat(move z); } say("after if"); return 0; })(mk("par_p"));
+}
+
+fn implicit_moved_on_one_path(k: Bool) nothrow -> Int {
+	val m = mk("cap_m");
+	return (|p: D| nothrow => { val b = mk("body_b"); if k { eat(move m); } say("after if"); return 0; })(mk("par_p"));
+}
+
+fn moved_then_replaced(k: Bool) nothrow -> Int {
+	var m = mk("cap_old"); val z = mk("cap_z");
+	return (|p: D| captures(copy k, move m, move z) nothrow => { if k { eat(move m); } m = mk("cap_new"); say("replaced"); return 0; })(mk("par_p"));
+}
+
+fn returned() nothrow -> Int {
+	val m = mk("cap_m"); val z = mk("cap_z");
+	val r = (|p: D| captures(move m, move z) nothrow => { return move z; })(mk("par_p"));
+	say("returned");
+	return 0;
+}
+
+fn throws_out(n: Int) nothrow -> Int {
+	val m = mk("cap_m"); val z = mk("cap_z");
+	return try (|p: D| captures(copy n, move m, move z) => { val b = mk("body_b"); return odd(n); })(mk("par_p")) catch { say("handler"); 0 };
+}
+
+fn nested() nothrow -> Int {
+	val m = mk("cap_m"); val z = mk("cap_z");
+	return (|p: D| captures(move m, move z) nothrow => { val r = (|q: D| captures(move m) nothrow => { return 0; })(mk("inner_par")); say("outer goes on"); return r; })(mk("par_p"));
+}
+
+fn permuted_block() nothrow -> Int {
+	val m = mk("cap_m"); val z = mk("cap_z"); val a = mk("cap_a");
+	return (|p: D, q: D| captures(move z, move a, move m) nothrow => { val b = mk("body_b"); val c = mk("body_c"); return 0; })(mk("par_p"), mk("par_q"));
+}
+
+fn permuted_reversed() nothrow -> Int {
+	val m = mk("cap_m"); val z = mk("cap_z"); val a = mk("cap_a");
+	return (|p: D| captures(move a, move z, move m) nothrow => z.name.byte_length())(mk("par_p"));
+}
+
+// Every kind of capture, the borrowed one between the others; `n` and `t` are used, so that a mixed up slot shows in the sum.
+fn permuted_kinds() nothrow -> Int {
+	val n = 5; val m = mk("cap_m"); val t = "t" + "ext"; val r = conc.arc(mk("cap_arc")); val z = some("cap_z"); var w = 1;
+	val k = (|p: D| captures(move z, share r, copy t, &mut w, move m, copy n) nothrow => { *w = *w + n; return n * 100 + t.byte_length() * 10 + m.name.byte_length(); })(mk("par_p"));
+	say(f"{k} {w}");
+	return 0;
+}
+
+fn permuted_share() nothrow -> Int {
+	val m = S(name = "cap_" + "m"); val z = S(name = "cap_" + "z"); val a = S(name = "cap_" + "a");
+	(|p: D| captures(share z, share a, share m) nothrow => { say(z.name); say(a.name); say(m.name); })(mk("par_p"));
+	return 0;
+}
+
+fn permuted_moved_on_one_path(k: Bool) nothrow -> Int {
+	val m = mk("cap_m"); val z = mk("cap_z"); val a = mk("cap_a");
+	return (|p: D| captures(move z, move a, move m, copy k) nothrow => { if k { eat(move a); } say("after if"); return 0; })(mk("par_p"));
+}
+
+fn permuted_throws_out() nothrow -> Int {
+	val m = mk("cap_m"); val z = mk("cap_z"); val a = mk("cap_a");
+	return try (|p: D| captures(move z, move a, move m) => { val b = mk("body_b"); return odd(1); })(mk("par_p")) catch { say("handler"); 0 };
+}
+
+fn permuted_nested() nothrow -> Int {
+	val m = mk("cap_m"); val z = mk("cap_z"); val a = mk("cap_a"); val o = mk("cap_o");
+	return (|p: D| captures(move z, move o, move a, move m) nothrow => { val r = (|q: D| captures(move a, move m, move z) nothrow => { return 0; })(mk("inner_par")); say("outer goes on"); return r; })(mk("par_p"));
+}
+
+pub fn main() nothrow -> Int {
+	console.println("block_body"); block_body();
+	console.println("expression_body"); expression_body();
+	console.println("void_body"); void_body();
+	console.println("other_kinds"); other_kinds();
+	console.println("shared"); shared();
+	console.println("moved_on_one_path true"); moved_on_one_path(true);
+	console.println("moved_on_one_path false"); moved_on_one_path(false);
+	console.println("implicit_moved_on_one_path true"); implicit_moved_on_one_path(true);
+	console.println("implicit_moved_on_one_path false"); implicit_moved_on_one_path(false);
+	console.println("moved_then_replaced true"); moved_then_replaced(true);
+	console.println("moved_then_replaced false"); moved_then_replaced(false);
+	console.println("returned"); returned();
+	console.println("throws_out 1"); throws_out(1);
+	console.println("throws_out 0"); throws_out(0);
+	console.println("nested"); nested();
+	console.println("permuted_block"); permuted_block();
+	console.println("permuted_reversed"); permuted_reversed();
+	console.println("permuted_kinds"); permuted_kinds();
+	console.println("permuted_share"); permuted_share();
+	console.println("permuted_moved_on_one_path true"); permuted_moved_on_one_path(true);
+	console.println("permuted_moved_on_one_path false"); permuted_moved_on_one_path(false);
+	console.println("permuted_throws_out"); permuted_throws_out();
+	console.println("permuted_nested"); permuted_nested();
+	return 0;
+}

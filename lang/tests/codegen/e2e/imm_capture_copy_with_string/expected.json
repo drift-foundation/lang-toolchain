@@ -1,0 +1,5 @@
+{
+  "description": "An immediately called lambda captures a Copy struct or variant that holds a String by copy: the enclosing function and the body each release their own copy once.",
+  "exit_code": 0,
+  "stdout": "read 33\nunused 13\nexpression_body 33\nwith_parameter 43\nmoved_out 33\nmoved_on_one_path 53 53\nreturned 33\nreplaced 63\nin_a_loop 93\ntwo_lambdas 33\nthrows_out 73\nnested_fields 73\noptional 44\nby_move 33\n"
+}

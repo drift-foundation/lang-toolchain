@@ -5620,8 +5620,9 @@ class HIRToMIR:
 			lam.captures = explicit_list
 		elif not lam.captures:
 			discover_captures(lam, match_consumes=match_consumes_capture(self._binding_types, self._type_table))
-		if lam.captures:
-			# Ensure deterministic capture ordering for env layout and slots.
+		if lam.captures and getattr(lam, "explicit_captures", None) is None:
+			# Ensure deterministic capture ordering for env layout and slots.  A `captures(..)` list keeps its order: the items
+			# are evaluated left to right (spec 22.2.2), and the body destroys them in reverse.
 			lam.captures = sort_captures(lam.captures)
 
 		lambda_id = self._lambda_counter
@@ -6119,8 +6120,11 @@ class HIRToMIR:
 		"""
 		if not block.statements:
 			return None
-		lower._push_scope(include_params=True)
+		# A lambda's captures are older than its parameters: they go to the front of the function scope, so scope exit destroys
+		# them after the body's locals and the parameters, the last one of the capture list first.
+		lower._push_scope(include_params=False)
 		lower._emit_lambda_capture_prologue()
+		lower._scope_stack[-1].extend(lower._param_drop_locals)
 		*prefix, last = block.statements
 		for stmt in prefix:
 			lower.lower_stmt(stmt)
@@ -6184,6 +6188,7 @@ class HIRToMIR:
 			return
 		if self._lambda_env_local is None or self._lambda_env_ty is None or self._lambda_env_field_types is None:
 			return
+		in_body_local: set[C.HCaptureKey] = set()
 		for key, slot in sorted(self._lambda_capture_slots.items(), key=lambda item: item[1]):
 			if key.proj:
 				# A projected capture (e.g. `p.count`) does not get a
@@ -6242,29 +6247,34 @@ class HIRToMIR:
 				# resource (the body local would scope-exit-drop it AND
 				# cb_drop would drop the env field).
 				continue
-			val = self._load_capture_from_env(slot)
-			if local_ty is not None and kind not in (C.HCaptureKind.MOVE, C.HCaptureKind.SHARE):
-				# The body local is registered for drop below, so it must own
-				# its value: a view of the environment's field is copied.
-				val = self._copy_if_ref_alias(val, local_ty)
-			self.b.emit(M.StoreLocal(local=local_name, value=val))
+			# The slot of such a copy is only a view: a local of the enclosing function owns it (`_lower_lambda_immediate_call`).
+			slot_is_view = kind is C.HCaptureKind.COPY and local_ty is not None and self._copies_on_bare_read(local_ty)
+			if not self._lambda_is_callback and local_ty is not None and not slot_is_view and (self._needs_runtime_drop(local_ty) or self._type_is_destructible(local_ty)):
+				# An immediate lambda runs once and nobody drops its environment: the local takes the value over from the slot.
+				# Loading it would count as a second owner of a String, and the slot's own would never be released.
+				env_ptr, slot_ptr = self.b.new_temp(), self.b.new_temp()
+				self.b.emit(M.LoadLocal(dest=env_ptr, local=self._lambda_env_local))
+				self.b.emit(M.AddrOfField(dest=slot_ptr, base_ptr=env_ptr, struct_ty=self._lambda_env_ty, field_index=slot, field_ty=local_ty, is_mut=True))
+				self.b.emit(M.MoveFromRef(local=local_name, ptr=slot_ptr, inner_ty=local_ty))
+			else:
+				val = self._load_capture_from_env(slot)
+				if local_ty is not None:
+					# The body local is registered for drop below, so it must own
+					# its value: a view of the environment's field is copied.
+					val = self._copy_if_ref_alias(val, local_ty)
+				self.b.emit(M.StoreLocal(local=local_name, value=val))
 			if local_ty is not None:
-				# MOVE/SHARE captures skip `_register_drop_local`, but the
-				# release authority DIFFERS by lambda class (B2+C retarget
-				# of a formerly-overbroad "env drop thunk" claim):
-				#   * CALLBACK lambdas never reach this line with a
-				#     MOVE/SHARE capture — those took the early `continue`
-				#     above (the heap env field is the +1 owner; the cb
-				#     env-drop thunk releases it).
-				#   * IMMEDIATE lambdas DO reach here: the stack env has
-				#     no drop thunk and no independently registered owner,
-				#     so the Return-boundary destructible sweep (site 3 —
-				#     the unified Return cleanup authority) is the live
-				#     release authority for the loaded body local.
-				# In both classes, registering an additional local drop
-				# here would double-author cleanup for the same stake.
-				if kind not in (C.HCaptureKind.MOVE, C.HCaptureKind.SHARE):
-					self._register_drop_local(local_name, local_ty)
+				# The body local owns the value like a local of a named function, and scope exit releases what the body did not move
+				# out.  A MOVE or SHARE capture of a CALLBACK lambda does not get here (the `continue` above).
+				self._register_drop_local(local_name, local_ty)
+			if not self._lambda_is_callback:
+				in_body_local.add(key)
+				if self._lambda_capture_name_to_slot is not None:
+					self._lambda_capture_name_to_slot.pop(name, None)
+		if in_body_local:
+			# The body local now owns the value, and no use of the name may go to the stale slot.  With two storages
+			# `xs.push(1); f(move xs)` grew the array of the slot and moved the one of the local.
+			self._lambda_capture_slots = {key: slot for key, slot in self._lambda_capture_slots.items() if key not in in_body_local}
 		self._lambda_capture_prologue_done = True
 
 	def _seed_lambda_locals_for_inference(self, lower: "HIRToMIR", block: H.HBlock) -> None:

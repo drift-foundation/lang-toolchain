@@ -6692,6 +6692,10 @@ def compile_stubbed_funcs(
 	if _timing_enabled:
 		import time as _timing_time
 		hidden_lambda_start = _timing_time.perf_counter()
+	# An expression, or the node inside one that holds other expressions.  The walks that give the captures of a hidden lambda
+	# their new binding ids go through all of them: a lambda nested below one of these keeps the enclosing function's ids
+	# otherwise.  A match arm is not here, each walk handles it by itself.
+	_HIR_EXPR_PARTS = (H.HExpr, H.HKwArg, H.HFStringHole, H.HTryExprArm, H.HPlaceIndex)
 	_lambda_borrow_diags_seen: set[tuple] = set()
 	def _borrow_check_lambda_body(typed_fn, captures) -> bool:
 		"""Borrow-check a lambda body that was type-checked as a function of its own; False when it has errors.
@@ -6836,7 +6840,7 @@ def compile_stubbed_funcs(
 						if _arm_result is not None:
 							_scan_binding_ids(_arm_result)
 						return
-					if isinstance(obj, H.HExpr):
+					if isinstance(obj, _HIR_EXPR_PARTS):
 						for child in obj.__dict__.values():
 							_scan_binding_ids(child)
 					elif isinstance(obj, H.HStmt):
@@ -6924,7 +6928,7 @@ def compile_stubbed_funcs(
 						if _arm_result_r is not None:
 							_remap_ids(_arm_result_r)
 						return
-					if isinstance(obj, H.HExpr):
+					if isinstance(obj, _HIR_EXPR_PARTS):
 						for child in obj.__dict__.values():
 							_remap_ids(child)
 					elif isinstance(obj, H.HStmt):
@@ -7057,7 +7061,7 @@ def compile_stubbed_funcs(
 							if _arm_result_an is not None:
 								_apply_capture_names(_arm_result_an)
 							return
-						if isinstance(obj, H.HExpr):
+						if isinstance(obj, _HIR_EXPR_PARTS):
 							for child in obj.__dict__.values():
 								_apply_capture_names(child)
 						elif isinstance(obj, H.HStmt):
@@ -7125,7 +7129,7 @@ def compile_stubbed_funcs(
 					if _arm_result_anp is not None:
 						_apply_capture_names_post(_arm_result_anp, name_map)
 					return
-				elif isinstance(obj, H.HExpr):
+				elif isinstance(obj, _HIR_EXPR_PARTS):
 					for child in obj.__dict__.values():
 						_apply_capture_names_post(child, name_map)
 				elif isinstance(obj, H.HStmt):

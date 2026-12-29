@@ -348,136 +348,20 @@ def validate_lambdas_non_retaining(
 				Diagnostic(severity="error", code=code, message=message, phase="typecheck", span=span)
 			)
 
-	def _iter_expr_children(e: H.HExpr) -> list:
-		children: list = []
-		for field_name in getattr(e, "__dataclass_fields__", {}) or {}:
-			val = getattr(e, field_name, None)
-			if isinstance(val, H.HExpr):
-				children.append(val)
-			elif isinstance(val, list):
-				for item in val:
-					if isinstance(item, H.HExpr):
-						children.append(item)
-		return children
-
-	def _walk_expr(e: H.HExpr) -> None:
-		if isinstance(e, H.HLambda):
-			res = discover_captures(e, is_copy_projected_field=is_copy_projected_field, match_consumes=match_consumes)
+	def _walk(n: object) -> None:
+		"""Discover the captures of every lambda below a node, whatever holds it (an f-string hole, a keyword argument)."""
+		if isinstance(n, H.HLambda):
+			res = discover_captures(n, is_copy_projected_field=is_copy_projected_field, match_consumes=match_consumes)
 			diags.extend(res.diagnostics)
-			if e.body_expr is not None:
-				_walk_expr(e.body_expr)
-			if e.body_block is not None:
-				for stmt in e.body_block.statements:
-					_walk_stmt(stmt)
+			_walk(n.body_expr)
+			_walk(n.body_block)
 			return
-		if isinstance(e, H.HPlaceExpr):
-			_walk_expr(e.base)
-			for proj in e.projections:
-				if isinstance(proj, H.HPlaceIndex):
-					_walk_expr(proj.index)
-			return
-		if isinstance(e, H.HCall):
-			_walk_expr(e.fn)
-			for arg in e.args:
-				_walk_expr(arg)
-			for kw in e.kwargs:
-				_walk_expr(kw.value)
-			return
-		if isinstance(e, getattr(H, "HInvoke", ())):
-			_walk_expr(e.callee)
-			for arg in e.args:
-				_walk_expr(arg)
-			for kw in e.kwargs:
-				_walk_expr(kw.value)
-			return
-		if isinstance(e, H.HMethodCall):
-			_walk_expr(e.receiver)
-			for arg in e.args:
-				_walk_expr(arg)
-			for kw in e.kwargs:
-				_walk_expr(kw.value)
-			return
-		if isinstance(e, H.HExceptionInit):
-			for arg in e.pos_args:
-				_walk_expr(arg)
-			for kw in e.kw_args:
-				_walk_expr(kw.value)
-			return
-		if isinstance(e, H.HMatchExpr):
-			_walk_expr(e.scrutinee)
-			for arm in e.arms:
-				for stmt in arm.block.statements:
-					_walk_stmt(stmt)
-				if arm.result is not None:
-					_walk_expr(arm.result)
-			return
-		if isinstance(e, H.HTryExpr):
-			_walk_expr(e.attempt)
-			for arm in e.arms:
-				for stmt in arm.block.statements:
-					_walk_stmt(stmt)
-				if arm.result is not None:
-					_walk_expr(arm.result)
-			return
-		if hasattr(H, "HUnsafeExpr") and isinstance(e, getattr(H, "HUnsafeExpr")):
-			for stmt in e.body.statements:
-				_walk_stmt(stmt)
-			_walk_expr(e.result)
-			return
-		if isinstance(e, H.HTernary):
-			_walk_expr(e.cond)
-			_walk_expr(e.then_expr)
-			_walk_expr(e.else_expr)
-			return
-		for child in _iter_expr_children(e):
-			_walk_expr(child)
+		for field_name in getattr(n, "__dataclass_fields__", {}) or {}:
+			val = getattr(n, field_name, None)
+			for child in val if isinstance(val, list) else [val]:
+				if isinstance(child, (H.HNode, H.HKwArg, H.HTryExprArm)):
+					_walk(child)
 
-	def _walk_stmt(s: H.HStmt) -> None:
-		if isinstance(s, H.HBlock):
-			for stmt in s.statements:
-				_walk_stmt(stmt)
-		elif hasattr(H, "HUnsafeBlock") and isinstance(s, getattr(H, "HUnsafeBlock")):
-			for stmt in s.block.statements:
-				_walk_stmt(stmt)
-		elif isinstance(s, H.HExprStmt):
-			_walk_expr(s.expr)
-		elif isinstance(s, H.HLet):
-			_walk_expr(s.value)
-		elif isinstance(s, H.HAssign):
-			_walk_expr(s.target)
-			_walk_expr(s.value)
-		elif isinstance(s, H.HAugAssign):
-			_walk_expr(s.target)
-			_walk_expr(s.value)
-		elif isinstance(s, H.HIf):
-			_walk_expr(s.cond)
-			for stmt in s.then_block.statements:
-				_walk_stmt(stmt)
-			if s.else_block:
-				for stmt in s.else_block.statements:
-					_walk_stmt(stmt)
-		elif isinstance(s, H.HReturn):
-			if s.value is not None:
-				_walk_expr(s.value)
-		elif isinstance(s, H.HLoop):
-			for stmt in s.body.statements:
-				_walk_stmt(stmt)
-		elif isinstance(s, H.HTry):
-			for stmt in s.body.statements:
-				_walk_stmt(stmt)
-			for arm in s.catches:
-				for stmt in arm.block.statements:
-					_walk_stmt(stmt)
-		elif isinstance(s, H.HThrow):
-			_walk_expr(s.value)
-		elif isinstance(s, H.HMatchExpr):
-			_walk_expr(s)
-		elif isinstance(s, H.HTryExpr):
-			_walk_expr(s)
-
-	if isinstance(node, H.HExpr):
-		_walk_expr(node)
-	elif isinstance(node, H.HStmt):
-		_walk_stmt(node)
+	_walk(node)
 	_check_boxed_capture_escapes(node)
 	return LambdaValidationResult(diagnostics=diags)

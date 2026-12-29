@@ -38,5 +38,5 @@ pub fn main() nothrow -> Int {
 """, encoding="utf-8")
 	binary = tmp_path / "bin"
 	cp = _compile(src, binary)
-	assert cp.returncode != 0 and "cannot take mutable borrow while borrow active on 'x'" in cp.stderr, cp.stderr
+	assert cp.returncode != 0 and "capture 'x' is shared; capture &mut x to mutate" in cp.stderr, cp.stderr
 	assert not binary.exists()

@@ -31,7 +31,8 @@ What this pass does:
   - Allocate a Bool flag local for each tracked local.
   - Init flag at function entry: `true` for params (live at entry),
     `false` for declared locals (uninitialized at entry).
-  - After every user `StoreLocal(L, _)`: insert `StoreLocal(flag,
+  - After every user `StoreLocal(L, _)`, and after every
+    `MoveFromRef(L, _)` (it fills `L` too): insert `StoreLocal(flag,
     true)`.
   - After every user `MoveOut(_, L, _)`: insert `StoreLocal(flag,
     false)`.
@@ -262,7 +263,7 @@ def insert_drop_flags(
 		init_instrs.append(M.StoreLocal(local=flag_name, value=const_dest))
 	entry.instructions = init_instrs + entry.instructions
 	mark_ledger_dirty(func, "drop_flags.entry_prepend")
-	# Step 4: walk every block; after each StoreLocal/MoveOut for a
+	# Step 4: walk every block; after each StoreLocal/MoveFromRef/MoveOut for a
 	# tracked local, insert flag-set/clear.
 	for blk in func.blocks.values():
 		new_instrs: List[M.MInstr] = []
@@ -272,7 +273,7 @@ def insert_drop_flags(
 			# (their target IS a flag local; another flag-set would loop
 			# forever).
 			tgt = getattr(ins, "local", None)
-			if isinstance(ins, M.StoreLocal) and isinstance(tgt, str):
+			if isinstance(ins, (M.StoreLocal, M.MoveFromRef)) and isinstance(tgt, str):
 				if tgt in flag_for:
 					flag_name = flag_for[tgt]
 					const_dest = _new_temp()

@@ -1,0 +1,52 @@
+// An immediately called lambda that captures a Copy struct or variant holding a `String` by `copy`.  A local of the
+// enclosing function owns the copy and the environment refers to it; the body took the value over as if the environment
+// owned it, and both released it: the program was aborted.
+module main;
+import std.core as core;
+import std.console as console;
+
+struct Tag { pub s: String, pub n: Int }
+implement core.Copy for Tag { }
+struct Nest { pub t: Tag, pub o: Optional<String> }
+implement core.Copy for Nest { }
+pub error Odd { n: Int }
+
+fn tag() nothrow -> Tag { return Tag(s = "t" + "ag", n = 1); }
+fn eat(t: Tag) nothrow -> Int { return t.s.byte_length(); }
+fn text(o: &Optional<String>) nothrow -> Int { return match o { Some(s) => { s.byte_length() }, None => { 0 } }; }
+fn odd(n: Int) -> Int { if n == 1 { throw Odd(n = n); } return n; }
+
+// Every function adds the length that the source still has after the call.
+fn read() nothrow -> Int { val w = tag(); val k = (| | captures(copy w) nothrow => { return w.s.byte_length(); })(); return k * 10 + w.s.byte_length(); }
+fn unused() nothrow -> Int { val w = tag(); val k = (| | captures(copy w) nothrow => { return 1; })(); return k * 10 + w.s.byte_length(); }
+fn expression_body() nothrow -> Int { val w = tag(); val k = (| | captures(copy w) nothrow => w.s.byte_length())(); return k * 10 + w.s.byte_length(); }
+fn with_parameter() nothrow -> Int { val w = tag(); val k = (|t: Tag| captures(copy w) nothrow => { return w.n + t.s.byte_length(); })(tag()); return k * 10 + w.s.byte_length(); }
+fn moved_out() nothrow -> Int { val w = tag(); val k = (| | captures(copy w) nothrow => { return eat(move w); })(); return k * 10 + w.s.byte_length(); }
+fn moved_on_one_path(b: Bool) nothrow -> Int { val w = tag(); val k = (| | captures(copy w, copy b) nothrow => { if b { eat(move w); } return 5; })(); return k * 10 + w.s.byte_length(); }
+fn returned() nothrow -> Int { val w = tag(); val r = (| | captures(copy w) nothrow => { return move w; })(); return r.s.byte_length() * 10 + w.s.byte_length(); }
+fn replaced() nothrow -> Int { var w = tag(); val k = (| | captures(copy w) nothrow => { w = Tag(s = "long" + "er", n = 2); return w.s.byte_length(); })(); return k * 10 + w.s.byte_length(); }
+fn in_a_loop() nothrow -> Int { val w = tag(); var k = 0; for i in [1, 2, 3] { k += (| | captures(copy w) nothrow => { return w.s.byte_length(); })(); } return k * 10 + w.s.byte_length(); }
+fn two_lambdas() nothrow -> Int { val w = tag(); val k = (| | captures(copy w) nothrow => { return (| | captures(copy w) nothrow => { return eat(w); })(); })(); return k * 10 + w.s.byte_length(); }
+fn throws_out() nothrow -> Int { val w = tag(); val k = try (| | captures(copy w) => { return odd(w.n); })() catch { 7 }; return k * 10 + w.s.byte_length(); }
+fn nested_fields() nothrow -> Int { val w = Nest(t = tag(), o = Optional::Some("te" + "xt")); val k = (| | captures(copy w) nothrow => { return w.t.s.byte_length() + text(w.o); })(); return k * 10 + w.t.s.byte_length(); }
+fn optional() nothrow -> Int { val o: Optional<String> = Optional::Some("te" + "xt"); val k = (| | captures(copy o) nothrow => { return text(o); })(); return k * 10 + text(o); }
+// Captured by move the environment does own the value: the body takes it over.
+fn by_move() nothrow -> Int { val w = tag(); val k = (| | captures(move w) nothrow => { return eat(w) * 10 + w.s.byte_length(); })(); return k; }
+
+pub fn main() nothrow -> Int {
+	console.println(f"read {read()}");
+	console.println(f"unused {unused()}");
+	console.println(f"expression_body {expression_body()}");
+	console.println(f"with_parameter {with_parameter()}");
+	console.println(f"moved_out {moved_out()}");
+	console.println(f"moved_on_one_path {moved_on_one_path(true)} {moved_on_one_path(false)}");
+	console.println(f"returned {returned()}");
+	console.println(f"replaced {replaced()}");
+	console.println(f"in_a_loop {in_a_loop()}");
+	console.println(f"two_lambdas {two_lambdas()}");
+	console.println(f"throws_out {throws_out()}");
+	console.println(f"nested_fields {nested_fields()}");
+	console.println(f"optional {optional()}");
+	console.println(f"by_move {by_move()}");
+	return 0;
+}

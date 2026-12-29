@@ -1,0 +1,15 @@
+module main;
+
+import std.core as core;
+
+struct Res { pub n: Int }
+implement core.Destructible for Res { fn destroy(self: Res) nothrow -> Void { } }
+fn eat(r: Res) nothrow -> Int { return r.n; }
+fn run(f: core.Callback0<Int>) nothrow -> Int { return f.call(); }
+
+// Expected: rejected, use after move of 'g'.  Observed: compiles, exit 4 (the second read gives 0).
+pub fn main() nothrow -> Int {
+	val g = Res(n = 4);
+	val a = eat(move g);
+	return a + run(| | => g.n);
+}

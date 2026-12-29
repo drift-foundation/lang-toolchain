@@ -1,0 +1,9 @@
+module main;
+
+fn eat_all(a: Array<Int>) nothrow -> Int { return a.len; }
+
+// Expected: exit 2.  Observed on 23f45471: abort, double free.
+pub fn main() nothrow -> Int {
+	var ys: Array<Int> = [1];
+	return (| | nothrow => { ys.push(3); return eat_all(move ys); })();
+}

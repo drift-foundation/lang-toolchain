@@ -1101,6 +1101,64 @@ Tests: `lang/tests/driver/test_const_share_copy_places.py`,
 `constshare_copy_places`, `constshare_by_value_reads` and
 `literal_element_leaves_early`.
 
+### A use inside a nested lambda is a use in the lambda around it
+
+**Compiler defect.**  A variable used only in a lambda nested in another lambda was
+not captured by the outer one, and the program was rejected with that error or with
+`unknown name`:
+
+```drift
+(| | nothrow => { return (| | nothrow => { return get(d); })(); })()   // cannot borrow from moved or uninitialized 'd'
+```
+
+When the outer body read a variable and only the nested lambda changed it, the outer
+lambda took `&x`, and the change was rejected with `cannot take mutable borrow while
+borrow active on 'x'`.
+
+Capture discovery stopped at a nested lambda.  What the nested lambda captures is now
+a use in the outer body, whether the nested one has a `captures(...)` list or not: a
+borrow is a read or a mutation there, and a move is a move.  A boxed lambda
+(`core.callbackN`) takes what it reads by value, so the lambda around it does too.
+A nested lambda in an f-string hole or in an arm of a `try` expression was also
+`unknown name` when the outer lambda named the variable in its list; that is fixed too.
+
+Migration: the `captures(...)` list of an outer lambda must name what the lambdas
+nested in it capture.  A name left out is reported as `value used in closure body is
+not listed in captures(...)` (it was one of the errors above), and a variable that a nested
+lambda changes must be listed as `&mut`.  A capture mode conflict between the outer
+body and a nested lambda (one moves what the other borrows mutably) is reported at the
+outer lambda.  A part that only nested lambdas use (`d.n`) needs no capture of its own
+when the outer body moves or replaces the whole (`move d`), so such programs compile as
+before.  No program in the tree needed a change.
+
+**Memory error, also with a single lambda.**  An immediately called lambda that changed
+a captured value in place and then moved it freed the value twice:
+
+```drift
+(| | nothrow => { ys.push(3); return eat_all(move ys); })()
+```
+
+A by-value capture had two storages in the body: the change went to one and the move
+took the other.  It has one now.  A value captured by move that the body did not move
+out, and a `String` captured by `copy`, was never released; it is released when the
+body ends, also when the body moves it on one path only (`if k { eat(move d); }`) and
+takes the other.
+
+**Order of the captures.**  An immediately called lambda evaluates its `captures(...)`
+list left to right, and destroys its by-value captures after its body's locals and its
+parameters, the last one of the list first.  The list used to be evaluated in the order
+in which the variables are declared, and several captures used to be destroyed in the
+order of the variables' names.  Without a list the order of the declarations counts.
+
+Known limit: an immediately called lambda with an empty body (`{}`) still does not
+release what it captured by value; `{ return; }` does.
+
+Tests: `lang/tests/driver/test_nested_lambda_captures.py` (compiled and run; a value
+changed and then moved, use after move, borrow conflicts, `captures(...)` lists, templates from a package),
+`lang/tests/driver/test_immediate_lambda_capture_order.py` (every `destroy` printed),
+`lang/tests/driver/test_immediate_lambda_copy_struct_capture.py` (a Copy struct that holds a `String`),
+and the Valgrind lane over the same programs, the files of the same names in `lang/tests/memcheck/`.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`
