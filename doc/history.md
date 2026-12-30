@@ -438,9 +438,12 @@ the locals dropped, as in a match arm.  Name resolution (`stage1/ast_to_hir.py`,
 (`stage2/hir_to_mir.py`, `_lower_value_block`) each had the block and its value apart.
 
 **Newly rejected.**  A value that borrows from a local of the block: `unsafe { val a = mk("a"); &a }`, or `&a.text`,
-`Optional::Some(&a)`, `xs.get(0)` of a local array, `&mk("a")`, and the same in a `catch` arm.  The error is `the value of
-this block borrows 'a', which is dropped at the end of the block` (`E_BORROW_OUTLIVES_BLOCK`).  A reference that an ordinary
-call returns is still not tracked, here as everywhere: `unsafe { val a = mk("a"); same(a) }` compiles and dangles.
+`Optional::Some(&a)`, `xs.get(0)` of a local array, `&mk("a")`, and the same in a `catch` arm.  The borrow checker's rule
+for these is `the value of this block borrows 'a', which is dropped at the end of the block` (`E_BORROW_OUTLIVES_BLOCK`).
+The origin analysis of the section "A value that holds a reference cannot be returned or stored past its referent" runs
+before the borrow checker and has a block rule of its own, so the message a user gets for these programs is that rule's:
+`the value of this block holds a reference to 'a', which does not outlive the block (MVP escape rule)`.  That rule also
+follows a reference that a call returns: `unsafe { val a = mk("a"); same(a) }` is rejected with the same message.
 
 **Temporaries.**  A temporary created by the value still lives until the end of the surrounding scope, as without the block:
 in `val p = unsafe { mk_cstr().get() };` the pointer stays valid as long as `p` is in scope.  Only a temporary that itself
@@ -1405,6 +1408,341 @@ methods did not check it.
 No runtime boundary changed, so `DRIFT_RT_ABI_VERSION` stays 23.
 
 Tests: `lang/tests/driver/test_nested_call_argument_of_method_call.py`.
+
+### A value that holds a reference cannot be returned or stored past its referent
+
+**LANGUAGE_BUG: a reference inside another value escaped the frame it pointed into (use after free).**
+`fn make() nothrow -> Optional<&Handle> { val h = Handle(tag = 42); return Optional::Some(&h); }`
+compiled, and the caller read `h` after `make` had returned.  So did the same return
+through a user variant, a nested struct, an array, a generic struct, an interface value
+and a callback capture; a plain `&T` escaped too when it was re-assigned, passed through a
+method argument, or returned inside a `match` arm, a `for` body or a bare block.  And no
+rule looked at stores at all: `r = &h;` in an inner block left `r` dangling after the
+block, and `*out = Optional::Some(&h)`, `xs.push(p)`, `mem.replace(o, ..)` and
+`registry.set(o)` handed a reference to a local to the caller or to the process.
+
+- One analysis now, `lang/driftc/stage1/ref_origins.py`, run after type checking on every
+  function body and every lambda body.  For each expression it computes where the
+  references inside the value may point: a local of this function, what a parameter
+  points at, what is reachable from there, or storage behind a raw pointer.  It follows
+  bindings, re-assignment, fields, `match` binders, ternaries, `move` / `copy`, closures
+  (a closure holds what it captured) and calls.  A call goes through a summary of the
+  callee (which parameters the result derives from, which parameters receive references
+  from which others, which are kept forever), computed for all functions to a fixed point,
+  so a store made by a callee of a callee is reported at the outermost call that passes a
+  local.  A form the analysis does not know is an error, never "no constraint", under
+  every rule: a value that holds something the analysis cannot name is rejected where it
+  is returned, stored (`stored value may hold a reference the compiler cannot trace (MVP escape rule)`),
+  passed to a retaining parameter or left as the value of a block, and an assignment
+  whose target the analysis cannot name, or a local whose scope it did not record, is
+  reported as an internal compiler error instead of being taken for one that lives long
+  enough.  No program is known that reaches any of these; the tests force them.  No
+  iteration is cut short: the summaries of all functions, the origins inside one body and
+  the calls a function makes through the callables it was handed are each computed until
+  nothing changes (a chain of 48 calls needs 48 rounds and gets them); each only adds to
+  sets over finitely many names, so each ends.  A callable that reaches itself (a closure
+  kept in a struct that calls itself through the struct, a visitor whose callback walks on
+  with the same context) is followed once per set of arguments, and meeting the same
+  application again ends that path.  The one limit left is on different callables applied
+  inside each other at a single call, 512 levels (a table of handlers that call each other
+  through the table nests as deep as the table is long).  A call that reaches the limit is
+  rejected, whether or not a reference escapes in it:
+  `this call applies callables inside callables more than 512 levels deep; the compiler cannot follow references through it (MVP escape rule)`.
+  The
+  capture checks for escaping callbacks run first and keep their messages; on a program
+  with type errors the two rules are reported together with them, as before.
+- **Return rule.**  A returned value may not hold a reference to a local or a temporary of
+  the returning function, whatever type carries it.  New message, for every shape the old
+  rules did not name:
+  `returned value holds a reference to 'h', which does not outlive the function (MVP escape rule)`.
+  A plain `&T` and a struct with a direct `&T` field keep their messages
+  ("reference return must be derived from a reference parameter (MVP escape rule)",
+  "borrowed aggregate return must derive from a reference parameter (MVP escape rule)").
+- **Store rule (new).**  A reference may not be written into a place that lives longer
+  than its referent:
+  `cannot store a reference to 'h' in 'r': 'h' does not live as long as 'r'` (an outer
+  variable, also a field or an element of it, also through a callee),
+  `cannot store a reference to 'h' through parameter 'o': 'h' does not outlive the call`
+  (through a `&mut` parameter, a built-in array method, `mem.replace`, `mem.swap`), and
+  `cannot pass a reference to 'h' to retaining parameter 'value': 'h' does not outlive the call`
+  (the global registries).  A store that a method makes into its receiver is seen as a
+  store through that parameter; a store into storage that several handles share is not
+  seen through the other handles (see "Not covered").  The rule is not flow-sensitive: `r = &inner; ..; r = &outer;`
+  is rejected although `r` ends on a valid referent.
+- **Block rule (new).**  The value that a `match` arm, a `catch` arm or an `unsafe`
+  expression ends with may not hold a reference to a local of that block, or to a
+  temporary that ends with it.
+  `val r: Optional<&Array<Int>> = match o { Some(n) => { val b = [n, 1, 2]; Optional::Some(&b) }, None => { .. } };`
+  compiled, and the program aborted on the freed array; the same value handed straight to
+  a call (`head(match o { .. })`) did too, and a plain `&T` was accepted in this position
+  as well.  No store is made in either form, so the store rule did not see them.  New
+  message, at the value:
+  `the value of this block holds a reference to 'b', which does not outlive the block (MVP escape rule)`.
+  A value that holds a reference to something outside the block is accepted, and so is a
+  `match` or an `unsafe` expression used as a statement, whose value is dropped where it
+  is made.  When the reference
+  exists only for some callables or some type arguments (the arm ends with `f(&h)` for a
+  callable parameter `f`, or with a value of type-variable type), the function is accepted
+  and the call that passes such a callable or such a type argument is rejected, as for a
+  store.
+  - Temporaries.  A temporary made inside a `match` arm ends with the arm, also one made
+    by the value of the arm itself: `match o { Some(n) => { first([n, 1, 2]) }, .. }`
+    (`first` hands back a reference to its argument) compiled and aborted on the freed
+    array, and is rejected with
+    `the value of this block holds a reference to a temporary, which does not outlive the block (MVP escape rule)`.
+    The same call as a statement of the function (`val r = first([n, 1, 2]);`) is valid:
+    that temporary lives as long as `r`.  A temporary of the scrutinee belongs to the
+    scope the `match` is in.  A temporary made by the value of a `catch` arm or of an
+    `unsafe` expression lives on in the surrounding scope, as before, so
+    `val g = unsafe { first([42, 1, 2]) };` stays valid; one made by a statement of the
+    block (`unsafe { val r = first([42, 1, 2]); r }`) ends with the block and is rejected.
+  - `catch` arms and `unsafe` expressions.  The borrow checker's rule for these two forms
+    (`E_BORROW_OUTLIVES_BLOCK`) saw a borrow written in the block and not a reference that
+    a call hands back: `val g = try boom() catch { val b = [42, 1, 2]; first(b) };`
+    compiled, in safe code, and aborted.  The block rule judges the value of both forms,
+    and it reports before the borrow checker runs: a program that was rejected with
+    `the value of this block borrows 'a', which is dropped at the end of the block [E_BORROW_OUTLIVES_BLOCK]`
+    is now rejected with the message above, at the value.  The borrow checker's rule is
+    kept as it is, a second and independent look at a borrow written in the block;
+    `lang/tests/driver/test_borrow_block_value_rule.py` pins what it says by itself.
+  - The binder of a `catch` arm of a `try` expression (`catch e { .. }`,
+    `catch Failed(e) { .. }`) is a local of the arm: it holds the caught error and is
+    dropped when the arm ends.  The analysis took it for a variable of an enclosing
+    function, which outlives everything: `val g = try f() catch e { wrap(e) };` (`wrap`
+    hands back a reference to its argument) compiled and read the freed error, also in a
+    lambda body, and so did `catch e { r = wrap(e); 5 }` with an outer `r`.  The first is
+    now rejected by the block rule
+    (`the value of this block holds a reference to 'e', which does not outlive the block (MVP escape rule)`),
+    the second by the store rule
+    (`cannot store a reference to 'e' in 'r': 'e' does not live as long as 'r'`).
+    `catch e { show(e) }` and `catch Failed(e) { e.note }`, which copies the field out,
+    stay valid.
+    `catch Failed(e) { sames(e.note) }`, a reference to a field of the binder handed back by a call, is rejected by the block rule, as `&e.note` is by the borrow checker.
+  - A local that a store inside the block was already reported for
+    (`unsafe { var r = &o; if c { val z = ..; r = &z; } r }`:
+    `cannot store a reference to 'z' in 'r': 'z' does not live as long as 'r'`), or the
+    value of a block inside the block, is not reported a second time.
+- **Calls whose callee is not a named function.**
+  - A built-in array method borrows its receiver, also when the receiver is a local array
+    and not a reference to one: `xs.push(p)`, `xs.set(i, p)`, `xs.insert(i, p)` and
+    `xs.extend(ys)` store into `xs`, the result of `xs.get(i)` and `xs.range()` borrows
+    `xs`, and `xs.pop()`, `xs.remove(i)`, `xs.swap_remove(i)` and `xs.dup()` hand out what
+    `xs` holds.
+  - A call through a function value (`f(v, &h)`, `f.call(x)`) does what the function
+    behind `f` does, when the compiler can see it: a named function (`val f = stash;`), a
+    lambda of the same function, or a callable that came in through a parameter.  In the
+    last case the function that receives the callable is accepted as written, and every
+    call of it is checked with the callable that call passes:
+    `fn outer(f: Fn(&Handle) nothrow -> Speaker) nothrow -> Speaker { val h = ..; return f(&h); }`
+    is accepted, and `outer(mk)` is rejected with
+    `call result holds a reference to a local of the called function, which does not outlive the call (MVP escape rule)`
+    when `mk` returns a value that holds its argument.  The function that receives the
+    callable may also keep the result, or hand the callable a local of its own by `&mut`,
+    in a way that is wrong only for some callables:
+    `fn keepit(f: Fn(&Handle) nothrow -> Optional<&Handle>) nothrow -> Int { var keep = ..; if c { val h = ..; keep = f(&h); } .. }`
+    is accepted as written, and `keepit(mk)` is rejected when `mk` gives its argument back
+    (or stores one argument through another), with
+    `the callable passed to this call hands back or stores a reference to its argument, and the called function keeps that reference longer than the local it points at (MVP escape rule)`;
+    `keepit(none)` with a callable that returns nothing of its argument is accepted.  What a
+    local handed to the callable holds is taken to come back with the result, and a local
+    the callable takes by `&mut` is taken to receive the other arguments, whatever the
+    callable is.  A function may also pass its callable parameter on:
+    `fn gk(f: Fn(&Handle) nothrow -> Optional<&Handle>) nothrow -> Optional<&Handle> { val h = ..; return f(&h); }`
+    and `fn mid(f: Fn(&Handle) nothrow -> Optional<&Handle>) nothrow -> Int { val v = gk(f); .. return opt(v); }`.
+    `mid` does not know the callable either, and the local of `gk` is gone when `gk` has
+    returned, so whatever `mid` does with the result (a local, a field, the argument of the
+    next call) it holds a reference past its referent if the callable gave its argument
+    back.  `mid` is accepted as written and `mid(pick)` is rejected with the message above;
+    `mid(none)` is accepted.  The same holds when `gk` stores the result through a `&mut`
+    parameter that `mid` points at a local of its own, and when the callable stores the
+    local of `gk` into a local of `mid` that it takes by `&mut`.  (All of these compiled
+    before, in a full build of one source, and read the dead local.  The last form was
+    rejected inside `mid` whatever the callable did; it is now accepted when the callable
+    stores nothing.)  When `mid` returns the result as it is, or `gk` stores through a
+    parameter of `mid`, the caller of `mid` is told what the result holds and what its
+    place receives, and gets the one message for that.  For the single-parameter rule of a
+    plain `&T` result, the callable the
+    result came out of is not counted next to a reference parameter.  A callable nothing is known about
+    (one that came out of a call, for example) is judged by the parameter types alone: the
+    result may hold a reference from every argument, and what a `&mut` argument points at
+    may receive every other argument.
+  - A call of an interface method may do what any implementation of that method in the
+    program does: `s.put(h)` on a `var s: Sink` is rejected when one `implement Sink for T`
+    stores `h` in `self`, and accepted when none does.
+  - A lambda is followed to where it is called.  Called where it is written
+    (`(|x: &Handle| captures(&mut r) nothrow => { r = x; return 0; })(h)`), or by a function
+    it was handed to (`each(xs, |x: &Handle| captures(&mut r) nothrow => { r = x; return 0; })`),
+    what its body stores into a captured variable is held against that variable at that
+    call.  When the function that calls the callback passes it a local of its own, the
+    message names it as `a local of the called function`.
+- **Generic functions.**  A generic function may hand a local to a callback and return
+  what the callback returns (`fn with_local<R>(body: core.Callback1<&Handle, R>) -> R`):
+  whether the result can hold a reference to that local depends on `R`.  The generic
+  function is accepted, and the call that makes `R` a type that can hold a reference is
+  rejected:
+  `call result holds a reference to a local of the called function, which does not outlive the call (MVP escape rule)`.
+  A generic function that hands its argument on to a function value and returns the result
+  (`fn apply<T, R>(f: Fn(T) nothrow -> R, x: T) -> R`) returns what the function it is
+  given returns for that argument, in a check-only run as in a compile.
+  The same holds for a store.  In
+  `fn g<T>(out: &mut T, x: &T) nothrow -> Void require T is Combiner { val h = ..; *out = Combiner::combine(x, h); }`
+  the stored value holds a reference to `h` only if `T` is a type that holds one.  The
+  generic function is accepted, and what it does goes into its summary: a parameter, a
+  captured variable or the argument of a callable parameter receives a reference to a
+  local of the function when a type argument holds a reference, or the function keeps
+  such a reference in a longer-lived local of its own.  The call whose type arguments are
+  concrete decides.  `g<type View>(v, w)` is rejected with
+  `cannot store a reference to a local of the called function in 'v': ..`; a generic
+  function that keeps the reference in a place of its own is rejected at the call with
+  `the called generic function keeps a reference to a local of its own longer than that local when a type argument holds a reference, as one does at this call (MVP escape rule)`;
+  the same calls with a type that holds no reference are accepted.  A generic function
+  that passes its type variable on to such a function hands the question to its own
+  callers, also when the store lands in a local of its own
+  (`fn mid<T>(..) { var v = ..; g<type T>(v, x); .. }`: `mid` then keeps the reference, and
+  `mid<type View>(w, a)` is rejected with the message above).  The same holds for a
+  result: with `fn made<T>(x: &T) nothrow -> T require T is Combiner { val h = ..; return Combiner::combine(x, h); }`,
+  a generic function that keeps the result of `made<type T>(x)` in a local or a field, or
+  uses it as a temporary (`Combiner::tag(made<type T>(x))`), holds a value past its
+  referent when `T` holds a reference, and the call that names such a `T` is rejected with
+  that message; a generic function that returns the result as it is leaves it to its
+  caller, which gets `call result holds a reference to a local of the called function, ..`.
+  The answer comes from the summary, not from checking the instance, so a check-only run
+  gives the message and position a compile gives, and so does a program that takes the
+  functions from a package.
+- **Packages.**  The module payload of a package has a new list, `origin_summaries`: per
+  function, what a call does to references (what the result may hold, what is stored
+  where, which callables are called with what).  A consumer does not type-check the body
+  of a generic function of a package again, so it reads the summary; the programs of the
+  tests get the same answers with the stdlib loaded from source and loaded as a package
+  (one program that does not is listed under "Not covered"), and a call of
+  a generic function of a package with a type argument that holds a reference is rejected
+  as it is when the function is in the same source.  The list is required: a package
+  whose module payload has no `origin_summaries`, or whose list holds an entry or an atom
+  this compiler does not know, is refused, for example
+  `package 'acme.lib' module 'acme.lib' has no `origin_summaries` list; rebuild the package with this compiler`.
+  There is no fallback that reads such a package and judges the calls into it by their
+  parameter types.  A list that can be read but has no entry for a generic function of
+  the package is an error at the call of that function:
+  `the package of the called function 'first' carries no origin summary for it; rebuild the package with this compiler (MVP escape rule)`.
+  The writer of the payload (`encode_module_payload_v0`) requires the list.
+- **Unchanged rules.**  A plain `&T` result must still come from one reference parameter
+  (`cannot return from different params`), and a struct built by a constructor from two
+  reference parameters is still rejected.  The rule is not extended: an `Optional<&T>`, a
+  variant or a struct returned from `a` on one path and from `b` on another is accepted,
+  and the caller treats the result as borrowing from both.
+- The type checker's own origin tracking is deleted: `ref_origin_param`, `_return_origin`,
+  `_borrowed_aggregate_origins`, `_return_borrowed_aggregate_origins`,
+  `_infer_borrowed_return_origins` with its helpers, and the two return walkers.  They
+  followed one binding step, saw `return` in some statement forms only, and knew two type
+  shapes.  The rejections by type (`_check_borrowed_arg_boundary`, the lambda capture of a
+  struct with a direct `&T` field) are unchanged.
+- Also changed, as a consequence: `HashMap<Int, &T>.insert` of a reference to a local is
+  reported at the user's call (it was reported inside `array.drift`); a lambda body that
+  returns a reference to its own local is rejected by a check-only run as well (it was
+  rejected only when the program was compiled); a plain `&T` assigned from two different
+  parameters and then returned is rejected by the single-parameter rule (the old tracking
+  kept the last assignment only).
+- Pinned by `lang/tests/driver/test_ref_containing_escape.py` (each rejected shape with
+  its message and position, a store made by a callee in another module, the shapes that
+  were already rejected, compile-and-run of the valid ones, call chains and chained
+  callables longer than any earlier round limit, a function that keeps what a callable
+  parameter hands back, callables that reach themselves, a table of handlers below and
+  above the depth limit, a generic function that keeps a local behind a type variable
+  (check-only and compile, in one source and in a package, also when a second generic
+  function passes the type variable on and receives the store in a local of its own, or
+  keeps the result of the call), a function that passes its callable parameter on and
+  keeps the result or receives the store (check-only, compile, in a package, and valid
+  with a callable that gives nothing back), the value of a block that holds a local of the
+  block or a temporary that ends with it (`match` arms, `catch` arms and `unsafe`
+  expressions, check-only and compile, with valid companions that run), a reference to
+  the binder of a `catch` arm that leaves the arm (check-only and compile, also in a
+  lambda body, with valid companions that run), a
+  package without the list or with an unknown atom refused, a call of a package function
+  that the list has no entry for, and the same answers with the
+  stdlib loaded as a package), `lang/tests/driver/test_ref_origins_fail_closed.py` (the
+  states the analysis cannot follow, forced, each an error),
+  `lang/tests/driver/test_borrow_block_value_rule.py` (the borrow checker's block rule by
+  itself), `lang/tests/stage1/test_ref_origins_package_summaries.py`
+  (the form of a summary in a package) and the e2e cases
+  `variant_ref_return_local_rejected`, `ref_inner_scope_store_rejected` and
+  `ref_holding_values_valid_flows`.
+- One existing test changes what it expects:
+  `test_wrong_block_values_are_rejected` in `lang/tests/driver/test_block_value_ownership.py`.
+  Its eight programs that the borrow checker's block rule rejected are still rejected;
+  seven now expect the block rule's message and one
+  (`unsafe { var r = &o; if .. { val z = ..; r = &z; } r }`) the store rule's.  The
+  programs and the rest of the file are unchanged.
+
+**Not covered.**
+- Shared ownership.  A store through one handle to shared storage is not seen through a
+  second handle when a callee made the second handle and handed it out some other way
+  than as its result for that argument (a struct that holds an `Arc` and a clone of it,
+  the two halves of a channel): the analysis does not know that the two handles reach the
+  same storage.  Both programs below are accepted, and each reads `h` after its scope has
+  ended.  With a channel:
+  `var halves = conc.channel<type Optional<&Handle>>(); if true { val h = Handle(tag = 42); val tx = halves.take_sender(); val _ = tx.send(Optional::Some(&h)); } var rx = halves.take_receiver();`
+  followed by `rx.recv()`.  With `core.Arc`, where `pair()` returns a struct with an
+  `Arc<Cell<Optional<&Handle>>>` in `keep` and a clone of it in `spare`, and `take_spare`
+  moves the clone out:
+  `var p = pair(); if true { val h = Handle(tag = 42); val b = take_spare(p); b.get().set(Optional::Some(&h)); }`
+  followed by a read through `p.keep`.  A clone that the function itself makes, or that a
+  callee makes from its parameter (`val b = dup(a);`), is seen: the store through `b` is
+  reported as a store in `a`.
+  For the same reason one program gets different answers in different modes:
+  `fn make() nothrow -> conc.Receiver<Optional<&Handle>> { var halves = conc.channel<type Optional<&Handle>>(); val tx = halves.take_sender(); val h = Handle(tag = 42); val _ = tx.send(Optional::Some(&h)); return halves.take_receiver(); }`
+  is rejected by a build from source (through the summaries of the instances, not by
+  design) and accepted by a check-only run and by a build against the stdlib package.
+  It must be rejected in all three; that needs the handles to be known as one storage.
+- A borrowed view that keeps a raw pointer instead of a `&T` (`std.runtime.ScopeGuard<T>`
+  and similar): the analysis treats a raw pointer as an alias, not as a borrow.  A
+  reference result built from a raw pointer of unknown provenance is accepted in `unsafe`
+  code and in the standard library, and rejected elsewhere as before.
+- A closure that has left the function it was written in (returned, kept in a struct, or
+  handed to a function that keeps it) is called without its body being known there.  A
+  store its body makes through a `&mut` reference it captured by value is not seen at
+  that call.  A closure with a borrowed capture cannot leave its function, so only a
+  by-value capture of a `&mut` reference is affected.
+- A destructor that reads a reference field re-pointed at a local declared later in the
+  same scope (`var g = Guard(a = &a); val b = ..; g.a = &b;`) reads `b` after it is gone:
+  the store rule compares scopes, not the order of declarations in one scope.
+- The implementations an interface method call may reach are those declared in the
+  program being compiled.  For a generic function of a package this is the program the
+  package was built from: its summary was computed there and the consumer reads it as it
+  is.  An `implement` block in the consumer, for an interface whose method such a function
+  calls, is not seen by that summary: if the new implementation stores its argument, the
+  call is accepted.  Non-generic package functions are analysed again by the consumer and
+  are not affected.
+- A callee that cannot be looked into (an extern function) is taken to call a closure it
+  is handed with what it was handed.  That it might
+  call the closure with a local of its own, which the closure then stores, is not assumed.
+- A function that passes a local of its own to a callable parameter and hands the result
+  on is judged where it is called, with the callable that call passes.  When nothing in
+  the program calls it, nothing is reported.
+- A valid program that applies more than 512 different callables inside each other at one
+  call is rejected (the limit above).
+- A generic function with several type variables that keeps a local behind a value of one
+  of them is rejected when any type argument of the call holds a reference, also when the
+  one in question does not: the type arguments of a call are not told apart.
+- A reference inside an aggregate still takes no loan: `val o = Optional::Some(&h);`
+  followed by a move of or a write to `h` compiles.
+- One escape can get two messages at one call: a function that assigns the result of a
+  forwarded callable or of a forwarded type variable to a place reached through a
+  parameter of its own is reported as keeping it and, by its caller's store, as storing
+  it.  Only a `return` of the call itself and a store the callee makes are told apart.
+- The value of a `match` or of an `unsafe` expression that is a statement of its own is
+  not looked at by the block rule.
+- A block value that is assigned to an outer variable (`r = try f() catch { val h = ..; first(h) };`)
+  gets two messages, one from the block rule and one from the store rule.
+
+**Migration.**  Code that is now rejected kept a reference to storage that ended first.
+Per site: return or store the owned value instead of a view of it; declare the referent in
+the scope of the variable that keeps the reference (an outer `var` of reference type that
+is set inside a loop or a block is the common shape); or take the referent as a `&T`
+parameter, so that the caller owns it.  No in-tree Drift source needed a change.
+Every 0.41 package built before this change must be rebuilt with this compiler: without the
+`origin_summaries` list above it is refused, with a message that says so.  The list
+belongs to the payload version 0.41 already introduced; this change adds no version
+number of its own.  No runtime boundary changed, so `DRIFT_RT_ABI_VERSION` stays 23.
 
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 

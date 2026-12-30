@@ -1,0 +1,2561 @@
+# vim: set noexpandtab: -*- indent-tabs-mode: t -*-
+"""Origin analysis: where can the references held by a value point?
+
+One analysis answers that question for every expression of a function, and
+three rules are checked against the answer:
+
+- Return rule: a returned value may not hold a reference to a local or a
+  temporary of the returning function.
+- Store rule: a reference may not be written into a place that lives longer
+  than what it points at: an outer local, anything reached through a
+  parameter, or a place that is kept forever (the global registries).
+- Block rule: the value that a match arm, a `catch` arm or an `unsafe`
+  expression ends with may not hold a reference to a local of that block, or
+  to a temporary that ends with it. No store is made when such a value
+  initialises a new local or goes straight into a call, so the store rule
+  does not see it. A temporary made in a match arm ends with the arm, also
+  one made by the value itself. A temporary made by the value of an `unsafe`
+  expression or of a `catch` arm lives on in the surrounding scope; one made
+  by a statement of the block ends with the block.
+
+The rules apply to every type that can hold a reference, as answered by
+`TypeTable.contains_ref`: `&T` itself, `Optional<&T>`, a variant arm, a struct
+field at any depth, an array element, a type argument, and values whose type
+hides what they hold (an interface value, a type variable, a closure).
+
+Model
+-----
+The analysis works on regions of storage, named by atoms:
+
+- `L(b)`: the storage of local binding `b` (a by-value parameter and a
+  temporary are locals too),
+- `H(b)`: the same storage, reached through a raw pointer. It aliases `L(b)`,
+  but holding it is not a borrow of `b`: raw-pointer views are outside the
+  rules (unsafe code vouches for them); what the storage holds still counts,
+- `A(i)`: what the references in parameter `i` point at; `HA(i)` is the same
+  storage reached through a raw pointer,
+- `B(i)`: everything reachable through further references from `A(i)`,
+- `RAW`: storage behind a raw pointer of unknown provenance.
+
+The origin of an expression is the set of regions the references inside its
+value may point into. A binding's origin is the union over its initializer,
+every assignment to it or into it, and its match position: the analysis is
+flow-insensitive inside a function and iterates to a fixed point.
+
+Calls go through a per-function summary: which parameters the result derives
+from (`A(i)`: it points where the argument points; `B(i)`: it holds references
+copied out of what the argument points at), which parameters may receive
+references from which others, and which parameters are kept forever. The
+summaries are computed for all functions together, to a fixed point, so a
+store made by a callee of a callee is seen at the outermost call. A callee
+that cannot be looked into (no body, an unknown callable) gets a summary from
+its parameter types: the result may derive from every argument, what a `&mut`
+argument points at may receive every other argument, and an argument that may
+be a closure may be called with every other argument. A call of an interface
+method may do what any implementation of that method in the program does.
+Generic functions are analysed once, as templates; a type variable counts as
+a type that can hold a reference.
+
+A package carries the summaries of its functions (`origin_summaries` in the
+module payload, `export_summaries`). A compilation that loads the package
+does not type-check the bodies of its generic functions again and takes
+their summaries from there (`external_summaries`). That includes what a
+generic function keeps only for some type arguments (`CLOC`, `CX`, below).
+The list is part of the payload format: a compilation refuses a package
+whose module payload has no such list, or whose list holds an entry or an
+atom this compiler does not know (`origin_summaries_problem`), and asks for
+the package to be rebuilt. A call of a generic function of a package that
+the list has no entry for is an error too (`MSG_PACKAGE_NO_SUMMARY`). There is
+no second way to read a package.
+
+A lambda body is checked where it is written, as a function of its own: its
+parameters are the parameters, its returns are held against its own result
+type, and the variables of the enclosing function that it uses outlive it.
+A closure value carries an atom `F(n)` naming the lambda it was made from, so
+that the place that calls it, directly or by handing it to a function that
+calls it, applies what the body does to the arguments: a store into a
+captured variable is held against that variable there.
+
+A named function used as a value carries `FN(n)` in the same way. A summary
+also says which callable parameters the function calls, and with what
+(`K(i, pos)`; `KM` when the callable takes that argument by `&mut`), and that
+the result holds what such a call gives (`KR(i)`), so that a lambda or a
+function handed to it is applied at the call that hands it over. A callable
+that came out of a call nobody can look into is `UKF`: calling it is judged
+by the parameter types, as above.
+
+What such a call does to the storage of the function that makes it, only that
+function can check, and it does not know the callable. When it calls a
+callable parameter with a local `b` of its own, the result may be a reference
+to `b` (`KL(b)`), and a local the callable takes by `&mut` may receive one
+(`KS(b)`); both also receive what `b` holds. No rule reports `KL` or `KS` in
+that function. When such a reference reaches a place `b` does not outlive,
+the summary says so (`KX(i)`), and the call that hands over a callable which
+gives its argument back, or stores one argument through another, is reported.
+
+A function can also pass its callable parameter on, to a callee that calls it
+with a local of the callee. When that callee has returned, its local is gone,
+and what the callable handed back for it (`KD(i)`) is a reference past its
+referent wherever the forwarding function has it: in a local, in a field, as
+the argument of the next call. That is a `KX(i)` fact of the forwarding
+function at once, with no place to compare lifetimes with (`_call_result`,
+`_store`); so is a local of the forwarding function that the callable takes
+by `&mut` next to the callee's local (`_callable_param_effects`). Only a
+result that the forwarding function returns as it is, and a store the callee
+made through a parameter of the forwarding function, are left to the caller
+of the forwarding function: it is told what the result holds and what its
+place receives, and reports that.
+
+Inside a generic function, a value whose type can hold a reference only if a
+type variable stands for such a type (`R`, `Optional<R>`) cannot hold a
+reference to a local of that function unless a callback or a generic callee
+put it there. Such a reference is kept as `CL(b)`, which no rule reports in
+the template: whether it exists depends on the type argument. The summary of
+the template tells the call that knows the type argument instead. The result
+may hold a reference to a local of the callee (`LOC`). A parameter, a
+captured variable or the argument of a callable parameter receives one if a
+type argument holds a reference (`CLOC`). The function keeps one in a place
+of its own that outlives the local, under the same condition (`(CX, LOC)`).
+A call whose type arguments are concrete decides (`_type_args_hold`): when
+one of them holds a reference, a `CLOC` is a local that is already gone and
+is held against the caller's places, and a `CX` fact is reported at the
+call; when none does, nothing was kept. A call in a generic function that
+passes a type variable of its own on hands both facts to its own callers: a
+`CLOC` becomes a conditional local of a callee that has returned, and a
+store of it into a local of the forwarding function is a `CX` fact of that
+function. The result of such a call, when it holds a local of the callee, is
+a `CX` fact too unless the forwarding function returns it as it is: declared
+into a local, put in a field or used as a temporary, it is held past its
+referent. Every walk of a body records these facts, not only the one that
+reports, so the summary does not depend on which walk made it.
+Nothing here waits for the instance to be checked, so a check without a
+build, and a program that takes the generic function from a package, get the
+answer a build of one source gets (but see shared storage under Limits). The
+type arguments of a call are not told
+apart: a function with two type variables that keeps a value of only one of
+them is rejected when the other one stands for a type that holds a reference.
+
+The analysis fails closed: an expression form it does not know yields the
+`UNK` origin, which no rule accepts. A value that holds it is an error where
+it is returned (`MSG_RETURN_UNTRACED`), stored (`MSG_STORE_UNTRACED`), passed
+to a retaining parameter (`MSG_RETAIN_UNTRACED`) or left as the value of a
+block (`MSG_BLOCK_UNTRACED`). An assignment whose target is not a place the
+analysis can name (`MSG_STORE_NO_PLACE`) and a local without a recorded scope
+(`MSG_SCOPE_UNKNOWN`) are errors as well, never "it lives long enough". A
+function pointer that names no function is an unknown function (`UKF`).
+
+Limits
+------
+No iteration is cut short. The three fixed points (the origins inside one
+body, the summaries of all functions, the calls a callee makes through the
+callables it was handed) run until nothing changes; each only adds atoms to
+sets over a finite universe, and the summaries are joined with their previous
+value, so each ends. A callable is applied to one set of arguments once per
+walk of a body (`_apply_callable`): an application that is met again while it
+is being worked out, as when a closure reaches itself through the struct it
+is stored in, gives what is known of it so far, and the walk is repeated
+until that no longer grows. The one limit is `_MAX_CALL_DEPTH`, on different
+applications nested inside each other at one call. A call that reaches it is
+rejected (`MSG_CALL_TOO_DEEP`), whether or not a reference escapes in it: the
+analysis neither accepts what it did not follow nor goes on without end.
+
+Not followed, and accepted: a callee that cannot be looked into is taken to
+call a closure it is handed with what it was handed, not with a local of its
+own; a summary read from a package was computed with the interface
+implementations of the package's own build; storage that two handles share
+(a clone of an `Arc` that a callee made and handed out some other way than
+as its result for that argument, the two halves of a channel) is not known
+to be one storage, so a store through one handle is not seen through the
+other.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Iterable, Mapping
+
+from lang.driftc.core.diagnostics import Diagnostic
+from lang.driftc.core.function_id import FunctionId, function_id_from_obj, function_id_to_obj
+from lang.driftc.core.span import Span
+from lang.driftc.core.types_core import ContainsRef, TypeId, TypeKind, TypeTable
+from lang.driftc.stage1 import hir_nodes as H
+from lang.driftc.stage1.call_info import CallTargetKind, IntrinsicKind
+from lang.driftc.stage1.closures import HCaptureKind
+
+Atom = tuple
+
+_RAW: Atom = ("RAW", 0)
+_UNK: Atom = ("UNK", 0)
+# Summary only: a local of the callee. At the call it becomes the region of a local that is already gone.
+_LOC: Atom = ("LOC", 0)
+# A callable nothing is known about: a closure that came out of a call, or was made in a function that returned it.
+_UKF: Atom = ("UKF", 0)
+_PARAM_KINDS = ("A", "HA", "B")
+# What a summary can say a value holds besides what the parameters hold: the result of calling the callable in a
+# parameter (`KR(i)`), a named function (`FN(n)`), an unknown callable.
+_CARRIED_KINDS = ("KR", "FN", "UKF")
+_CALLABLE_ATOMS = ("F", "FN")
+# The atoms a summary of a named function is made of: what a package may carry.
+_SUMMARY_KINDS = ("A", "HA", "B", "VA", "RAW", "LOC", "FN", "UKF", "K", "KM", "KR", "KX", "CLOC", "CX")
+# Summary of a generic function only. `CLOC`: a local of the callee, if a type argument of the call is a type that
+# holds a reference (what `CL(b)` becomes when it is stored through a parameter or handed to a callable parameter).
+# `(CX, LOC)`: under the same condition the function keeps a reference to a local of its own where that local does
+# not live long enough. The call that makes the type argument concrete decides both (`_type_args_hold`).
+_CLOC: Atom = ("CLOC", 0)
+_CX: Atom = ("CX", 0)
+# Inside the function that calls a callable parameter with a local `b` of its own: a reference to `b`, if the callable
+# hands its argument back (`KL(b)`, always next to the `KR` of that call) or stores it through another argument it
+# takes by `&mut` (`KS(b)`). Only the caller knows the callable, so no rule reports these; see `_keeps`.
+_HANDED_KINDS = ("KL", "KS")
+# Inside a function that passes a callable parameter on: `KD(i)` is what the callable in parameter `i` handed back
+# after a callee that has returned called it with a local of its own. If the callable hands its argument back, that is
+# a reference to a local that is gone already, wherever this function puts it (`_call_result`, `_store`).
+# The pseudo binding that stands for a local of a function that has returned, and the scope nothing lives in.
+_DEAD_BID = -(1 << 40)
+_DEAD: Atom = ("L", _DEAD_BID)
+# The same local where only a type argument decides whether a reference to it exists (what `CLOC` becomes at a call
+# that passes a type variable on).
+_CL_DEAD: Atom = ("CL", _DEAD_BID)
+_GONE = (_DEAD, _CL_DEAD)
+_DEAD_SCOPE = -3
+# `K(i, pos)`: the callable in parameter `i` (or reachable through it) is called with this as argument `pos`;
+# `KM(i, pos)`: the same, and the callable takes that argument by `&mut` to something that can hold a reference.
+_K_ANY = 255
+# How deep callables may be applied inside callables at one call. A callable that is already being applied with the
+# same arguments is not applied again (`_apply_callable`), so recursion does not count; only a chain of that many
+# different applications reaches the limit, and the call is then reported (`MSG_CALL_TOO_DEEP`). The limit guards the
+# compiler's own stack (about six frames per level); it is far above what a table of handlers that call each other
+# through the table needs, which nests as deep as the table is long.
+_MAX_CALL_DEPTH = 512
+
+MSG_RETURN_REF = "reference return must be derived from a reference parameter (MVP escape rule)"
+MSG_RETURN_REF_SINGLE = "reference return must derive from a single reference parameter (cannot return from different params)"
+MSG_RETURN_REF_MUT = "mutable reference return must derive from an &mut parameter"
+MSG_RETURN_AGGREGATE = "borrowed aggregate return must derive from a reference parameter (MVP escape rule)"
+MSG_RETURN_AGGREGATE_SINGLE = "borrowed aggregate return must derive from a single reference parameter (cannot return from different params)"
+MSG_RETURN_AGGREGATE_MUT = "borrowed aggregate return with mutable references must derive from an &mut parameter"
+MSG_RETURN_HOLDS = "returned value holds a reference to {what}, which does not outlive the function (MVP escape rule)"
+MSG_RETURN_UNTRACED = "returned value may hold a reference the compiler cannot trace to a parameter (MVP escape rule)"
+MSG_STORE_LOCAL = "cannot store a reference to {what} in '{target}': {what} does not live as long as '{target}'"
+MSG_STORE_PARAM = "cannot store a reference to {what} through {role} '{target}': {what} does not outlive the call"
+MSG_STORE_RETAINED = "cannot pass a reference to {what} to retaining parameter '{target}': {what} does not outlive the call"
+MSG_BLOCK_VALUE = "the value of this block holds a reference to {what}, which does not outlive the block (MVP escape rule)"
+MSG_STORE_UNTRACED = "stored value may hold a reference the compiler cannot trace (MVP escape rule)"
+MSG_BLOCK_UNTRACED = "the value of this block may hold a reference the compiler cannot trace (MVP escape rule)"
+MSG_RETAIN_UNTRACED = "value passed to retaining parameter '{target}' may hold a reference the compiler cannot trace (MVP escape rule)"
+MSG_STORE_NO_PLACE = "internal compiler error: the escape analysis cannot name the place this assignment writes; the program is not accepted (MVP escape rule)"
+MSG_SCOPE_UNKNOWN = "internal compiler error: the escape analysis does not know how long {what} lives; the program is not accepted (MVP escape rule)"
+MSG_PACKAGE_NO_SUMMARY = "the package of the called function '{name}' carries no origin summary for it; rebuild the package with this compiler (MVP escape rule)"
+MSG_CALL_RETURNS_LOCAL = "call result holds a reference to a local of the called function, which does not outlive the call (MVP escape rule)"
+MSG_CALL_GENERIC_KEEPS = "the called generic function keeps a reference to a local of its own longer than that local when a type argument holds a reference, as one does at this call (MVP escape rule)"
+MSG_CALL_TOO_DEEP = "this call applies callables inside callables more than {limit} levels deep; the compiler cannot follow references through it (MVP escape rule)"
+MSG_CALL_KEEPS_LOCAL = "the callable passed to this call hands back or stores a reference to its argument, and the called function keeps that reference longer than the local it points at (MVP escape rule)"
+
+
+def _A(i: int) -> Atom:
+	return ("A", i)
+
+
+def _HA(i: int) -> Atom:
+	return ("HA", i)
+
+
+def _B(i: int) -> Atom:
+	return ("B", i)
+
+
+def _VA(i: int) -> Atom:
+	"""Summary only: the buffer behind the `RawBuffer` in parameter `i` (see `_instantiate`)."""
+	return ("VA", i)
+
+
+def _CV(i: int) -> Atom:
+	"""Summary of a lambda only: the storage of captured variable `i` itself."""
+	return ("CV", i)
+
+
+def _K(i: int, pos: int, mutable: bool = False) -> Atom:
+	return ("KM" if mutable else "K", i * 256 + min(pos, _K_ANY))
+
+
+def _KR(i: int) -> Atom:
+	return ("KR", i)
+
+
+def _KX(i: int) -> Atom:
+	"""Summary only, as the target of a store edge `(KX(i), LOC)`: the function keeps what the callable in parameter
+	`i` hands back or stores longer than a local of its own that it called the callable with, or holds it at all after
+	a function it passed the callable on to called it with a local of that function."""
+	return ("KX", i)
+
+
+def _KD(i: int) -> Atom:
+	return ("KD", i)
+
+
+@dataclass(frozen=True)
+class OriginSummary:
+	"""What a call does to references, in terms of the callee's parameters.
+
+	`ret`: parameter atoms the result derives from. `stores`: pairs
+	`(target, source)`: the storage named by `target` may receive references
+	named by `source`. `retained`: parameters whose references are kept past
+	the call, for as long as the program runs.
+	"""
+
+	ret: frozenset = frozenset()
+	stores: frozenset = frozenset()
+	retained: frozenset = frozenset()
+
+
+_EMPTY_SUMMARY = OriginSummary()
+
+
+def _summary(ret: Iterable[Atom] = (), stores: Iterable[tuple[Atom, Atom]] = ()) -> OriginSummary:
+	return OriginSummary(ret=frozenset(ret), stores=frozenset(stores))
+
+
+_CALLBACK_SUMMARY = _summary(ret=[_A(0)])
+
+# Compiler intrinsics have no body to analyse; these are their summaries.
+_INTRINSIC_SUMMARIES: dict[IntrinsicKind, OriginSummary] = {
+	IntrinsicKind.SWAP: _summary(stores=[(_A(0), _B(1)), (_A(1), _B(0))]),
+	IntrinsicKind.REPLACE: _summary(ret=[_B(0)], stores=[(_A(0), _A(1))]),
+	IntrinsicKind.RAWBUFFER_PTR: _summary(ret=[_HA(0)]),
+	IntrinsicKind.RAWBUFFER_FROM_PARTS: _summary(ret=[_A(0)]),
+	IntrinsicKind.RAW_PTR_AT_REF: _summary(ret=[_VA(0)]),
+	IntrinsicKind.RAW_PTR_AT_MUT: _summary(ret=[_VA(0)]),
+	IntrinsicKind.RAW_WRITE: _summary(stores=[(_A(0), _A(2))]),
+	IntrinsicKind.RAW_READ: _summary(ret=[_B(0)]),
+	IntrinsicKind.PTR_FROM_REF: _summary(ret=[_HA(0)]),
+	IntrinsicKind.PTR_FROM_REF_MUT: _summary(ret=[_HA(0)]),
+	IntrinsicKind.PTR_OFFSET: _summary(ret=[_A(0)]),
+	IntrinsicKind.PTR_READ: _summary(ret=[_B(0)]),
+	IntrinsicKind.PTR_WRITE: _summary(stores=[(_A(0), _A(1))]),
+	IntrinsicKind.PTR_AS_MUT_REF: _summary(ret=[_A(0)]),
+	IntrinsicKind.MAYBE_WRITE: _summary(ret=[_A(0)], stores=[(_A(0), _A(1))]),
+	IntrinsicKind.MAYBE_ASSUME_INIT_REF: _summary(ret=[_A(0)]),
+	IntrinsicKind.MAYBE_ASSUME_INIT_MUT: _summary(ret=[_A(0)]),
+	IntrinsicKind.MAYBE_ASSUME_INIT_READ: _summary(ret=[_B(0)]),
+	IntrinsicKind.ARC_CLONE: _summary(ret=[_HA(0)]),
+	IntrinsicKind.ARC_GET: _summary(ret=[_A(0)]),
+	IntrinsicKind.ARC_AS_INTERFACE: _summary(ret=[_HA(0)]),
+}
+for _kind in IntrinsicKind:
+	if _kind.name.startswith("CALLBACK"):
+		_INTRINSIC_SUMMARIES[_kind] = _CALLBACK_SUMMARY
+# Intrinsics that neither return nor store a reference, whatever their types say.
+for _kind in (
+	IntrinsicKind.WRAPPING_ADD_U64, IntrinsicKind.WRAPPING_MUL_U64, IntrinsicKind.BYTE_LENGTH, IntrinsicKind.STRING_BYTE_AT,
+	IntrinsicKind.STRING_BYTES_BASE, IntrinsicKind.STRING_EQ, IntrinsicKind.STRING_CONCAT, IntrinsicKind.TYPE_ID, IntrinsicKind.DROP_VALUE,
+	IntrinsicKind.RAW_ALLOC, IntrinsicKind.RAW_DEALLOC, IntrinsicKind.RAWBUFFER_CAP, IntrinsicKind.RAWBUFFER_EMPTY, IntrinsicKind.PTR_IS_NULL,
+	IntrinsicKind.MAYBE_UNINIT, IntrinsicKind.ARC_DESTROY,
+):
+	_INTRINSIC_SUMMARIES[_kind] = _EMPTY_SUMMARY
+
+# Built-in Array methods (`lang.__intrinsic::__method::<name>`); the receiver is parameter 0.
+_INTRINSIC_METHOD_MODULE = "lang.__intrinsic"
+_INTRINSIC_METHOD_PREFIX = "__method::"
+_ARRAY_METHOD_SUMMARIES: dict[str, OriginSummary] = {
+	"get": _summary(ret=[_A(0)]),
+	"dup": _summary(ret=[_B(0)]),
+	"ref_at": _summary(ret=[_A(0)]),
+	"range": _summary(ret=[_A(0)]),
+	"range_mut": _summary(ret=[_A(0)]),
+	"pop": _summary(ret=[_B(0)]),
+	"remove": _summary(ret=[_B(0)]),
+	"swap_remove": _summary(ret=[_B(0)]),
+	"push": _summary(stores=[(_A(0), _A(1))]),
+	# `extend` copies the elements out of the array its argument points at.
+	"extend": _summary(stores=[(_A(0), _B(1))]),
+	"insert": _summary(stores=[(_A(0), _A(2))]),
+	"set": _summary(stores=[(_A(0), _A(2))]),
+}
+for _name in ("len", "cap", "capacity", "gen", "swap", "clear", "reserve", "shrink_to_fit", "truncate", "remove_range"):
+	_ARRAY_METHOD_SUMMARIES[_name] = _EMPTY_SUMMARY
+
+# Parameters that keep what they are given for as long as the program runs. The
+# registries store through a raw pointer, which hides the store from the analysis.
+_RETAINING_PARAMS: dict[tuple[str, str], tuple[int, ...]] = {
+	("lang.thread", "runtime_registry_set"): (1,),
+	("lang.thread", "runtime_thread_registry_set"): (1,),
+}
+
+_CLOSURE_KINDS = (TypeKind.FUNCTION, TypeKind.UNKNOWN)
+_RAW_OR_CLOSURE_KINDS = (TypeKind.RAW_PTR,) + _CLOSURE_KINDS
+# Types whose values hide what they hold, whatever a type variable stands for.
+_OPAQUE_KINDS = (TypeKind.INTERFACE, TypeKind.FUNCTION, TypeKind.UNKNOWN)
+_CALLABLE_KINDS = (TypeKind.INTERFACE, TypeKind.FUNCTION, TypeKind.UNKNOWN, TypeKind.TYPEVAR)
+
+
+def _first_span(*nodes: object) -> Span:
+	"""The first source position among these nodes, else the first one found inside them."""
+	for node in nodes:
+		span = getattr(node, "loc", None)
+		if isinstance(span, Span) and span.line is not None:
+			return span
+	stack: list[object] = [n for n in reversed(nodes) if n is not None]
+	while stack:
+		cur = stack.pop()
+		for name in ("loc", "span"):
+			span = getattr(cur, name, None)
+			if isinstance(span, Span) and span.line is not None:
+				return span
+		children: list[object] = []
+		for name in getattr(cur, "__dataclass_fields__", None) or ():
+			val = getattr(cur, name, None)
+			if isinstance(val, (H.HNode, H.HKwArg)):
+				children.append(val)
+			elif isinstance(val, list):
+				children.extend(v for v in val if isinstance(v, (H.HNode, H.HKwArg)))
+		stack.extend(reversed(children))
+	return Span()
+
+# Scope ids: 0 is the function body (parameters live there too); captured variables of a lambda body live outside it.
+_OUTER_SCOPE = -2
+
+
+class RefOriginAnalysis:
+	"""Summaries of all analysed functions, and the checks that use them."""
+
+	def __init__(
+		self,
+		*,
+		type_table: TypeTable,
+		signatures_by_id: Mapping[FunctionId, object] | None = None,
+		function_keys_by_fn_id: Mapping[FunctionId, object] | None = None,
+		lenient: bool = False,
+		external_summaries: Mapping[FunctionId, object] | None = None,
+		package_functions: Iterable[FunctionId] = (),
+	) -> None:
+		self.type_table = type_table
+		# The program already has type errors. Its typed bodies may be incomplete, so a form the analysis cannot
+		# follow is not reported on top of them, and a body it cannot walk is left out.
+		self.lenient = lenient
+		self.signatures_by_id: Mapping[FunctionId, object] = signatures_by_id or {}
+		self.summaries: dict[FunctionId, OriginSummary] = {}
+		self._fn_by_key: dict[object, FunctionId] = {}
+		for fn_id, key in (function_keys_by_fn_id or {}).items():
+			self._fn_by_key.setdefault(key, fn_id)
+		self._holds_cache: dict[TypeId, bool] = {}
+		self._borrow_free_cache: dict[TypeId, bool] = {}
+		self._ret_kind_cache: dict[TypeId, tuple[str, bool]] = {}
+		self._conditional_cache: dict[TypeId, bool] = {}
+		self._callable_cache: dict[TypeId, bool] = {}
+		# Methods written in `implement <interface> for <type>` blocks, by method name: what an interface call may reach.
+		self._impl_methods: dict[str, list[tuple[FunctionId, object]]] = {}
+		for fn_id, sig in self.signatures_by_id.items():
+			method = getattr(sig, "method_name", None)
+			if method and getattr(sig, "impl_trait_name", None) and not getattr(sig, "is_wrapper", False):
+				self._impl_methods.setdefault(method, []).append((fn_id, sig))
+		self._family_cache: dict[TypeId, set[tuple[str, str]]] = {}
+		# Named functions used as values: the `FN` atoms, valid in every function of the program.
+		self.fn_refs: list[FunctionId] = []
+		self._fn_ref_index: dict[FunctionId, int] = {}
+		# Functions whose body is not in this compilation (a generic function of a package): the package says what a call
+		# does. A function analysed here replaces what a package said about it.
+		self._analysed: list[FunctionId] = []
+		for fn_id, obj in (external_summaries or {}).items():
+			decoded = self._summary_from_obj(obj)
+			if decoded is None:
+				# The driver refuses a package whose list it cannot read (`origin_summaries_problem`) before it gets here.
+				raise ValueError(f"origin summary of package function '{fn_id.name}' is not well formed")
+			self.summaries[fn_id] = decoded
+		# The generic functions of the loaded packages. Each must have a summary: a call of one that has none is an error
+		# (`_FnPass._summary_of`), never judged by its parameter types alone.
+		self.package_functions: frozenset[FunctionId] = frozenset(package_functions)
+
+	# ── summaries in a package ───────────────────────────────────────────
+
+	def _atom_to_obj(self, atom: Atom) -> list:
+		if atom[0] == "FN":
+			return ["FN", function_id_to_obj(self.fn_refs[atom[1]])]
+		return [atom[0], int(atom[1])]
+
+	def _atom_from_obj(self, obj: object) -> Atom | None:
+		if not isinstance(obj, list) or len(obj) != 2 or obj[0] not in _SUMMARY_KINDS:
+			return None
+		if obj[0] == "FN":
+			fn_id = function_id_from_obj(obj[1])
+			return self.fn_atom(fn_id) if fn_id is not None else None
+		return (obj[0], obj[1]) if isinstance(obj[1], int) and not isinstance(obj[1], bool) else None
+
+	def _summary_from_obj(self, obj: object) -> OriginSummary | None:
+		"""A summary read from a package. None when it is not well formed."""
+		if not isinstance(obj, dict):
+			return None
+		ret_obj, stores_obj, retained_obj = obj.get("ret"), obj.get("stores"), obj.get("retained")
+		if not isinstance(ret_obj, list) or not isinstance(stores_obj, list) or not isinstance(retained_obj, list):
+			return None
+		ret = [self._atom_from_obj(a) for a in ret_obj]
+		stores = [(self._atom_from_obj(e[0]), self._atom_from_obj(e[1])) if isinstance(e, list) and len(e) == 2 else (None, None) for e in stores_obj]
+		if any(a is None for a in ret) or any(t is None or src is None for t, src in stores):
+			return None
+		if any(not isinstance(i, int) or isinstance(i, bool) or i < 0 for i in retained_obj):
+			return None
+		return OriginSummary(ret=frozenset(ret), stores=frozenset(stores), retained=frozenset(retained_obj))
+
+	def export_summaries(self) -> dict[FunctionId, dict]:
+		"""The summaries of the functions analysed here, in the form a package carries them."""
+		out: dict[FunctionId, dict] = {}
+		for fn_id in self._analysed:
+			summary = self.summaries.get(fn_id)
+			if summary is None:
+				continue
+			out[fn_id] = {
+				"ret": sorted((self._atom_to_obj(a) for a in summary.ret), key=repr),
+				"stores": sorted(([self._atom_to_obj(t), self._atom_to_obj(src)] for t, src in summary.stores), key=repr),
+				"retained": sorted(int(i) for i in summary.retained),
+			}
+		return out
+
+	# ── types ────────────────────────────────────────────────────────────
+
+	def may_hold(self, ty: TypeId | None) -> bool:
+		"""Can a value of this type carry an origin: a reference, a raw pointer, or something unknown?"""
+		if ty is None:
+			return True
+		hit = self._holds_cache.get(ty)
+		if hit is not None:
+			return hit
+		res = self.type_table.contains_ref(ty) is not ContainsRef.NO or self._holds_kind(ty, _RAW_OR_CLOSURE_KINDS)
+		self._holds_cache[ty] = res
+		return res
+
+	def _holds_kind(self, ty: TypeId, kinds: tuple) -> bool:
+		"""Does a value of this type hold a value of one of these kinds directly (itself, in a field, an arm or an element)?
+
+		`contains_ref` answers NO for a raw pointer and a function value, rightly: neither is a borrow. The analysis
+		still follows them: a raw pointer aliases the storage it points into, and a function value may be a closure that
+		holds what it captured.
+		"""
+		seen: set[TypeId] = set()
+		stack = [ty]
+		while stack:
+			tid = stack.pop()
+			if tid in seen:
+				continue
+			seen.add(tid)
+			td = self.type_table.get(tid)
+			if td.kind in kinds:
+				return True
+			if td.kind is TypeKind.STRUCT:
+				layout = self.struct_fields(tid)
+				if layout is not None:
+					stack.extend(layout[1])
+			elif td.kind is TypeKind.VARIANT:
+				inst = self.type_table.get_variant_instance(tid)
+				for arm in (inst.arms if inst is not None else []):
+					stack.extend(arm.field_types)
+			elif td.kind in (TypeKind.ARRAY, TypeKind.FNRESULT):
+				stack.extend(td.param_types or [])
+		return False
+
+	def is_borrow_free(self, ty: TypeId) -> bool:
+		"""A type that holds no reference: what a value of it points at, it points at through raw pointers only."""
+		hit = self._borrow_free_cache.get(ty)
+		if hit is None:
+			hit = self.type_table.contains_ref(ty) is ContainsRef.NO and not self._holds_kind(ty, _CLOSURE_KINDS)
+			self._borrow_free_cache[ty] = hit
+		return hit
+
+	def is_conditional(self, ty: TypeId | None) -> bool:
+		"""A type that holds a reference only if a type variable stands for a type that does (`R`, `Optional<R>`)."""
+		if ty is None:
+			return False
+		hit = self._conditional_cache.get(ty)
+		if hit is None:
+			hit = self.type_table.contains_ref(ty) is ContainsRef.UNKNOWN and self.type_table.has_typevar(ty) and not self._holds_kind(ty, _OPAQUE_KINDS)
+			self._conditional_cache[ty] = hit
+		return hit
+
+	def may_hide_callable(self, ty: TypeId | None) -> bool:
+		"""Can a value of this type be, hold or point at a closure?"""
+		if ty is None:
+			return True
+		hit = self._callable_cache.get(ty)
+		if hit is not None:
+			return hit
+		res = False
+		seen: set[TypeId] = set()
+		stack = [ty]
+		while stack:
+			tid = stack.pop()
+			if tid in seen:
+				continue
+			seen.add(tid)
+			td = self.type_table.get(tid)
+			if td.kind in _CALLABLE_KINDS:
+				res = True
+				break
+			if td.kind is TypeKind.STRUCT:
+				layout = self.struct_fields(tid)
+				if layout is not None:
+					stack.extend(layout[1])
+				inst = self.type_table.get_struct_instance(tid)
+				stack.extend(getattr(inst, "type_args", None) or [])
+			elif td.kind is TypeKind.VARIANT:
+				inst = self.type_table.get_variant_instance(tid)
+				for arm in (inst.arms if inst is not None else []):
+					stack.extend(arm.field_types)
+				stack.extend(getattr(inst, "type_args", None) or [])
+			elif td.kind in (TypeKind.ARRAY, TypeKind.FNRESULT, TypeKind.REF, TypeKind.RAW_PTR):
+				stack.extend(td.param_types or [])
+		self._callable_cache[ty] = res
+		return res
+
+	def interface_self_mode(self, ty: TypeId | None, method_name: str) -> str | None:
+		"""How a method of an interface takes its receiver: 'shared', 'mut' or 'value'. None when `ty` is not an interface."""
+		while ty is not None and self.type_table.get(ty).kind is TypeKind.REF:
+			ty = self.pointee(ty)
+		if ty is None or self.type_table.get(ty).kind is not TypeKind.INTERFACE:
+			return None
+		inst = self.type_table.get_interface_instance(ty)
+		base_id = inst.base_id if inst is not None else ty
+		try:
+			_owner, method = self.type_table.interface_method_lookup(base_id, method_name)
+		except Exception:
+			return "mut"
+		for param in method.params:
+			if param.name == "self":
+				name = getattr(param.type_expr, "name", "")
+				return "shared" if name == "&" else "mut" if name == "&mut" else "value"
+		return "mut"
+
+	def fn_atom(self, fn_id: FunctionId) -> Atom:
+		idx = self._fn_ref_index.get(fn_id)
+		if idx is None:
+			idx = len(self.fn_refs)
+			self.fn_refs.append(fn_id)
+			self._fn_ref_index[fn_id] = idx
+		return ("FN", idx)
+
+	def _interface_family(self, owner_id: TypeId) -> set[tuple[str, str]]:
+		"""The interface that declares a method, and every interface that inherits it, as (module, name)."""
+		hit = self._family_cache.get(owner_id)
+		if hit is not None:
+			return hit
+		family: set[tuple[str, str]] = set()
+		for base_id, schema in self.type_table.interface_bases.items():
+			try:
+				related = base_id == owner_id or owner_id in self.type_table.interface_linearization(base_id)
+			except Exception:
+				related = True
+			if related:
+				family.add((schema.module_id, schema.name))
+		self._family_cache[owner_id] = family
+		return family
+
+	def dispatch_targets(self, ty: TypeId | None, method_name: str) -> list[FunctionId] | None:
+		"""The analysed implementations a call of an interface method may reach. None when they cannot all be looked into.
+
+		The program is whole: every type that implements the interface is declared in it. An implementation is matched
+		by the name of the interface it is written for; a name the block did not qualify matches every interface of
+		that name, which only adds implementations.
+		"""
+		while ty is not None and self.type_table.get(ty).kind is TypeKind.REF:
+			ty = self.pointee(ty)
+		if ty is None or self.type_table.get(ty).kind is not TypeKind.INTERFACE:
+			return None
+		inst = self.type_table.get_interface_instance(ty)
+		base_id = inst.base_id if inst is not None else ty
+		try:
+			owner_id, _method = self.type_table.interface_method_lookup(base_id, method_name)
+		except Exception:
+			return None
+		family = self._interface_family(owner_id)
+		names = {name for _module, name in family}
+		targets: list[FunctionId] = []
+		for fn_id, sig in self._impl_methods.get(method_name, ()):
+			trait_name = getattr(sig, "impl_trait_name", None)
+			trait_module = getattr(sig, "impl_trait_module", None)
+			if trait_name not in names or (trait_module is not None and (trait_module, trait_name) not in family):
+				continue
+			target = self.resolve(fn_id, None)
+			if target is None:
+				return None
+			targets.append(target)
+		return targets or None
+
+	def pointee(self, ty: TypeId | None) -> TypeId | None:
+		if ty is None:
+			return None
+		td = self.type_table.get(ty)
+		if td.kind in (TypeKind.REF, TypeKind.RAW_PTR) and td.param_types:
+			return td.param_types[0]
+		return None
+
+	def struct_fields(self, ty: TypeId) -> tuple[list[str], list[TypeId]] | None:
+		inst = self.type_table.get_struct_instance(ty)
+		if inst is not None:
+			return list(inst.field_names), list(inst.field_types)
+		td = self.type_table.get(ty)
+		if td.kind is not TypeKind.STRUCT or td.field_names is None:
+			return None
+		return list(td.field_names), list(td.param_types)
+
+	def field_type(self, ty: TypeId | None, name: str) -> TypeId | None:
+		if ty is None or self.type_table.get(ty).kind is not TypeKind.STRUCT:
+			return None
+		layout = self.struct_fields(ty)
+		if layout is None:
+			return None
+		names, types = layout
+		if name in names:
+			return types[names.index(name)]
+		return None
+
+	def _has_direct_ref_field(self, ty: TypeId) -> tuple[bool, bool]:
+		if self.type_table.get(ty).kind is not TypeKind.STRUCT:
+			return False, False
+		layout = self.struct_fields(ty)
+		if layout is None:
+			return False, False
+		refs = [self.type_table.get(ft) for ft in layout[1]]
+		refs = [td for td in refs if td.kind is TypeKind.REF]
+		return bool(refs), any(bool(getattr(td, "ref_mut", False)) for td in refs)
+
+	def return_kind(self, ty: TypeId) -> tuple[str, bool]:
+		"""Which wording a violation in a return of this type gets: 'ref', 'aggregate' or 'value'; and whether it needs an `&mut` source.
+
+		'aggregate' is the shape the rule first covered and existing diagnostics name: a struct with a `&T` field of its
+		own, or a variant with a one-field arm holding such a struct.
+		"""
+		hit = self._ret_kind_cache.get(ty)
+		if hit is not None:
+			return hit
+		td = self.type_table.get(ty)
+		res: tuple[str, bool] = ("value", False)
+		if td.kind is TypeKind.REF:
+			res = ("ref", bool(getattr(td, "ref_mut", False)))
+		else:
+			direct, needs_mut = self._has_direct_ref_field(ty)
+			if direct:
+				res = ("aggregate", needs_mut)
+			elif td.kind is TypeKind.VARIANT:
+				inst = self.type_table.get_variant_instance(ty)
+				for arm in (inst.arms if inst is not None else []):
+					if len(arm.field_types) != 1:
+						continue
+					direct, needs_mut = self._has_direct_ref_field(arm.field_types[0])
+					if direct:
+						res = ("aggregate", needs_mut)
+						break
+		self._ret_kind_cache[ty] = res
+		return res
+
+	# ── callee resolution ────────────────────────────────────────────────
+
+	def resolve(self, symbol: FunctionId | None, instantiation: object | None) -> FunctionId | None:
+		"""The analysed function a call target stands for (a generic instance stands for its template). A generic
+		function of a package is found also when the package has no summary for it: the call of it is an error
+		(`_FnPass._summary_of`)."""
+		if symbol is not None and (symbol in self.summaries or symbol in self.package_functions):
+			return symbol
+		key = getattr(instantiation, "target_key", None)
+		if key is not None:
+			fn_id = self._fn_by_key.get(key)
+			if fn_id is not None and (fn_id in self.summaries or fn_id in self.package_functions):
+				return fn_id
+		if symbol is not None and "__inst__" in symbol.name:
+			template = FunctionId(module=symbol.module, name=symbol.name.split("__inst__", 1)[0], ordinal=symbol.ordinal)
+			if template in self.summaries or template in self.package_functions:
+				return template
+		return None
+
+	def _is_bodiless(self, fn_id: FunctionId) -> bool:
+		"""A declaration whose body is not written in the language: an intrinsic or an extern function."""
+		sig = self.signatures_by_id.get(fn_id)
+		return sig is not None and bool(getattr(sig, "is_intrinsic", False) or getattr(sig, "is_extern", False) or getattr(sig, "is_extern_c", False))
+
+	def declared_summary(self, fn_id: FunctionId | None) -> OriginSummary | None:
+		"""The summary of an intrinsic that is called through its declaration."""
+		sig = self.signatures_by_id.get(fn_id) if fn_id is not None else None
+		kind = getattr(sig, "intrinsic_kind", None) if sig is not None and getattr(sig, "is_intrinsic", False) else None
+		return _INTRINSIC_SUMMARIES.get(kind) if kind is not None else None
+
+	# ── drivers ──────────────────────────────────────────────────────────
+
+	def analyze_program(self, typed_fns: Mapping[FunctionId, object]) -> list[Diagnostic]:
+		"""Compute the summaries of all functions to a fixed point, then check every function."""
+		passes: dict[FunctionId, _FnPass] = {}
+		for fn_id, typed_fn in typed_fns.items():
+			if getattr(typed_fn, "body", None) is None or self.declared_summary(fn_id) is not None or self._is_bodiless(fn_id):
+				continue
+			try:
+				passes[fn_id] = _FnPass(self, fn_id, typed_fn)
+			except Exception:
+				if not self.lenient:
+					raise
+				continue
+			self.summaries[fn_id] = _EMPTY_SUMMARY
+		pending = list(passes)
+		# No round limit: a summary only grows (each result is joined with the one before), and the atoms a summary can
+		# be made of are a finite set, so the loop ends. One round moves a fact one call up: a chain of calls needs as
+		# many rounds as it is long.
+		while pending:
+			changed: set[FunctionId] = set()
+			for fn_id in pending:
+				if fn_id not in passes:
+					continue
+				try:
+					new = passes[fn_id].run(report=False)
+				except Exception:
+					if not self.lenient:
+						raise
+					# Callers fall back to the summary derived from the signature.
+					del passes[fn_id]
+					del self.summaries[fn_id]
+					changed.add(fn_id)
+					continue
+				old = self.summaries[fn_id]
+				if not (new.ret <= old.ret and new.stores <= old.stores and new.retained <= old.retained):
+					self.summaries[fn_id] = OriginSummary(ret=old.ret | new.ret, stores=old.stores | new.stores, retained=old.retained | new.retained)
+					changed.add(fn_id)
+			if not changed:
+				break
+			# Only a caller of a changed function can change next; a function that changed is run again too.
+			pending = [fn_id for fn_id, p in passes.items() if fn_id in changed or (p.callees & changed)]
+		diagnostics: list[Diagnostic] = []
+		for fn_id, p in passes.items():
+			try:
+				p.run(report=True)
+			except Exception:
+				if not self.lenient:
+					raise
+				continue
+			diagnostics.extend(p.diagnostics)
+		self._analysed = list(passes)
+		return diagnostics
+
+class _FnPass:
+	"""The analysis of one function body."""
+
+	def __init__(self, an: RefOriginAnalysis, fn_id: FunctionId, typed_fn: object, *, lam: H.HLambda | None = None) -> None:
+		"""`lam` selects the body of a lambda written in `typed_fn`: its parameters are the parameters, the bindings of
+		the enclosing function it uses outlive it, and its returns are checked against its own result type."""
+		self.an = an
+		self.tt = an.type_table
+		self.fn_id = fn_id
+		self.tf = typed_fn
+		self.lam = lam
+		self.body: H.HBlock | None = typed_fn.body if lam is None else lam.body_block
+		self.expr_types: Mapping[int, TypeId] = typed_fn.expr_types
+		self.binding_types: Mapping[int, TypeId] = typed_fn.binding_types
+		self.binding_names: Mapping[int, str] = typed_fn.binding_names
+		self.binding_for_var: Mapping[int, int] = getattr(typed_fn, "binding_for_var", None) or {}
+		self.call_info: Mapping[int, object] = getattr(typed_fn, "call_info_by_callsite_id", None) or {}
+		self.instantiations: Mapping[int, object] = getattr(typed_fn, "instantiations_by_callsite_id", None) or {}
+		self.call_resolutions: Mapping[int, object] = getattr(typed_fn, "call_resolutions", None) or {}
+		# The value a lambda body yields without a `return`: its expression body, or the expression its block ends with.
+		self.tail: H.HExpr | None = None
+		if lam is None:
+			self.params: list[int] = list(getattr(typed_fn, "param_bindings", None) or [])
+			sig = an.signatures_by_id.get(fn_id)
+			self.return_type: TypeId | None = getattr(sig, "return_type_id", None) if sig is not None else None
+		else:
+			self.params = [int(p.binding_id) for p in lam.params if p.binding_id is not None]
+			lam_ty = self.expr_types.get(lam.node_id)
+			lam_td = self.tt.get(lam_ty) if lam_ty is not None else None
+			self.return_type = lam_td.param_types[-1] if lam_td is not None and lam_td.kind is TypeKind.FUNCTION and lam_td.param_types else None
+			if lam.body_expr is not None:
+				self.tail = lam.body_expr
+			elif self.body is not None and self.body.statements and isinstance(self.body.statements[-1], H.HExprStmt):
+				self.tail = self.body.statements[-1].expr
+			if self.tail is not None and self.return_type is None:
+				self.return_type = self.expr_types.get(self.tail.node_id)
+		self.param_index: dict[int, int] = {bid: i for i, bid in enumerate(self.params)}
+		module = getattr(fn_id, "module", None) or ""
+		self.in_stdlib = (getattr(an.type_table, "module_packages", None) or {}).get(module) == "std" or module.startswith(("std.", "lang."))
+		self.declared: set[int] = set(self.params)
+		# Arms of `try` expressions that name a binder, and the binding of each binder (by `id` of the arm).
+		self._try_arms: list[H.HTryExprArm] = []
+		self._try_arm_binders: dict[int, int] = {}
+		self._collect_declared(self.body if lam is None else [n for n in (lam.body_block, lam.body_expr) if n is not None])
+		declared_binders = {id(arm): self._find_try_arm_binder(arm) for arm in self._try_arms}
+		for key, bid in declared_binders.items():
+			if bid is not None:
+				self._try_arm_binders[key] = bid
+				self.declared.add(bid)
+		self._checked_lambdas: set[int] = set()
+		# Lambdas written in this body, by node id: the `F` atoms. Each has one pass of its own, made when first needed.
+		self._lambdas: dict[int, H.HLambda] = {}
+		self._lambda_passes: dict[int, _FnPass] = {}
+		self._active_lambdas: set[int] = set()
+		self._call_depth = 0
+		# What applying a lambda or a named function to given arguments gave, and whether it stored a dead local into a
+		# dead local. Kept across the walks of this body and only ever grown; each walk applies a given application once.
+		self._call_memo: dict[tuple, tuple[set, bool]] = {}
+		self._calls_in_progress: set[tuple] = set()
+		self._calls_done: set[tuple] = set()
+		# What the type arguments of the call being applied say about `CLOC`: 'holds', 'conditional' or 'none'.
+		self._cond = "holds"
+		# Locals of this function that a callable parameter was called with, and which parameters those were.
+		self._handed: dict[int, set[int]] = {}
+		# Set when a callable applied at a call here stored a reference to a local of the callee into a local of the callee.
+		self._dead_stored = False
+		# The call expression whose value the function returns as it is: its caller takes the result over.
+		self._returned: object | None = None
+		# The expression statement being walked: its value is dropped where it is made.
+		self._discarded: object | None = None
+		# Scope of an `unsafe` expression or a `catch` arm whose value is being evaluated -> the scope its temporaries live in.
+		self._value_scope: dict[int, int] = {}
+		# Locals a store or a block value was reported for: the value of a block around it does not report them again.
+		self._reported_referents: set[int] = set()
+		self.full_summary: OriginSummary = _EMPTY_SUMMARY
+		# Bindings of an enclosing function that a lambda body uses: they outlive the body, like parameters.
+		self.outer_index: dict[int, int] = {}
+		self.origins: dict[int, set] = {}
+		self.contents: dict[Atom, set] = {}
+		self.scope_of: dict[int, int] = {}
+		self.scope_parent: dict[int, int] = {0: _OUTER_SCOPE, _OUTER_SCOPE: -1, _DEAD_SCOPE: -1}
+		self.scope_of[_DEAD_BID] = _DEAD_SCOPE
+		self.callees: set[FunctionId] = set()
+		self.diagnostics: list[Diagnostic] = []
+		self._seen_diags: set[tuple] = set()
+		self._reset_outputs()
+		for i, bid in enumerate(self.params):
+			self.scope_of[bid] = 0
+			if an.may_hold(self.binding_types.get(bid)):
+				self.origins[bid] = {_A(i)}
+
+	def _reset_outputs(self) -> None:
+		self.changed = False
+		self.report = False
+		self.returns: dict[int, tuple[set, Span, H.HExpr]] = {}
+		self.store_edges: set[tuple[Atom, Atom]] = set()
+		self.retained: set[int] = set()
+		self.unsafe_returns: set[int] = set()
+		self._unsafe_depth = 0
+		self._stmt_span = Span()
+		self._scope_stack: list[int] = [0]
+		self._next_scope = 1
+		self._calls_done = set()
+
+	def _collect_declared(self, node: object) -> None:
+		stack: list[object] = list(node) if isinstance(node, list) else [node]
+		while stack:
+			cur = stack.pop()
+			if isinstance(cur, H.HLambda):
+				continue
+			if isinstance(cur, (H.HLet, H.HLocalConst)):
+				if cur.binding_id is not None:
+					self.declared.add(int(cur.binding_id))
+			elif isinstance(cur, H.HMatchArm):
+				self.declared.update(int(b) for b in cur.binder_ids or [])
+			elif isinstance(cur, H.HCatchArm):
+				if cur.binder_id is not None:
+					self.declared.add(int(cur.binder_id))
+			elif isinstance(cur, H.HTryExprArm):
+				if cur.binder:
+					self._try_arms.append(cur)
+			for name in getattr(cur, "__dataclass_fields__", None) or ():
+				val = getattr(cur, name, None)
+				if isinstance(val, (H.HNode, H.HTryExprArm, H.HKwArg)):
+					stack.append(val)
+				elif isinstance(val, list):
+					stack.extend(v for v in val if isinstance(v, (H.HNode, H.HTryExprArm, H.HKwArg)))
+
+	def _find_try_arm_binder(self, arm: H.HTryExprArm) -> int | None:
+		"""The binding of the binder of an arm of a `try` expression, None when the arm does not use it.
+
+		The arm carries the binder's name and no binding. As in the lowering, the binding is that of a variable with
+		this name used in the arm; here it must be one that nothing else declares: not a `val`, a binder or a lambda
+		parameter inside the arm, and not inside an inner arm that names its own binder the same."""
+		inner: set[int] = set()
+		uses: list[int] = []
+		stack: list[object] = [arm.block, arm.result]
+		while stack:
+			cur = stack.pop()
+			if cur is None:
+				continue
+			if isinstance(cur, H.HVar):
+				if cur.name == arm.binder:
+					bid = self._binding_of(cur)
+					if bid is not None:
+						uses.append(bid)
+			elif isinstance(cur, (H.HLet, H.HLocalConst)):
+				if cur.binding_id is not None:
+					inner.add(int(cur.binding_id))
+			elif isinstance(cur, H.HMatchArm):
+				inner.update(int(b) for b in cur.binder_ids or [])
+			elif isinstance(cur, H.HCatchArm):
+				if cur.binder_id is not None:
+					inner.add(int(cur.binder_id))
+			elif isinstance(cur, H.HLambda):
+				inner.update(int(p.binding_id) for p in cur.params if p.binding_id is not None)
+			elif isinstance(cur, H.HTryExprArm) and cur.binder == arm.binder:
+				continue
+			for name in getattr(cur, "__dataclass_fields__", None) or ():
+				val = getattr(cur, name, None)
+				if isinstance(val, (H.HNode, H.HTryExprArm, H.HKwArg)):
+					stack.append(val)
+				elif isinstance(val, list):
+					stack.extend(v for v in val if isinstance(v, (H.HNode, H.HTryExprArm, H.HKwArg)))
+		for bid in uses:
+			if bid not in inner and bid not in self.declared and self.binding_names.get(bid) == arm.binder:
+				return bid
+		return None
+
+	# ── running ──────────────────────────────────────────────────────────
+
+	def run(self, *, report: bool) -> OriginSummary:
+		# No round limit: `changed` is set only when the origin of a binding or the contents of a region grew, and both
+		# are sets over the finitely many atoms of this body.
+		while True:
+			self._reset_outputs()
+			self._walk_body()
+			if not self.changed:
+				break
+		if report:
+			self._reset_outputs()
+			self.report = True
+			self.diagnostics = []
+			self._seen_diags = set()
+			self._checked_lambdas = set()
+			self._walk_body()
+		return self._summarize()
+
+	def _walk_body(self) -> None:
+		self._walk_block(self.body, new_scope=False)
+		tail = self.tail
+		if tail is not None and self.return_type is not None and not self.tt.is_void(self.return_type):
+			self._returned = tail
+			self.returns[id(tail)] = (self._eval(tail), _first_span(tail), tail)
+
+	def _summarize(self) -> OriginSummary:
+		ret: set[Atom] = set()
+		raw_in_result = False
+		self._ref_origin_param: int | None = None
+		for origin, span, expr in self.returns.values():
+			expanded, saw_raw = self._expand(origin)
+			raw_in_result = raw_in_result or saw_raw
+			in_unsafe = id(expr) in self.unsafe_returns
+			ret.update(a for a in origin if a[0] in _PARAM_KINDS)
+			ret.update(a for a in expanded if a[0] in _PARAM_KINDS or a[0] in _CARRIED_KINDS)
+			if any(a[0] == "F" for a in expanded):
+				# A closure made here leaves with the result: the caller knows nothing about it.
+				ret.add(_UKF)
+			if any(a[0] == "CL" for a in expanded):
+				# A reference to a local, if the type variable in the result type stands for a type that holds one.
+				ret.add(_LOC)
+			for a in sorted(expanded):
+				if a[0] == "KS":
+					# A reference to a local, if a callable stored it there. (`KL` is covered by the `KR` next to it.)
+					self._keeps(a[1])
+			if self.report:
+				self._check_return(origin, expanded, saw_raw and (in_unsafe or self.in_stdlib), span, expr)
+		if raw_in_result:
+			# Storage behind a raw pointer of unknown provenance: it stays unknown for the caller.
+			ret.add(_RAW)
+		# What the place that calls a lambda needs: the variables it captured are numbered after its parameters.
+		self.full_summary = OriginSummary(ret=frozenset(ret), stores=frozenset(self.store_edges), retained=frozenset(self.retained))
+		n_params = len(self.params)
+
+		def own(a: Atom) -> bool:
+			if a[0] in ("RAW", "LOC", "FN", "UKF", "CLOC", "CX"):
+				return True
+			if a[0] in ("K", "KM"):
+				return a[1] // 256 < n_params
+			return a[0] != "CV" and a[1] < n_params
+
+		stores = {(t, s) for (t, s) in self.store_edges if own(t) and own(s)}
+		return OriginSummary(ret=frozenset(a for a in ret if own(a)), stores=frozenset(stores), retained=frozenset(i for i in self.retained if i < n_params))
+
+	# ── regions and their contents ───────────────────────────────────────
+
+	def _binding_of(self, var: H.HVar) -> int | None:
+		bid = var.binding_id
+		if bid is None:
+			bid = self.binding_for_var.get(var.node_id)
+		return None if bid is None else int(bid)
+
+	def _outer(self, bid: int) -> int | None:
+		"""Index of a binding that belongs to an enclosing function, None for a binding of this function."""
+		if bid in self.declared:
+			return None
+		idx = self.outer_index.get(bid)
+		if idx is None:
+			idx = len(self.params) + len(self.outer_index)
+			self.outer_index[bid] = idx
+		return idx
+
+	def _region_of_binding(self, bid: int) -> set:
+		if self._outer(bid) is not None:
+			# The storage of a captured variable. It outlives every local of the body; a reference to it may be stored
+			# in another captured variable, but the body may not return one.
+			self.scope_of.setdefault(bid, _OUTER_SCOPE)
+		return {("L", bid)}
+
+	def _origin_of_binding(self, bid: int) -> set:
+		idx = self._outer(bid)
+		if idx is not None:
+			# What the captured variable held when the body started, and what the body stored into it.
+			return {_A(idx), _B(idx)} | self.origins.get(bid, set())
+		return set(self.origins.get(bid, ()))
+
+	def _contents(self, atoms: Iterable[Atom]) -> set:
+		"""Where the references stored inside these regions point."""
+		out: set = set()
+		for a in atoms:
+			kind = a[0]
+			if kind in ("L", "H"):
+				out.update(self.origins.get(a[1], ()))
+				if a[1] >= 0 and a[1] not in self.declared:
+					# A captured variable: it also holds what it held when the body started.
+					idx = self._outer(a[1])
+					out.add(_A(idx))
+					out.add(_B(idx))
+			elif kind in ("A", "HA"):
+				out.add(_B(a[1]))
+				out.update(self.contents.get(_A(a[1]), ()))
+			else:
+				out.add(a)
+				out.update(self.contents.get(a, ()))
+		return out
+
+	def _reach(self, atoms: Iterable[Atom]) -> set:
+		"""Everything reachable from these regions through one or more references."""
+		out: set = set()
+		frontier = self._contents(atoms)
+		while not frontier <= out:
+			out |= frontier
+			frontier = self._contents(frontier)
+		return out
+
+	def _expand(self, atoms: Iterable[Atom]) -> tuple[set, bool]:
+		"""Replace regions reached through raw pointers by what they hold. Returns the borrow atoms and whether RAW was met."""
+		out: set = set()
+		saw_raw = False
+		seen: set = set()
+		work = list(atoms)
+		while work:
+			a = work.pop()
+			if a in seen:
+				continue
+			seen.add(a)
+			kind = a[0]
+			if kind == "H":
+				work.extend(self.origins.get(a[1], ()))
+			elif kind == "HA":
+				out.add(_B(a[1]))
+				work.extend(self.contents.get(_A(a[1]), ()))
+			elif kind == "RAW":
+				saw_raw = True
+				work.extend(self.contents.get(a, ()))
+			else:
+				out.add(a)
+		return out, saw_raw
+
+	@staticmethod
+	def _through_raw(atoms: Iterable[Atom]) -> set:
+		out: set = set()
+		for a in atoms:
+			if a[0] == "L":
+				out.add(("H", a[1]))
+			elif a[0] == "A":
+				out.add(_HA(a[1]))
+			else:
+				out.add(a)
+		return out
+
+	def _outlives(self, referent: int, holder: int) -> bool:
+		"""Does local `referent` live at least as long as local `holder`? Not when either scope is not known: the caller
+		reports that as an error of the compiler (`_scope_known`)."""
+		ref_scope = self.scope_of.get(referent)
+		scope = self.scope_of.get(holder)
+		if ref_scope is None or scope is None:
+			return False
+		while scope != -1:
+			if scope == ref_scope:
+				return True
+			scope = self.scope_parent.get(scope, -1)
+		return False
+
+	def _scope_known(self, bid: int, span: Span | None) -> bool:
+		"""Is the scope of local `bid` recorded? Every local is declared before it is used, so "no" is an error of the
+		compiler: it is reported, and the reference is taken for one that does not live long enough."""
+		if bid in self.scope_of:
+			return True
+		if self.report and not self.an.lenient:
+			self._diag(MSG_SCOPE_UNKNOWN.format(what=self._what(bid)), span)
+		return False
+
+	def _untraced(self, atoms: set, message: str, span: Span | None) -> None:
+		"""A value that holds something the analysis cannot name (`UNK`) reaches a place where its lifetime matters: an
+		error, never "no constraint"."""
+		if _UNK in atoms and self.report and not self.an.lenient:
+			self._diag(message, span)
+
+	def _leave_block(self, block_expr: object, value: H.HExpr, origin: set) -> None:
+		"""A block of `block_expr` (a match arm, a `catch` arm, the body of an `unsafe` expression) ends with `value`,
+		which leaves the scope of the block: it may not hold a reference to a local of that scope or to a temporary that
+		ends with it, whatever is done with the value outside (declared into a local, passed on, read).
+
+		A temporary is judged by the scope `_temp` recorded for it, and what it holds is looked at too. A reference that
+		exists only for some callables or some type arguments is a fact for the caller, as in `_store`. Nothing is held
+		when the expression is a statement of its own: its value is dropped where it is made. A local that a store or
+		the value of a block inside this one was reported for is not reported again."""
+		if block_expr is self._discarded:
+			return
+		leaving = self._scope_stack[-1]
+		atoms = self._expand(origin)[0]
+		atoms |= self._reach({a for a in atoms if a[0] == "L" and a[1] < 0 and a[1] != _DEAD_BID})
+		self._untraced(atoms, MSG_BLOCK_UNTRACED, _first_span(value))
+		for a in sorted(atoms):
+			if a[0] not in ("L", "CL") + _HANDED_KINDS:
+				continue
+			known = self._scope_known(a[1], _first_span(value))
+			scope = self.scope_of.get(a[1])
+			while scope is not None and scope != leaving and scope != -1:
+				scope = self.scope_parent.get(scope, -1)
+			if scope != leaving and known:
+				continue
+			if a[0] == "CL":
+				self.store_edges.add((_CX, _LOC))
+			elif a[0] != "L":
+				self._keeps(a[1])
+			elif self.report and known and a[1] not in self._reported_referents:
+				self._reported_referents.add(a[1])
+				self._diag(MSG_BLOCK_VALUE.format(what=self._what(a[1])), _first_span(value))
+
+	def _eval_block_value(self, value: H.HExpr) -> set:
+		"""The origin of the value that an `unsafe` expression or a `catch` arm ends with, evaluated in the scope of the
+		block. A temporary the value makes lives on in the scope around the block, as without the block."""
+		scope = self._scope_stack[-1]
+		outer = self._scope_stack[-2]
+		self._value_scope[scope] = self._value_scope.get(outer, outer)
+		try:
+			return self._eval(value)
+		finally:
+			del self._value_scope[scope]
+
+	def _temp(self, node: H.HExpr, origin: set) -> set:
+		"""The region of a temporary that holds the value of `node`."""
+		tid = -int(getattr(node, "node_id", 0) or 0) - 1
+		scope = self._scope_stack[-1]
+		self.scope_of[tid] = self._value_scope.get(scope, scope)
+		cur = self.origins.setdefault(tid, set())
+		if not origin <= cur:
+			cur |= origin
+			self.changed = True
+		return {("L", tid)}
+
+	# ── names and diagnostics ────────────────────────────────────────────
+
+	def _what(self, bid: int) -> str:
+		if bid == _DEAD_BID:
+			return "a local of the called function"
+		name = self.binding_names.get(bid, "?")
+		if bid < 0 or name.startswith("__"):
+			# A temporary of an expression, or one the compiler bound to a hidden local (`&make()`).
+			return "a temporary"
+		return f"'{name}'"
+
+	def _target_name(self, idx: int) -> tuple[str, str]:
+		if idx < len(self.params):
+			return "parameter", self.binding_names.get(self.params[idx], "?")
+		for bid, i in self.outer_index.items():
+			if i == idx:
+				return "captured variable", self.binding_names.get(bid, "?")
+		return "parameter", "?"
+
+	def _diag(self, message: str, span: Span | None) -> None:
+		span = span if isinstance(span, Span) else Span()
+		if span.line is None:
+			# A node without a position of its own (a call through a module alias): the statement it is in.
+			span = self._stmt_span
+		key = (message, span.file, span.line, span.column)
+		if key in self._seen_diags:
+			return
+		self._seen_diags.add(key)
+		self.diagnostics.append(Diagnostic(message=message, severity="error", phase="typecheck", span=span))
+
+	# ── the store rule ───────────────────────────────────────────────────
+
+	def _store(self, target: Atom, origin: set, span: Span | None, seen: set | None = None) -> None:
+		"""References with `origin` are written into region `target`."""
+		if not origin:
+			return
+		kind = target[0]
+		key = ("L", target[1]) if kind in ("L", "H") else _A(target[1]) if kind in ("A", "HA") else target
+		if seen is None:
+			seen = set()
+		if key in seen:
+			return
+		seen.add(key)
+		if key[0] == "L":
+			bid = key[1]
+			if bid == _DEAD_BID:
+				# A local of a callee that has returned: what was stored there is gone with it. The callee is told when the
+				# reference points at another local of its own (see `_apply_summary`).
+				if _DEAD in self._expand(origin)[0]:
+					self._dead_stored = True
+				return
+			if bid >= 0 and not self.an.may_hold(self.binding_types.get(bid)):
+				return
+			cur = self.origins.setdefault(bid, set())
+			aliases = [a for a in cur if a[0] in ("H", "HA", "RAW")]
+			if not origin <= cur:
+				cur |= origin
+				self.changed = True
+			if bid >= 0 and bid not in self.declared:
+				# A captured variable receives what the parameters hold: the place that calls the lambda checks it.
+				captured = _CV(self._outer(bid))
+				for a in self._expand(origin)[0] | origin:
+					if a[0] in _PARAM_KINDS:
+						self.store_edges.add((captured, _A(a[1]) if a[0] == "A" else a))
+					elif a[0] in _CARRIED_KINDS:
+						self.store_edges.add((captured, a))
+					elif a[0] == "F":
+						self.store_edges.add((captured, _UKF))
+					elif a[0] == "CL":
+						self.store_edges.add((captured, _CLOC))
+			# Every walk looks at what reaches the local, not only the one that reports: a reference that exists only for
+			# some callables or some type arguments (`KL`, `KS`, `CL`) becomes a fact of the summary here, and the summary
+			# must not depend on which walk made it or on where in the body the reference came from.
+			expanded = self._expand(origin)[0]
+			self._untraced(expanded, MSG_STORE_UNTRACED, span)
+			for a in sorted(expanded):
+				if a[0] == "KD":
+					# What a callable parameter handed back for a local of a callee that has returned: no local outlives that.
+					self.store_edges.add((_KX(a[1]), _LOC))
+					continue
+				if a[1] == bid or a[0] not in ("L", "CL") + _HANDED_KINDS:
+					continue
+				known = self._scope_known(a[1], span) and self._scope_known(bid, span)
+				if known and self._outlives(a[1], bid):
+					continue
+				if a[0] == "CL":
+					# Wrong only if the type variable stands for a type that holds a reference: the call that says so reports.
+					self.store_edges.add((_CX, _LOC))
+				elif a[0] != "L":
+					self._keeps(a[1])
+				elif self.report and known:
+					what = self._what(a[1])
+					self._reported_referents.add(a[1])
+					self._diag(MSG_STORE_LOCAL.format(what=what, target=self.binding_names.get(bid, "?")), span)
+			# Storage reached through a raw pointer may be the same storage: the store reaches it too.
+			for alias in aliases:
+				self._store(alias, origin, span, seen)
+			return
+		cur = self.contents.setdefault(key, set())
+		if not origin <= cur:
+			cur |= origin
+			self.changed = True
+		if key[0] not in ("A", "B"):
+			# Unknown storage behind a raw pointer: what it holds is remembered, nothing can be checked.
+			return
+		expanded = self._expand(origin)[0]
+		self._untraced(expanded, MSG_STORE_UNTRACED, span)
+		for a in sorted(expanded | {x for x in origin if x[0] in _PARAM_KINDS}):
+			if a[0] == "L":
+				if self.report:
+					role, name = self._target_name(key[1])
+					self._diag(MSG_STORE_PARAM.format(what=self._what(a[1]), role=role, target=name), span)
+			elif a[0] in _PARAM_KINDS:
+				src = _A(a[1]) if a[0] == "A" else a
+				if src != key and not (src[0] == "B" and key[0] == "B" and src[1] == key[1]):
+					self.store_edges.add((key, src))
+			elif a[0] in _CARRIED_KINDS:
+				self.store_edges.add((key, a))
+			elif a[0] == "F":
+				self.store_edges.add((key, _UKF))
+			elif a[0] == "KS":
+				self._keeps(a[1])
+			elif a[0] == "CL":
+				self.store_edges.add((key, _CLOC))
+
+	def _keeps(self, bid: int) -> None:
+		"""A reference to local `bid` that exists only if a callable parameter handed it back or stored it reaches a
+		place that `bid` does not outlive. The callable is not known here: the summary tells the caller, who is."""
+		for idx in sorted(self._handed.get(bid, ())):
+			self.store_edges.add((_KX(idx), _LOC))
+
+	def _retain(self, origin: set, span: Span | None, param_name: str) -> None:
+		"""References with `origin` are handed to a parameter that keeps them forever."""
+		expanded = self._expand(origin)[0]
+		self._untraced(expanded, MSG_RETAIN_UNTRACED.format(target=param_name), span)
+		for a in sorted(expanded | set(origin)):
+			if a[0] == "L":
+				if self.report:
+					self._diag(MSG_STORE_RETAINED.format(what=self._what(a[1]), target=param_name), span)
+			elif a[0] in _PARAM_KINDS:
+				self.retained.add(a[1])
+			elif a[0] in _HANDED_KINDS:
+				self._keeps(a[1])
+			elif a[0] == "KD":
+				self.store_edges.add((_KX(a[1]), _LOC))
+			elif a[0] == "CL":
+				self.store_edges.add((_CX, _LOC))
+
+	# ── the return rule ──────────────────────────────────────────────────
+
+	def _check_return(self, origin: set, expanded: set, raw_vouched: bool, span: Span, expr: H.HExpr) -> None:
+		ret_ty = self.return_type
+		if ret_ty is None or not self.an.may_hold(ret_ty):
+			return
+		kind, needs_mut = self.an.return_kind(ret_ty)
+		locals_ = sorted(a[1] for a in expanded if a[0] == "L")
+		untraced = _UNK in expanded and not self.an.lenient
+		param_ids = sorted({a[1] for a in expanded if a[0] in _PARAM_KINDS} | {a[1] for a in origin if a[0] in _PARAM_KINDS})
+		if kind == "ref":
+			if locals_ or untraced or (not param_ids and not raw_vouched):
+				self._diag(MSG_RETURN_REF, span)
+				return
+			if not param_ids:
+				# Storage behind a raw pointer of unknown provenance. Unsafe code vouches for it, and so does the standard
+				# library, which wraps storage owned by the runtime; elsewhere a reference return needs a parameter.
+				return
+			if needs_mut and any(self._is_shared_ref_param(i) for i in param_ids):
+				self._diag(MSG_RETURN_REF_MUT, span)
+			# The single parameter rule counts reference parameters. A callable that the result came out of is not one,
+			# when a reference parameter is among the origins too (`return f(&v)` with `v` built from parameter `h`).
+			ref_param_ids = [i for i in param_ids if not self._is_callable_param(i)] or param_ids
+			if len(ref_param_ids) > 1:
+				self._diag(MSG_RETURN_REF_SINGLE, span)
+			elif self._ref_origin_param is None:
+				self._ref_origin_param = ref_param_ids[0]
+			elif ref_param_ids[0] != self._ref_origin_param:
+				self._diag(MSG_RETURN_REF_SINGLE, span)
+			return
+		if kind == "aggregate":
+			if locals_ or untraced:
+				self._diag(MSG_RETURN_AGGREGATE, span)
+				return
+			if len(param_ids) > 1 and self._is_constructor_call(expr):
+				self._diag(MSG_RETURN_AGGREGATE_SINGLE, span)
+				return
+			if needs_mut and any(self._is_shared_ref_param(i) for i in param_ids):
+				self._diag(MSG_RETURN_AGGREGATE_MUT, span)
+			return
+		for bid in locals_:
+			self._diag(MSG_RETURN_HOLDS.format(what=self._what(bid)), span)
+		if untraced and not locals_:
+			self._diag(MSG_RETURN_UNTRACED, span)
+
+	def _is_shared_ref_param(self, idx: int) -> bool:
+		if idx >= len(self.params):
+			return False
+		ty = self.binding_types.get(self.params[idx])
+		if ty is None:
+			return False
+		td = self.tt.get(ty)
+		return td.kind is TypeKind.REF and not bool(getattr(td, "ref_mut", False))
+
+	def _is_callable_param(self, idx: int) -> bool:
+		"""A parameter that is a callable by value: a function value, a callback, an interface value."""
+		if idx >= len(self.params):
+			return False
+		ty = self.binding_types.get(self.params[idx])
+		return ty is not None and self.tt.get(ty).kind is not TypeKind.REF and self.an._holds_kind(ty, _OPAQUE_KINDS)
+
+	def _is_constructor_call(self, expr: H.HExpr) -> bool:
+		while isinstance(expr, (H.HMove, H.HCopy)):
+			expr = expr.subject
+		if not isinstance(expr, H.HCall):
+			return False
+		info = self.call_info.get(expr.callsite_id) if expr.callsite_id is not None else None
+		return info is not None and info.target.kind is CallTargetKind.CONSTRUCTOR
+
+	# ── statements ───────────────────────────────────────────────────────
+
+	def _push_scope(self) -> None:
+		scope = self._next_scope
+		self._next_scope += 1
+		self.scope_parent[scope] = self._scope_stack[-1]
+		self._scope_stack.append(scope)
+
+	def _pop_scope(self) -> None:
+		self._scope_stack.pop()
+
+	def _declare(self, bid: int | None, origin: set) -> None:
+		if bid is None:
+			return
+		bid = int(bid)
+		self.scope_of[bid] = self._scope_stack[-1]
+		if not origin or not self.an.may_hold(self.binding_types.get(bid)):
+			return
+		cur = self.origins.setdefault(bid, set())
+		if not origin <= cur:
+			cur |= origin
+			self.changed = True
+
+	def _walk_block(self, block: H.HBlock | None, *, new_scope: bool = True) -> None:
+		if block is None:
+			return
+		if new_scope:
+			self._push_scope()
+		for stmt in block.statements:
+			self._walk_stmt(stmt)
+		if new_scope:
+			self._pop_scope()
+
+	def _walk_stmt(self, stmt: object) -> None:
+		if self.report and not isinstance(stmt, (H.HBlock, H.HIf, H.HLoop, H.HTry, H.HUnsafeBlock)):
+			self._stmt_span = _first_span(stmt)
+		if isinstance(stmt, H.HLet):
+			self._declare(stmt.binding_id, self._eval(stmt.value))
+		elif isinstance(stmt, H.HLocalConst):
+			self._declare(stmt.binding_id, set())
+		elif isinstance(stmt, H.HAssign):
+			origin = self._eval(stmt.value)
+			place = self._place(stmt.target)
+			span = _first_span(stmt, stmt.target, getattr(stmt.target, "base", None), stmt.value)
+			if place is None:
+				# Not a place the analysis can name: what is written there cannot be checked.
+				if origin and self.report and not self.an.lenient:
+					self._diag(MSG_STORE_NO_PLACE, span)
+				return
+			for region in sorted(place[0]):
+				self._store(region, origin, span)
+		elif isinstance(stmt, H.HAugAssign):
+			self._eval(stmt.value)
+			self._place(stmt.target)
+		elif isinstance(stmt, H.HExprStmt):
+			self._discarded = stmt.expr
+			self._eval(stmt.expr)
+		elif isinstance(stmt, H.HReturn):
+			if stmt.value is not None:
+				self._returned = stmt.value
+				origin = self._eval(stmt.value)
+				self.returns[id(stmt)] = (origin, _first_span(stmt, stmt.value), stmt.value)
+				if self._unsafe_depth:
+					self.unsafe_returns.add(id(stmt.value))
+		elif isinstance(stmt, H.HIf):
+			self._eval(stmt.cond)
+			self._walk_block(stmt.then_block)
+			self._walk_block(stmt.else_block)
+		elif isinstance(stmt, H.HLoop):
+			self._walk_block(stmt.body)
+		elif isinstance(stmt, H.HBlock):
+			self._walk_block(stmt)
+		elif isinstance(stmt, H.HUnsafeBlock):
+			self._unsafe_depth += 1
+			self._walk_block(stmt.block)
+			self._unsafe_depth -= 1
+		elif isinstance(stmt, H.HTry):
+			self._walk_block(stmt.body)
+			for arm in stmt.catches:
+				self._push_scope()
+				self._declare(arm.binder_id, set())
+				self._walk_block(arm.block, new_scope=False)
+				self._pop_scope()
+		elif isinstance(stmt, H.HThrow):
+			self._eval(stmt.value)
+		elif isinstance(stmt, H.HAssert):
+			self._eval(stmt.cond)
+			if stmt.msg is not None:
+				self._eval(stmt.msg)
+		elif isinstance(stmt, H.HExpr):
+			self._discarded = stmt
+			self._eval(stmt)
+		# HBreak, HContinue, HRethrow: nothing flows.
+
+	# ── places ───────────────────────────────────────────────────────────
+
+	def _place(self, expr: object) -> tuple[set, TypeId | None] | None:
+		"""The regions a place expression may name, and its type. None when `expr` is not a place."""
+		if isinstance(expr, H.HVar):
+			bid = self._binding_of(expr)
+			if bid is None or bid not in self.binding_types:
+				return None
+			return self._region_of_binding(bid), self.binding_types.get(bid)
+		if isinstance(expr, H.HPlaceExpr):
+			cur = self._place(expr.base)
+			if cur is None:
+				return None
+			regions, ty = cur
+			for proj in expr.projections:
+				if isinstance(proj, H.HPlaceDeref):
+					regions, ty = self._contents(regions), self.an.pointee(ty)
+					continue
+				regions, ty = self._auto_deref(regions, ty)
+				if isinstance(proj, H.HPlaceField):
+					ty = self.an.field_type(ty, proj.name)
+				elif isinstance(proj, H.HPlaceIndex):
+					self._eval(proj.index)
+					ty = self._element_type(ty)
+				else:
+					ty = None
+			final = self.expr_types.get(expr.node_id)
+			return regions, (final if final is not None else ty)
+		if isinstance(expr, H.HField):
+			cur = self._place(expr.subject) or self._ref_rvalue_place(expr.subject)
+			if cur is None:
+				return None
+			regions, ty = self._auto_deref(*cur)
+			final = self.expr_types.get(expr.node_id)
+			return regions, (final if final is not None else self.an.field_type(ty, expr.name))
+		if isinstance(expr, H.HIndex):
+			cur = self._place(expr.subject) or self._ref_rvalue_place(expr.subject)
+			if cur is None:
+				return None
+			self._eval(expr.index)
+			regions, ty = self._auto_deref(*cur)
+			final = self.expr_types.get(expr.node_id)
+			return regions, (final if final is not None else self._element_type(ty))
+		if isinstance(expr, H.HUnary) and expr.op is H.UnaryOp.DEREF:
+			cur = self._place(expr.expr)
+			if cur is not None:
+				regions, ty = self._contents(cur[0]), self.an.pointee(cur[1])
+			else:
+				regions, ty = self._eval(expr.expr), self.an.pointee(self.expr_types.get(expr.expr.node_id))
+			final = self.expr_types.get(expr.node_id)
+			return regions, (final if final is not None else ty)
+		return None
+
+	def _ref_rvalue_place(self, expr: H.HExpr) -> tuple[set, TypeId | None] | None:
+		"""A reference that is not itself a place (a call result): its fields and elements are places in what it points at."""
+		ty = self.expr_types.get(getattr(expr, "node_id", None))
+		if ty is None or self.tt.get(ty).kind is not TypeKind.REF:
+			return None
+		return self._eval(expr), self.an.pointee(ty)
+
+	def _is_place_expr(self, expr: object) -> bool:
+		if isinstance(expr, H.HVar):
+			bid = self._binding_of(expr)
+			return bid is not None and bid in self.binding_types
+		if isinstance(expr, H.HPlaceExpr):
+			return self._is_place_expr(expr.base)
+		if isinstance(expr, (H.HField, H.HIndex)):
+			subject_ty = self.expr_types.get(getattr(expr.subject, "node_id", None))
+			return self._is_place_expr(expr.subject) or (subject_ty is not None and self.tt.get(subject_ty).kind is TypeKind.REF)
+		if isinstance(expr, H.HUnary):
+			return expr.op is H.UnaryOp.DEREF
+		return False
+
+	def _auto_deref(self, regions: set, ty: TypeId | None) -> tuple[set, TypeId | None]:
+		"""A field or an element of a reference is a field or an element of what it points at."""
+		while ty is not None and self.tt.get(ty).kind is TypeKind.REF:
+			regions, ty = self._contents(regions), self.an.pointee(ty)
+		return regions, ty
+
+	def _element_type(self, ty: TypeId | None) -> TypeId | None:
+		if ty is None:
+			return None
+		td = self.tt.get(ty)
+		if td.kind is TypeKind.ARRAY and td.param_types:
+			return td.param_types[0]
+		return None
+
+	# ── expressions ──────────────────────────────────────────────────────
+
+	def _eval(self, expr: object) -> set:
+		"""Origin of the value of `expr`. Evaluates every sub-expression, so that calls and stores inside are seen."""
+		origin = self._eval_inner(expr)
+		ty = self.expr_types.get(getattr(expr, "node_id", None)) if isinstance(expr, H.HNode) else None
+		if ty is None:
+			return origin
+		if not self.an.may_hold(ty):
+			return set()
+		if self.an.is_conditional(ty):
+			# Only a callback or a generic callee can have put a reference to a local in here, and only if the type
+			# variable stands for a type that holds one: no rule reports it in the template, the summary tells the call that
+			# knows the type argument (see the module text).
+			if any(a[0] == "L" for a in origin):
+				origin = {("CL", a[1]) if a[0] == "L" else a for a in origin}
+			return origin
+		if self.an.is_borrow_free(ty):
+			# Only raw pointers in here, and a raw pointer is not a borrow.
+			origin = self._through_raw(origin)
+			if not origin and self.tt.get(ty).kind is TypeKind.RAW_PTR:
+				# A raw pointer that came from nowhere the analysis saw points at unknown storage.
+				origin = {_RAW}
+		return origin
+
+	def _eval_inner(self, expr: object) -> set:
+		if isinstance(expr, H.HVar):
+			bid = self._binding_of(expr)
+			if bid is None or bid not in self.binding_types:
+				return set()
+			return self._origin_of_binding(bid)
+		if isinstance(expr, H.HFnPtrConst):
+			# A named function used as a value: the place that calls it applies its summary.
+			fn_id = getattr(expr.fn_ref, "fn_id", None)
+			return {self.an.fn_atom(fn_id)} if fn_id is not None else {_UKF}
+		if isinstance(expr, (H.HLiteralInt, H.HLiteralString, H.HLiteralBool, H.HLiteralUint, H.HLiteralUint64, H.HLiteralFloat, H.HQualifiedMember, H.HTraitExpr)):
+			return set()
+		if isinstance(expr, H.HPlaceExpr):
+			if not expr.projections:
+				return self._eval(expr.base)
+			return self._read_place(expr)
+		if isinstance(expr, (H.HField, H.HIndex)):
+			subject_ty = self.expr_types.get(getattr(expr.subject, "node_id", None))
+			if self._is_place_expr(expr.subject) or (subject_ty is not None and self.tt.get(subject_ty).kind is TypeKind.REF):
+				return self._read_place(expr)
+			# A field or an element of a value that is not stored anywhere yet: it holds what the value holds.
+			origin = self._eval(expr.subject)
+			if isinstance(expr, H.HIndex):
+				self._eval(expr.index)
+			return origin
+		if isinstance(expr, H.HUnary):
+			if expr.op is H.UnaryOp.DEREF:
+				return self._read_place(expr)
+			self._eval(expr.expr)
+			return set()
+		if isinstance(expr, H.HBorrow):
+			place = self._place(expr.subject)
+			if place is not None:
+				return set(place[0])
+			return self._temp(expr.subject, self._eval(expr.subject))
+		if isinstance(expr, (H.HMove, H.HCopy)):
+			return self._eval(expr.subject)
+		if isinstance(expr, H.HCast):
+			return self._eval(expr.value)
+		if isinstance(expr, H.HBinary):
+			self._eval(expr.left)
+			self._eval(expr.right)
+			return set()
+		if isinstance(expr, H.HTernary):
+			self._eval(expr.cond)
+			return self._eval(expr.then_expr) | self._eval(expr.else_expr)
+		if isinstance(expr, (H.HCall, H.HMethodCall, H.HInvoke)):
+			return self._eval_call(expr)
+		if isinstance(expr, H.HLambda):
+			return self._eval_lambda(expr)
+		if isinstance(expr, H.HMatchExpr):
+			return self._eval_match(expr)
+		if isinstance(expr, H.HTryExpr):
+			origin = self._eval(expr.attempt)
+			for arm in expr.arms:
+				self._push_scope()
+				# The binder holds the caught error and is dropped when the arm ends: a local of the arm.
+				self._declare(self._try_arm_binders.get(id(arm)), set())
+				self._walk_block(arm.block, new_scope=False)
+				if arm.result is not None:
+					value = self._eval_block_value(arm.result)
+					self._leave_block(expr, arm.result, value)
+					origin |= value
+				self._pop_scope()
+			return origin
+		if isinstance(expr, H.HUnsafeExpr):
+			# The value is computed inside the block and moved out of it: it may not hold a reference to a local of the
+			# block (the block rule), here and in a `catch` arm above.
+			self._push_scope()
+			self._unsafe_depth += 1
+			self._walk_block(expr.body, new_scope=False)
+			origin = self._eval_block_value(expr.result)
+			self._leave_block(expr, expr.result, origin)
+			self._unsafe_depth -= 1
+			self._pop_scope()
+			return origin
+		if isinstance(expr, H.HArrayLiteral):
+			origin: set = set()
+			for el in expr.elements:
+				origin |= self._eval(el)
+			return origin
+		if isinstance(expr, H.HMapLiteral):
+			origin = set()
+			for entry in expr.entries:
+				origin |= self._eval(entry.key)
+				origin |= self._eval(entry.value)
+			return origin
+		if isinstance(expr, H.HExceptionInit):
+			for arg in expr.pos_args:
+				self._eval(arg)
+			for kw in expr.kw_args:
+				self._eval(kw.value)
+			return set()
+		if isinstance(expr, H.HFString):
+			for hole in expr.holes:
+				self._eval(hole.expr)
+			return set()
+		if isinstance(expr, H.HTypeApp):
+			return self._eval(expr.fn)
+		# A form this analysis does not know. Its value may hold what its parts hold, and more.
+		origin = {_UNK}
+		for name in getattr(expr, "__dataclass_fields__", None) or ():
+			val = getattr(expr, name, None)
+			if isinstance(val, H.HExpr):
+				origin |= self._eval(val)
+			elif isinstance(val, list):
+				for item in val:
+					if isinstance(item, H.HExpr):
+						origin |= self._eval(item)
+		return origin
+
+	def _read_place(self, expr: H.HExpr) -> set:
+		place = self._place(expr)
+		if place is None:
+			return {_UNK}
+		regions, ty = place
+		if ty is not None and not self.an.may_hold(ty):
+			return set()
+		return self._contents(regions)
+
+	def _eval_lambda(self, lam: H.HLambda) -> set:
+		"""A closure holds what it captured. Its body is checked as a function of its own, once, when violations are reported."""
+		if self.report and id(lam) not in self._checked_lambdas:
+			self._checked_lambdas.add(id(lam))
+			inner = self._lambda_pass(lam)
+			inner.run(report=True)
+			for d in inner.diagnostics:
+				self._diag(d.message, d.span)
+		origin: set = set()
+		if lam.node_id is not None:
+			self._lambdas[int(lam.node_id)] = lam
+			origin.add(("F", int(lam.node_id)))
+		captures = list(lam.captures or [])
+		if captures:
+			for cap in captures:
+				bid = int(cap.key.root_local)
+				if cap.kind in (HCaptureKind.REF, HCaptureKind.REF_MUT):
+					origin |= self._region_of_binding(bid)
+				else:
+					origin |= self._origin_of_binding(bid)
+			return origin
+		for cap in lam.explicit_captures or []:
+			if cap.binding_id is None:
+				continue
+			bid = int(cap.binding_id)
+			if cap.kind in ("ref", "ref_mut"):
+				origin |= self._region_of_binding(bid)
+			else:
+				origin |= self._origin_of_binding(bid)
+		return origin
+
+	def _eval_match(self, expr: H.HMatchExpr) -> set:
+		scrutinee = self._eval(expr.scrutinee)
+		scrut_ty = self.expr_types.get(expr.scrutinee.node_id)
+		scrut_place = self._place(expr.scrutinee)
+		by_ref = scrut_ty is not None and self.tt.get(scrut_ty).kind is TypeKind.REF
+		# A scrutinee that is not a place is a temporary of the scope the match is in, not of an arm.
+		scrut_temp: set | None = None
+		if scrut_place is None and not by_ref:
+			scrut_temp = self._temp(expr.scrutinee, scrutinee)
+		origin: set = set()
+		for arm in expr.arms:
+			self._push_scope()
+			for pos, bid in enumerate(arm.binder_ids or []):
+				binder_ty = self.binding_types.get(int(bid))
+				field_ty = self._arm_field_type(scrut_ty, arm, pos)
+				binder_is_ref = binder_ty is not None and self.tt.get(binder_ty).kind is TypeKind.REF
+				takes_value = field_ty is not None and binder_ty == field_ty
+				if by_ref:
+					# Through a reference, the binder is a reference to the payload unless the payload is taken out by value.
+					if not binder_is_ref or takes_value:
+						bound = self._contents(scrutinee)
+					elif field_ty is None:
+						bound = scrutinee | self._contents(scrutinee)
+					else:
+						bound = scrutinee
+				elif binder_is_ref and not takes_value:
+					# The binder borrows the payload where the scrutinee lives. When the payload type is not known, it may
+					# also be a reference taken out by value.
+					bound = set(scrut_place[0]) if scrut_place is not None else set(scrut_temp or ())
+					if field_ty is None:
+						bound |= scrutinee
+				else:
+					bound = scrutinee
+				self._declare(int(bid), bound)
+			self._walk_block(arm.block, new_scope=False)
+			if arm.result is not None:
+				value = self._eval(arm.result)
+				self._leave_block(expr, arm.result, value)
+				origin |= value
+			self._pop_scope()
+		return origin
+
+	def _arm_field_type(self, scrut_ty: TypeId | None, arm: H.HMatchArm, pos: int) -> TypeId | None:
+		if scrut_ty is None or arm.ctor is None:
+			return None
+		ty = scrut_ty
+		while self.tt.get(ty).kind is TypeKind.REF:
+			nxt = self.an.pointee(ty)
+			if nxt is None:
+				return None
+			ty = nxt
+		if self.tt.get(ty).kind is not TypeKind.VARIANT:
+			return None
+		inst = self.tt.get_variant_instance(ty)
+		if inst is None:
+			return None
+		arm_inst = getattr(inst, "arms_by_name", {}).get(arm.ctor)
+		if arm_inst is None:
+			return None
+		indices = list(arm.binder_field_indices or [])
+		idx = indices[pos] if pos < len(indices) else pos
+		if 0 <= idx < len(arm_inst.field_types):
+			return arm_inst.field_types[idx]
+		return None
+
+	# ── calls ────────────────────────────────────────────────────────────
+
+	def _eval_call(self, expr: H.HExpr) -> set:
+		info = self.call_info.get(expr.callsite_id) if getattr(expr, "callsite_id", None) is not None else None
+		target = info.target if info is not None else None
+		kind = target.kind if target is not None else None
+		callee_id: FunctionId | None = None
+		symbol: FunctionId | None = target.symbol if kind is CallTargetKind.DIRECT else None
+		summary: OriginSummary | None = None
+		array_method = False
+		if kind is CallTargetKind.INTRINSIC:
+			summary = _INTRINSIC_SUMMARIES.get(target.intrinsic)
+		elif symbol is not None:
+			if symbol.module == _INTRINSIC_METHOD_MODULE and symbol.name.startswith(_INTRINSIC_METHOD_PREFIX):
+				if self._receiver_is_array(expr):
+					array_method = True
+					summary = _ARRAY_METHOD_SUMMARIES.get(symbol.name[len(_INTRINSIC_METHOD_PREFIX):])
+			else:
+				summary = self.an.declared_summary(symbol)
+				if summary is None:
+					callee_id = self.an.resolve(symbol, self.instantiations.get(expr.callsite_id))
+					if callee_id is None:
+						callee_id = self._resolved_decl(expr)
+					if callee_id is not None:
+						self.callees.add(callee_id)
+						summary = self._summary_of(callee_id, _first_span(expr))
+		elif kind is None or kind is CallTargetKind.TRAIT:
+			callee_id = self._resolved_decl(expr)
+			if callee_id is not None:
+				self.callees.add(callee_id)
+				summary = self._summary_of(callee_id, _first_span(expr))
+
+		# The arguments in parameter order, the receiver first.
+		arg_exprs: list[H.HExpr] = []
+		callee_expr: H.HExpr | None = None
+		if isinstance(expr, H.HMethodCall):
+			arg_exprs.append(expr.receiver)
+		elif isinstance(expr, H.HInvoke):
+			callee_expr = expr.callee
+		elif isinstance(expr, H.HCall) and kind is not CallTargetKind.CONSTRUCTOR:
+			# A callee that is a value (a closure in a local); a function name has no origin.
+			if not isinstance(expr.fn, (H.HVar, H.HQualifiedMember, H.HTypeApp)) or (isinstance(expr.fn, H.HVar) and self._binding_of(expr.fn) is not None):
+				callee_expr = expr.fn
+		arg_exprs.extend(expr.args)
+		kw_exprs = [kw for kw in getattr(expr, "kwargs", None) or []]
+		param_names = self._callee_param_names(callee_id)
+		slots: dict[int, H.HExpr] = dict(enumerate(arg_exprs))
+		for kw in kw_exprs:
+			idx = param_names.index(kw.name) if param_names and kw.name in param_names else len(slots)
+			while idx in slots:
+				idx += 1
+			slots[idx] = kw.value
+		sig_params: list[TypeId | None] = list(info.sig.param_types) if info is not None else []
+		indirect = kind is CallTargetKind.INDIRECT
+		# How an interface method takes its receiver; None for every other call.
+		self_mode: str | None = None
+		if isinstance(expr, H.HMethodCall) and expr.method_name == "call" and summary is None and kind in (CallTargetKind.INDIRECT, CallTargetKind.TRAIT, None):
+			# `f.call(args)` on a closure or a callback: the receiver is the callee value, not a parameter.
+			indirect = True
+			callee_expr = arg_exprs[0]
+			slots = {i - 1: e for i, e in slots.items() if i > 0}
+			if len(sig_params) == len(slots) + 1:
+				sig_params = sig_params[1:]
+		elif indirect and isinstance(expr, H.HMethodCall):
+			recv_ty = self.expr_types.get(expr.receiver.node_id)
+			self_mode = self.an.interface_self_mode(recv_ty, expr.method_name)
+			if len(sig_params) == len(slots) - 1:
+				# Interface dispatch: the recorded signature lists the parameters after `self`.
+				sig_params = [None] + sig_params
+			targets = self.an.dispatch_targets(recv_ty, expr.method_name) if self_mode is not None else None
+			if targets:
+				# The call reaches one of the implementations: it may do what any of them does.
+				self.callees.update(targets)
+				found = [self._summary_of(t, _first_span(expr)) or _EMPTY_SUMMARY for t in targets]
+				summary = OriginSummary(ret=frozenset().union(*(f.ret for f in found)), stores=frozenset().union(*(f.stores for f in found)), retained=frozenset().union(*(f.retained for f in found)))
+				indirect = False
+		callee_value: set = self._eval(callee_expr) if callee_expr is not None else set()
+		n = (max(slots) + 1) if slots else 0
+		args: list[set] = [set() for _ in range(n)]
+		arg_types: list[TypeId | None] = [None] * n
+		# Parameters that take their argument by `&mut` whatever the recorded type says, and those that never do.
+		force_mut: set[int] = set()
+		never_mut: set[int] = set()
+		for idx in sorted(slots):
+			arg = slots[idx]
+			origin = self._eval(arg)
+			arg_ty = self.expr_types.get(arg.node_id)
+			param_ty = sig_params[idx] if idx < len(sig_params) else None
+			if idx == 0 and isinstance(expr, H.HMethodCall) and arg is expr.receiver:
+				param_is_ref = param_ty is not None and self.tt.get(param_ty).kind is TypeKind.REF
+				if arg_ty is not None and self.tt.get(arg_ty).kind not in (TypeKind.REF, TypeKind.RAW_PTR) and not isinstance(arg, H.HBorrow) and (param_is_ref or array_method or self_mode in ("shared", "mut")):
+					# The receiver is borrowed for the call. A built-in array method and an interface method record the
+					# receiver by its own type, not as a reference: the receiver is still the place, not a copy of it.
+					place = self._place(arg)
+					origin = set(place[0]) if place is not None else self._temp(arg, origin)
+					if param_is_ref:
+						arg_ty = param_ty
+					elif array_method or self_mode == "mut":
+						force_mut.add(0)
+				if self_mode == "shared":
+					never_mut.add(0)
+			args[idx] = origin
+			arg_types[idx] = param_ty if param_ty is not None else arg_ty
+
+		span = _first_span(expr, getattr(expr, "receiver", None), getattr(expr, "fn", None), *arg_exprs)
+		if kind is CallTargetKind.CONSTRUCTOR:
+			result: set = set()
+			for origin in args:
+				result |= origin
+			return result
+		if isinstance(callee_expr, H.HLambda) and callee_expr.node_id is not None:
+			# A lambda called where it is written: its own summary says what the call does.
+			invoked = self._invoke_lambda(int(callee_expr.node_id), args, span)
+			if invoked is not None:
+				return self._call_result(expr, invoked, span)
+		if callee_expr is not None:
+			# The callee is a value. A lambda or a named function is applied; a callable that came in through a parameter
+			# is left to the caller, who may know it; of anything else only the parameter types are known. The result may
+			# also hold what the callee value holds. A lambda body may not return a reference to its own captured storage,
+			# so the storage of the callee value is not among the origins.
+			mut_pos = {i for i, ty in enumerate(arg_types) if self._takes_mut(ty)}
+			result = set(callee_value) | self._reach(callee_value)
+			result |= self._call_through(callee_value, args, span, mut_pos=mut_pos)
+			return self._call_result(expr, result, span)
+		if indirect:
+			# A method behind an interface whose implementations cannot all be looked into.
+			result = self._apply_summary(self._conservative_summary(arg_types, force_mut, never_mut), args, span)
+			return self._call_result(expr, result, span)
+		if summary is None:
+			summary = self._conservative_summary(arg_types, force_mut, never_mut)
+		self._apply_retaining(callee_id if callee_id is not None else symbol, summary, args, span)
+		return self._call_result(expr, self._apply_summary(summary, args, span, cond=self._type_args_hold(expr, callee_id, info)), span)
+
+	def _takes_mut(self, ty: TypeId | None) -> bool:
+		"""A parameter type through which the callee can store a reference: `&mut` to something that can hold one."""
+		if ty is None:
+			return False
+		td = self.tt.get(ty)
+		return td.kind is TypeKind.REF and bool(getattr(td, "ref_mut", False)) and self.an.may_hold(self.an.pointee(ty))
+
+	def _call_result(self, expr: H.HExpr, result: set, span: Span | None) -> set:
+		"""A result that may hold a reference to a local of the callee: reported here when its type can hold one."""
+		ty = self.expr_types.get(getattr(expr, "node_id", None))
+		if ty is not None and self.an._holds_kind(ty, _OPAQUE_KINDS) and not any(a[0] in _CALLABLE_ATOMS for a in result):
+			# A value that may be a closure, and no lambda or function it could be is known: whoever calls it knows
+			# nothing about it.
+			result = result | {_UKF}
+		# A result that this function returns as it is goes to the caller, who is told what it holds. Anything else this
+		# function does with it, it does with a value whose referent is gone already: a local, a field, an argument of
+		# the next call and a temporary all hold it past its referent. When only the caller knows whether the reference
+		# exists (it knows the callable, or the type argument), the summary tells the caller so.
+		taken_over = expr is self._returned
+		handed_back = {a for a in result if a[0] == "KD"}
+		if handed_back and not taken_over:
+			for a in sorted(handed_back):
+				self.store_edges.add((_KX(a[1]), _LOC))
+			result = result - handed_back
+		if _DEAD not in result:
+			return result
+		if ty is not None and self.an.is_conditional(ty):
+			# Still behind a type variable: the caller of this function decides.
+			if not taken_over:
+				self.store_edges.add((_CX, _LOC))
+			return result
+		result = result - {_DEAD}
+		if self.report and (ty is None or self.an.may_hold(ty)):
+			self._diag(MSG_CALL_RETURNS_LOCAL, span)
+		return result
+
+	# ── closures ─────────────────────────────────────────────────────────
+
+	def _lambda_pass(self, lam: H.HLambda) -> "_FnPass":
+		key = id(lam)
+		inner = self._lambda_passes.get(key)
+		if inner is None:
+			inner = _FnPass(self.an, self.fn_id, self.tf, lam=lam)
+			self._lambda_passes[key] = inner
+		return inner
+
+	def _invoke_lambda(self, lam_id: int, args: list[set], span: Span | None) -> set | None:
+		"""Apply what the body of a lambda written in this function does to these arguments. None when it cannot be told."""
+		lam = self._lambdas.get(lam_id)
+		if lam is None or lam_id in self._active_lambdas:
+			return None
+		inner = self._lambda_pass(lam)
+		self._active_lambdas.add(lam_id)
+		try:
+			inner.run(report=False)
+		finally:
+			self._active_lambdas.discard(lam_id)
+		self.callees |= inner.callees
+		ext: list[set] = [set(args[i]) if i < len(args) else set() for i in range(len(inner.params))]
+		captured: dict[int, set] = {}
+		for bid, idx in sorted(inner.outer_index.items(), key=lambda item: item[1]):
+			while len(ext) <= idx:
+				ext.append(set())
+			ext[idx] = self._origin_of_binding(bid)
+			captured[idx] = self._region_of_binding(bid)
+		for idx in sorted(inner.full_summary.retained):
+			if idx < len(ext) and ext[idx]:
+				self._retain(ext[idx], span, lam.params[idx].name if idx < len(lam.params) else "?")
+		# A lambda has no type arguments of its own: what is behind a type variable in it is behind one here.
+		return self._apply_summary(inner.full_summary, ext, span, captured, cond="conditional")
+
+	def _call_through(self, callee: set, args: list[set], span: Span | None, every: set | None = None, mut_pos: Iterable[int] = ()) -> set:
+		"""A callable value with origin `callee` is called with these arguments, here or by a function it was handed to.
+		Returns what the result may hold.
+
+		`every` is what any of its arguments may be, when the positions are not known; `mut_pos` are the positions it
+		takes by `&mut` to something that can hold a reference. A lambda of this function and a named function: what
+		the body does is applied. A callable that came in through a parameter: the summary tells the caller, who may
+		know it. Anything else: the result may hold what any argument holds, and what a `&mut` argument points at may
+		receive every other argument.
+		"""
+		every = every or set()
+		mut_pos = set(mut_pos)
+		result: set = set()
+		everything: set = set(every)
+		for origin in args:
+			everything |= origin
+		known = False
+		unknown = _UKF in callee
+		if self._call_depth >= _MAX_CALL_DEPTH:
+			# Too deep to follow. Nothing further is applied; the call is an error, and its result holds something the
+			# analysis cannot name.
+			if self.report and not self.an.lenient:
+				self._diag(MSG_CALL_TOO_DEEP.format(limit=_MAX_CALL_DEPTH), span)
+			return everything | self._reach(everything) | {_UNK}
+		self._call_depth += 1
+		try:
+			for atom in sorted(callee):
+				if atom[0] in _CALLABLE_ATOMS:
+					applied = self._apply_callable(atom, args, every, span)
+					if applied is None:
+						unknown = True
+					else:
+						known = True
+						result |= applied
+				elif atom[0] in _PARAM_KINDS:
+					known = True
+					result.add(_KR(atom[1]))
+					own_locals: set[int] = set()
+					for pos, origin in list(enumerate(args)) + [(_K_ANY, every)]:
+						edge = _K(atom[1], pos, pos in mut_pos)
+						seen = self._expand(origin)[0] | origin
+						if any(a in _GONE for a in seen):
+							# Called by a callee that has returned, with a local of that callee: what the callable handed back
+							# for it points at nothing now.
+							result.add(_KD(atom[1]))
+						for a in seen:
+							if a[0] == "L":
+								outer = self._outer(a[1]) if a[1] >= 0 and a[1] not in self.declared else None
+								self.store_edges.add((edge, _CV(outer) if outer is not None else _LOC))
+								if outer is None and a[1] != _DEAD_BID:
+									own_locals.add(a[1])
+							elif a[0] in _HANDED_KINDS:
+								self.store_edges.add((edge, _LOC))
+							elif a[0] == "CL":
+								self.store_edges.add((edge, _CLOC))
+								if a[1] != _DEAD_BID:
+									own_locals.add(a[1])
+							elif a[0] in _PARAM_KINDS:
+								self.store_edges.add((edge, _A(a[1]) if a[0] == "A" else a))
+							elif a[0] in _CARRIED_KINDS:
+								self.store_edges.add((edge, a))
+							elif a[0] == "F":
+								self.store_edges.add((edge, _UKF))
+					if own_locals:
+						result |= self._callable_param_effects(atom[1], own_locals, args, every, mut_pos, span)
+			if unknown or not known:
+				result |= everything | self._reach(everything)
+				for pos in sorted(mut_pos):
+					if pos >= len(args):
+						continue
+					others: set = set(every)
+					for other, origin in enumerate(args):
+						if other != pos:
+							others |= origin | self._reach(origin)
+					for region in sorted(args[pos]):
+						self._store(region, others, span)
+			if unknown or not known or any(a[0] in _PARAM_KINDS for a in callee):
+				# A callable that is not looked into here may call the closures it is handed, with anything it is given.
+				handed = {a for a in everything | self._reach(everything) if a[0] in _CALLABLE_ATOMS}
+				if handed:
+					self._call_through(handed, [], span, every=everything)
+		finally:
+			self._call_depth -= 1
+		return result
+
+	def _apply_callable(self, atom: Atom, args: list[set], every: set, span: Span | None) -> set | None:
+		"""Apply a lambda of this function or a named function to these arguments. None when it cannot be looked into.
+
+		A callable can reach itself: a closure kept in a struct that calls itself through its argument, a visitor whose
+		callback walks on, a table of handlers that call each other through the table. An application that is already
+		in progress with the same arguments is therefore not started again: it gives what is known of its result so
+		far. The results are remembered and only grow; when one grew, the body is walked again (`changed`), so the
+		answer is the least fixed point. Within one walk an application is done once, which also keeps a table of `n`
+		handlers at `n` applications instead of one per path through the table.
+		"""
+		pos_of = getattr(span, "line", None), getattr(span, "column", None), getattr(span, "file", None)
+		key = (atom, tuple(frozenset(a) for a in args), frozenset(every), pos_of)
+		if key in self._calls_in_progress or key in self._calls_done:
+			got, dead_stored = self._call_memo.get(key, (set(), False))
+			self._dead_stored = self._dead_stored or dead_stored
+			return set(got)
+		self._calls_in_progress.add(key)
+		dead_stored_before, self._dead_stored = self._dead_stored, False
+		try:
+			if atom[0] == "F":
+				lam = self._lambdas.get(atom[1])
+				width = max(len(args), len(lam.params) if lam is not None else 0) if every else len(args)
+				got = self._invoke_lambda(atom[1], [(args[pos] if pos < len(args) else set()) | every for pos in range(width)], span)
+			else:
+				got = self._apply_function(atom[1], args, every, span)
+		finally:
+			self._calls_in_progress.discard(key)
+			dead_stored, self._dead_stored = self._dead_stored, dead_stored_before or self._dead_stored
+		if got is None:
+			return None
+		self._calls_done.add(key)
+		old, old_dead = self._call_memo.get(key, (set(), False))
+		if not got <= old or (dead_stored and not old_dead):
+			self._call_memo[key] = (old | got, old_dead or dead_stored)
+			self.changed = True
+		return old | got
+
+	def _callable_param_effects(self, idx: int, own_locals: set[int], args: list[set], every: set, mut_pos: set[int], span: Span | None) -> set:
+		"""The callable in parameter `idx` is called with locals of this function among its arguments. What the callable
+		does is known to the caller only (the `K` edges tell it); this is what the call may do to this function's own
+		storage, which the caller cannot see. Returns what the result may hold besides `KR(idx)`.
+
+		The result may be a reference to such a local (`KL`), and may hold what the local holds. A local that the
+		callable takes by `&mut` may receive a reference to every other argument (`KS` for a local), what those hold,
+		and what the callable itself holds.
+		"""
+		for bid in own_locals:
+			self._handed.setdefault(bid, set()).add(idx)
+		result: set = {("KL", bid) for bid in own_locals}
+		result |= self._reach({("L", bid) for bid in own_locals})
+		for pos in sorted(mut_pos):
+			if pos >= len(args):
+				continue
+			targets = [r for r in sorted(args[pos]) if r[0] in ("L", "H") and r[1] in own_locals]
+			if not targets:
+				continue
+			others: set = set(every) | self._reach(every) | {_A(idx), _B(idx)}
+			for other, origin in enumerate(args):
+				if other != pos:
+					others |= origin | self._reach(origin)
+			others = {("KS", a[1]) if a[0] == "L" and a[1] in own_locals else a for a in others}
+			if any(a in _GONE for a in others):
+				# Another argument is a local of a callee that has returned. If the callable stores it here, this local holds
+				# it past its referent whatever its own scope is: the caller, who knows the callable, is told.
+				self.store_edges.add((_KX(idx), _LOC))
+				others = others - set(_GONE)
+			for region in targets:
+				self._store(region, others, span)
+		return result
+
+	def _apply_function(self, fn_index: int, args: list[set], every: set, span: Span | None) -> set | None:
+		"""Apply the summary of a named function that was used as a value. None when the function cannot be looked into."""
+		fn_id = self.an.fn_refs[fn_index] if fn_index < len(self.an.fn_refs) else None
+		if fn_id is None:
+			return None
+		summary = self.an.declared_summary(fn_id)
+		target: FunctionId | None = None
+		if summary is None:
+			target = self.an.resolve(fn_id, None)
+			if target is None:
+				return None
+			self.callees.add(target)
+			summary = self._summary_of(target, span)
+			if summary is None:
+				return None
+		sig = self.an.signatures_by_id.get(target if target is not None else fn_id)
+		width = max(len(args), len(getattr(sig, "param_type_ids", None) or []) if every else 0)
+		padded = [(args[pos] if pos < len(args) else set()) | every for pos in range(width)]
+		self._apply_retaining(target, summary, padded, span)
+		return self._apply_summary(summary, padded, span)
+
+	def _summary_of(self, callee_id: FunctionId, span: Span | None) -> OriginSummary | None:
+		"""The summary of a called function; None when it has none. A generic function of a package without one is an
+		error: its body is not here, and the package that analysed it must say what a call does."""
+		summary = self.an.summaries.get(callee_id)
+		if summary is None and callee_id in self.an.package_functions and self.report and not self.an.lenient:
+			self._diag(MSG_PACKAGE_NO_SUMMARY.format(name=callee_id.name), span)
+		return summary
+
+	def _receiver_is_array(self, expr: H.HExpr) -> bool:
+		if not isinstance(expr, H.HMethodCall):
+			return False
+		ty = self.expr_types.get(expr.receiver.node_id)
+		while ty is not None and self.tt.get(ty).kind is TypeKind.REF:
+			ty = self.an.pointee(ty)
+		return ty is not None and self.tt.get(ty).kind is TypeKind.ARRAY
+
+	def _resolved_decl(self, expr: H.HExpr) -> FunctionId | None:
+		res = self.call_resolutions.get(getattr(expr, "node_id", None))
+		decl = getattr(res, "decl", res)
+		fn_id = getattr(decl, "fn_id", None)
+		if fn_id is None:
+			return None
+		return self.an.resolve(fn_id, None)
+
+	def _callee_param_names(self, callee_id: FunctionId | None) -> list[str]:
+		sig = self.an.signatures_by_id.get(callee_id) if callee_id is not None else None
+		return list(getattr(sig, "param_names", None) or [])
+
+	def _conservative_summary(self, arg_types: list[TypeId | None], force_mut: Iterable[int] = (), never_mut: Iterable[int] = ()) -> OriginSummary:
+		"""What a callee that cannot be looked into may do, read off its parameter types alone.
+
+		The result may derive from every argument; what a `&mut` argument points at may receive every other argument;
+		an argument that may be a closure may be called with every other argument.
+		"""
+		holders = [i for i, ty in enumerate(arg_types) if self.an.may_hold(ty)]
+		ret: set[Atom] = set()
+		for i in holders:
+			ret.add(_A(i))
+			ret.add(_B(i))
+		stores: set[tuple[Atom, Atom]] = set()
+		for i, ty in enumerate(arg_types):
+			if i in never_mut:
+				continue
+			if i in force_mut:
+				receives = ty is None or self.an.may_hold(ty)
+			elif ty is None:
+				receives = False
+			else:
+				td = self.tt.get(ty)
+				receives = td.kind is TypeKind.REF and bool(getattr(td, "ref_mut", False)) and self.an.may_hold(self.an.pointee(ty))
+			if not receives:
+				continue
+			for j in holders:
+				if j != i:
+					stores.add((_A(i), _A(j)))
+					stores.add((_A(i), _B(j)))
+		for i in holders:
+			if not self.an.may_hide_callable(arg_types[i]):
+				continue
+			for j in holders:
+				if j != i:
+					stores.add((_K(i, _K_ANY), _A(j)))
+					stores.add((_K(i, _K_ANY), _B(j)))
+		return OriginSummary(ret=frozenset(ret), stores=frozenset(stores))
+
+	def _instantiate(self, atom: Atom, args: list[set], captured: Mapping[int, set] | None = None, called: Mapping[int, set] | None = None) -> set:
+		"""What a summary atom stands for at this call. `called`: per parameter, what calling the callable in it gave."""
+		if atom[0] == "RAW":
+			return {_RAW}
+		if atom[0] == "LOC":
+			return {_DEAD}
+		if atom[0] == "CLOC":
+			return {_DEAD} if self._cond == "holds" else {("CL", _DEAD_BID)} if self._cond == "conditional" else set()
+		if atom[0] in ("FN", "UKF"):
+			return {atom}
+		idx = atom[1]
+		if atom[0] == "CV":
+			return set(captured.get(idx, ())) if captured is not None else set()
+		if atom[0] == "KR":
+			return set(called.get(idx, ())) if called is not None else set()
+		if idx >= len(args):
+			return set()
+		if atom[0] == "A":
+			return set(args[idx])
+		if atom[0] == "HA":
+			return self._through_raw(args[idx])
+		if atom[0] == "VA":
+			# An element of a buffer is in the storage that owns the buffer, unless the `RawBuffer` was rebuilt from a raw
+			# pointer (`rawbuffer_from_parts`): then it is only a view, and the element is where that pointer points.
+			out: set = set()
+			for region in args[idx]:
+				held = self.origins.get(region[1], ()) if region[0] in ("L", "H") else self.contents.get(_A(region[1]), ()) if region[0] in ("A", "HA") else ()
+				views = {a for a in held if a[0] in ("H", "HA", "RAW")}
+				out |= views if views else {region}
+			return out
+		return self._reach(args[idx])
+
+	def _type_args_hold(self, expr: H.HExpr, callee_id: FunctionId | None = None, info: object | None = None) -> str:
+		"""What the type arguments of this call say about a reference that exists in the callee only if a type variable
+		stands for a type that holds one: 'holds' (one of them does, or they are not known), 'conditional' (none does,
+		and one is still a type variable of this function), 'none'."""
+		inst = self.instantiations.get(expr.callsite_id) if getattr(expr, "callsite_id", None) is not None else None
+		type_args = getattr(inst, "type_args", None) or self._bound_type_args(callee_id, info)
+		if not type_args:
+			return "holds"
+		if any(self.an.may_hold(t) and not self.an.is_conditional(t) for t in type_args):
+			return "holds"
+		return "conditional" if any(self.an.is_conditional(t) for t in type_args) else "none"
+
+	def _bound_type_args(self, callee_id: FunctionId | None, info: object | None) -> tuple:
+		"""What the type variables of the callee stand for at a call whose type arguments the checker did not record.
+
+		It records them only when they are all concrete, so this is a call in a generic function that passes a type
+		variable of its own on. The declared parameter and return types are matched against the types this call gives
+		them. Empty when a type variable of the callee is left without an answer.
+		"""
+		sig = self.an.signatures_by_id.get(callee_id) if callee_id is not None else None
+		call_sig = getattr(info, "sig", None)
+		declared = list(getattr(sig, "param_type_ids", None) or [])
+		wanted = len(getattr(sig, "type_params", None) or []) + len(getattr(sig, "impl_type_params", None) or [])
+		if sig is None or call_sig is None or wanted == 0 or len(declared) != len(call_sig.param_types):
+			return ()
+		bound: dict = {}
+		pairs = list(zip(declared, call_sig.param_types))
+		if sig.return_type_id is not None:
+			pairs.append((sig.return_type_id, call_sig.user_ret_type))
+		if not all(self._bind_type_vars(d, a, bound) for d, a in pairs) or len(bound) < wanted:
+			return ()
+		return tuple(sorted({t for types in bound.values() for t in types}))
+
+	def _bind_type_vars(self, declared: TypeId, actual: TypeId, bound: dict) -> bool:
+		"""Match a declared type against the type a call gives it; note what each type variable stands for. False: they do not line up."""
+		table = self.an.type_table
+		td = table.get(declared)
+		if td.kind is TypeKind.TYPEVAR:
+			bound.setdefault(td.type_param_id if td.type_param_id is not None else declared, set()).add(actual)
+			return True
+		if declared == actual or not table.has_typevar(declared):
+			return True
+		ta = table.get(actual)
+		if ta.kind is not td.kind or ta.name != td.name:
+			return False
+		parts_d, parts_a = self._type_parts(declared), self._type_parts(actual)
+		if parts_d is None or parts_a is None or len(parts_d) != len(parts_a):
+			return False
+		return all(self._bind_type_vars(d, a, bound) for d, a in zip(parts_d, parts_a))
+
+	def _type_parts(self, ty: TypeId) -> list | None:
+		"""The types a type is built from: the type arguments of a struct, variant or interface, else its parameter types."""
+		table = self.an.type_table
+		td = table.get(ty)
+		instances = table.struct_instances if td.kind is TypeKind.STRUCT else table.variant_instances if td.kind is TypeKind.VARIANT else table.interface_instances if td.kind is TypeKind.INTERFACE else None
+		if instances is None:
+			return list(td.param_types or [])
+		inst = instances.get(ty)
+		return list(inst.type_args) if inst is not None else None
+
+	def _apply_summary(self, summary: OriginSummary, args: list[set], span: Span | None, captured: Mapping[int, set] | None = None, cond: str = "holds") -> set:
+		cond_before, self._cond = self._cond, cond
+		try:
+			if (_CX, _LOC) in summary.stores:
+				if cond == "conditional":
+					self.store_edges.add((_CX, _LOC))
+				elif cond == "holds" and self.report:
+					self._diag(MSG_CALL_GENERIC_KEEPS, span)
+			return self._apply_summary_edges(summary, args, span, captured)
+		finally:
+			self._cond = cond_before
+
+	def _apply_summary_edges(self, summary: OriginSummary, args: list[set], span: Span | None, captured: Mapping[int, set] | None = None) -> set:
+		# Calls the callee makes through a callable it was handed, and what they give: an argument of one such call may be
+		# the result of another, hence the rounds.
+		call_edges = sorted(e for e in summary.stores if e[0][0] in ("K", "KM"))
+		# A second round is needed only when an argument of one such call is the result of another.
+		fed_by_results = any(source[0] == "KR" for _target, source in call_edges)
+		called: dict[int, set] = {}
+		# No round limit: `called` only grows, over the finitely many atoms of this body.
+		while call_edges:
+			calls: dict[int, dict[int, set]] = {}
+			mut_pos: dict[int, set[int]] = {}
+			for target, source in call_edges:
+				origin = self._instantiate(source, args, captured, called)
+				idx, pos = target[1] // 256, target[1] % 256
+				calls.setdefault(idx, {}).setdefault(pos, set()).update(origin)
+				if target[0] == "KM":
+					mut_pos.setdefault(idx, set()).add(pos)
+			before = {idx: set(val) for idx, val in called.items()}
+			for idx in sorted(calls):
+				if idx >= len(args):
+					continue
+				by_pos = dict(calls[idx])
+				every = by_pos.pop(_K_ANY, set())
+				if not every and not any(by_pos.values()):
+					continue
+				callables = {a for a in args[idx] | self._reach(args[idx]) if a[0] in _CALLABLE_ATOMS or a[0] in _PARAM_KINDS or a == _UKF}
+				if not callables:
+					# The argument holds no callable (a generic parameter that turned out to be plain data): nothing is called.
+					continue
+				width = (max(by_pos) + 1) if by_pos else 0
+				dead_stored_before, self._dead_stored = self._dead_stored, False
+				got = self._call_through(callables, [by_pos.get(pos, set()) for pos in range(width)], span, every, mut_pos.get(idx, ()))
+				dead_stored, self._dead_stored = self._dead_stored, dead_stored_before or self._dead_stored
+				called.setdefault(idx, set()).update(got)
+				if (_KX(idx), _LOC) in summary.stores:
+					# The callee keeps what this callable hands back or stores longer than a local it calls it with. A
+					# callable that is a parameter here is known to the caller of this function only.
+					for a in sorted(callables):
+						if a[0] in _PARAM_KINDS:
+							self.store_edges.add((_KX(a[1]), _LOC))
+					if self.report and (dead_stored or _DEAD in got):
+						self._diag(MSG_CALL_KEEPS_LOCAL, span)
+			if called == before or not fed_by_results:
+				break
+		for target, source in sorted(summary.stores):
+			if target[0] in ("K", "KM", "KX", "CX"):
+				continue
+			origin = self._instantiate(source, args, captured, called)
+			if not origin:
+				continue
+			for region in sorted(self._instantiate(target, args, captured, called)):
+				self._store(region, origin, span)
+		result: set = set()
+		for atom in summary.ret:
+			result |= self._instantiate(atom, args, captured, called)
+		return result
+
+	def _apply_retaining(self, callee_id: FunctionId | None, summary: OriginSummary, args: list[set], span: Span | None) -> None:
+		retained = set(summary.retained)
+		names: list[str] = self._callee_param_names(callee_id)
+		if callee_id is not None:
+			retained.update(_RETAINING_PARAMS.get((callee_id.module, callee_id.name), ()))
+		for idx in sorted(retained):
+			if idx < len(args) and args[idx]:
+				self._retain(args[idx], span, names[idx] if idx < len(names) else "?")
+
+
+def _atom_obj_problem(obj: object) -> str | None:
+	if not isinstance(obj, list) or len(obj) != 2 or not isinstance(obj[0], str):
+		return "an atom that is not a [kind, value] pair"
+	if obj[0] not in _SUMMARY_KINDS:
+		return f"an atom of kind '{obj[0]}', which this compiler does not know"
+	if obj[0] == "FN":
+		return None if function_id_from_obj(obj[1]) is not None else "an `FN` atom without a function id"
+	return None if isinstance(obj[1], int) and not isinstance(obj[1], bool) else f"a '{obj[0]}' atom whose value is not an integer"
+
+
+def origin_summaries_problem(entries: object) -> str | None:
+	"""What is wrong with the `origin_summaries` list of a package module payload; None when it can be read.
+
+	The list is required, and every entry must be one this compiler wrote or could have written. A consumer refuses
+	the package otherwise: judging the calls into it by their parameter types instead would be a second, silent way to
+	read the format, and it would hide a summary that an older compiler cannot express.
+	"""
+	if not isinstance(entries, list):
+		return "has no `origin_summaries` list"
+	for entry in entries:
+		fn_id = function_id_from_obj(entry.get("fn_id")) if isinstance(entry, dict) else None
+		if fn_id is None:
+			return "has an origin summary without a function id"
+		where = f"has an origin summary of '{fn_id.name}' with"
+		ret_obj, stores_obj, retained_obj = entry.get("ret"), entry.get("stores"), entry.get("retained")
+		if not isinstance(ret_obj, list) or not isinstance(stores_obj, list) or not isinstance(retained_obj, list):
+			return f"{where} a missing `ret`, `stores` or `retained` list"
+		for edge in stores_obj:
+			if not isinstance(edge, list) or len(edge) != 2:
+				return f"{where} a store that is not a [target, source] pair"
+		for atom_obj in list(ret_obj) + [a for edge in stores_obj for a in edge]:
+			problem = _atom_obj_problem(atom_obj)
+			if problem is not None:
+				return f"{where} {problem}"
+		if any(not isinstance(i, int) or isinstance(i, bool) or i < 0 for i in retained_obj):
+			return f"{where} a retained parameter that is not an index"
+	return None
+
+
+def analyze_ref_origins(
+	typed_fns: Mapping[FunctionId, object],
+	signatures_by_id: Mapping[FunctionId, object] | None,
+	*,
+	type_table: TypeTable,
+	function_keys_by_fn_id: Mapping[FunctionId, object] | None = None,
+	lenient: bool = False,
+	external_summaries: Mapping[FunctionId, object] | None = None,
+	package_functions: Iterable[FunctionId] = (),
+	summaries_out: dict[FunctionId, dict] | None = None,
+) -> list[Diagnostic]:
+	"""Run the origin analysis over all typed function bodies, lambda bodies included, and return the violations.
+
+	`lenient`: the program already has type errors; see `RefOriginAnalysis`. `external_summaries`: what the loaded
+	packages say about their functions, for those whose body is not in `typed_fns`. `package_functions`: the generic
+	functions of the loaded packages; a call of one that has no summary is an error. `summaries_out` receives the
+	summaries of the functions analysed here, in the form a package carries them."""
+	analysis = RefOriginAnalysis(type_table=type_table, signatures_by_id=signatures_by_id, function_keys_by_fn_id=function_keys_by_fn_id, lenient=lenient, external_summaries=external_summaries, package_functions=package_functions)
+	diagnostics = analysis.analyze_program(typed_fns)
+	if summaries_out is not None:
+		summaries_out.update(analysis.export_summaries())
+	return diagnostics
+
+
+__all__ = ["OriginSummary", "RefOriginAnalysis", "analyze_ref_origins"]

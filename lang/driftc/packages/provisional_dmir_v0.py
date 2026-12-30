@@ -1799,6 +1799,7 @@ def encode_module_payload_v0(
 	signatures: Mapping[str, FnSignature],
 	generic_templates: list[dict[str, Any]] | None = None,
 	hir_funcs: dict[str, Any] | None = None,
+	origin_summaries: list[dict[str, Any]],
 	exported_values: list[str],
 	exported_types: dict[str, list[str]],
 	exported_traits: list[str] | None = None,
@@ -1879,6 +1880,9 @@ def encode_module_payload_v0(
 		"signatures": encode_signatures(signatures, module_id=module_id, type_table=type_table),
 		"generic_templates": _to_jsonable(list(generic_templates or [])),
 		"hir_funcs": hir_funcs if isinstance(hir_funcs, dict) else {},
+		# Per function of the module: what a call does to references (`stage1/ref_origins.py`). A consumer has no
+		# type-checked body for a generic function of a package and reads the summary instead.
+		"origin_summaries": _to_jsonable(list(origin_summaries)),
 		"trait_scope": list(trait_scope) if trait_scope is not None else [],
 	}
 

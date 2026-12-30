@@ -1,0 +1,59 @@
+module main;
+
+// Values that hold a reference, returned and stored where the referent
+// outlives them. All of this is valid and runs.
+pub struct Handle { pub tag: Int }
+pub struct View { pub h: &Handle }
+pub struct Nest { pub v: View }
+
+pub variant MaybeRef<T> { Yes(value: T), No }
+
+fn opt(o: Optional<&Handle>) nothrow -> Int {
+	match o { Some(p) => { return p.tag; }, None => { return 0; } }
+}
+
+// The result borrows from the parameter.
+fn first(xs: &Array<Handle>) nothrow -> Optional<&Handle> { return xs.get(0); }
+
+// The result borrows from what the parameter refers to.
+fn inner(n: &Nest) nothrow -> MaybeRef<&Handle> { return MaybeRef::Yes(n.v.h); }
+
+// The result may borrow from either parameter; the caller keeps both alive.
+fn pick(a: &Handle, b: &Handle, left: Bool) nothrow -> Optional<&Handle> {
+	if left { return Optional::Some(a); }
+	return Optional::Some(b);
+}
+
+// A value passed in is handed back.
+fn same(o: Optional<&Handle>) nothrow -> Optional<&Handle> { return o; }
+
+// The callee stores a reference whose referent outlives the target.
+fn stash(v: &mut View, h: &Handle) nothrow -> Void { v.h = h; }
+
+pub fn main() nothrow -> Int {
+	val xs = [Handle(tag = 1), Handle(tag = 2)];
+	val a = Handle(tag = 4);
+	val b = Handle(tag = 8);
+	var total = opt(first(xs));
+	val n = Nest(v = View(h = &a));
+	match inner(n) { Yes(p) => { total = total + p.tag; }, No => { return 90; } }
+	total = total + opt(pick(a, b, false));
+	val o: Optional<&Handle> = Optional::Some(&a);
+	total = total + opt(same(o));
+	var v = View(h = &a);
+	stash(v, b);
+	total = total + v.h.tag;
+	var refs: Array<&Handle> = [];
+	val pa = &a;
+	val pb = &b;
+	refs.push(pa);
+	refs.push(pb);
+	val last = refs[1];
+	total = total + last.tag;
+	var best = &xs[0];
+	if a.tag > 0 { best = &xs[1]; }
+	total = total + best.tag;
+	// 1 + 4 + 8 + 4 + 8 + 8 + 2
+	if total != 35 { return 1; }
+	return 0;
+}

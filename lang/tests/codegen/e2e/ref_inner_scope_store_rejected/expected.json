@@ -1,0 +1,12 @@
+{
+  "description": "e2e: a reference to a local of an inner block may not be stored in a variable of an outer block",
+  "diagnostics": [
+    {
+      "message_contains": "cannot store a reference to 'h' in 'r': 'h' does not live as long as 'r'",
+      "phase": "typecheck",
+      "line": 12,
+      "column": 3
+    }
+  ],
+  "exit_code": 1
+}

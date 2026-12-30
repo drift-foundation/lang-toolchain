@@ -1,0 +1,4 @@
+{
+  "description": "e2e: values that hold a reference are returned and stored where the referent outlives them",
+  "exit_code": 0
+}

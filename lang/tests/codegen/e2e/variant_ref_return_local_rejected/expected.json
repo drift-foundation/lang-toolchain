@@ -1,0 +1,12 @@
+{
+  "description": "e2e: a returned variant may not hold a reference to a local of the returning function",
+  "diagnostics": [
+    {
+      "message_contains": "returned value holds a reference to 'h', which does not outlive the function",
+      "phase": "typecheck",
+      "line": 12,
+      "column": 2
+    }
+  ],
+  "exit_code": 1
+}

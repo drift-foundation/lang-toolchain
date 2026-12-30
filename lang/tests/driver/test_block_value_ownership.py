@@ -154,18 +154,18 @@ _ARM_TEMPORARIES: dict[str, str] = {
 	"catch_handle": 'val h = try boomi(true) catch { pin("a").handle() }; console.println("after"); return h - 7;',
 }
 
-_OUTLIVES = "[E_BORROW_OUTLIVES_BLOCK]"
+_OUTLIVES = "a reference to"
 _UNKNOWN = "[E-UNKNOWN-NAME]"
 # case -> (body, parts of the one reported error).
 _REJECTED: dict[str, tuple[str, tuple[str, ...]]] = {
-	"unsafe_ref_local": ('val g = unsafe { val a = mkh("a"); &a }; return g.s.byte_length();', ("borrows 'a'", _OUTLIVES)),
-	"unsafe_ref_field": ('val g = unsafe { val a = mkh("a"); &a.tag.text }; return g.byte_length();', ("borrows 'a'", _OUTLIVES)),
-	"unsafe_ref_binding": ('val g = unsafe { val a = mkh("a"); val r = &a; r }; return g.s.byte_length();', ("borrows 'a'", _OUTLIVES)),
-	"unsafe_ref_nested_block": ('val o = mkh("o"); val g = unsafe { var r = &o; if o.s.byte_length() == 6 { val z = mkh("z"); r = &z; } r }; return g.s.byte_length();', ("borrows 'z'", _OUTLIVES)),
-	"unsafe_ref_in_variant": ('val g = unsafe { val a = mkh("a"); Optional::Some(&a) }; return match g { Some(x) => { x.s.byte_length() }, None => { 9 } };', ("borrows 'a'", _OUTLIVES)),
-	"unsafe_ref_element": ('val g = unsafe { var xs: Array<String> = []; xs.push(str("a")); xs.get(0) }; return match g { Some(x) => { x.byte_length() }, None => { 9 } };', ("borrows 'xs'", _OUTLIVES)),
-	"unsafe_ref_temporary": ('val g = unsafe { &mkh("a") }; return g.s.byte_length();', ("borrows a temporary", _OUTLIVES)),
-	"catch_ref_local": ('val o = mkh("o"); val g = try boomref(o, true) catch { val a = mkh("a"); &a }; return g.s.byte_length();', ("borrows 'a'", _OUTLIVES)),
+	"unsafe_ref_local": ('val g = unsafe { val a = mkh("a"); &a }; return g.s.byte_length();', ("the value of this block holds a reference to 'a', which does not outlive the block", _OUTLIVES)),
+	"unsafe_ref_field": ('val g = unsafe { val a = mkh("a"); &a.tag.text }; return g.byte_length();', ("the value of this block holds a reference to 'a', which does not outlive the block", _OUTLIVES)),
+	"unsafe_ref_binding": ('val g = unsafe { val a = mkh("a"); val r = &a; r }; return g.s.byte_length();', ("the value of this block holds a reference to 'a', which does not outlive the block", _OUTLIVES)),
+	"unsafe_ref_nested_block": ('val o = mkh("o"); val g = unsafe { var r = &o; if o.s.byte_length() == 6 { val z = mkh("z"); r = &z; } r }; return g.s.byte_length();', ("cannot store a reference to 'z' in 'r': 'z' does not live as long as 'r'", _OUTLIVES)),
+	"unsafe_ref_in_variant": ('val g = unsafe { val a = mkh("a"); Optional::Some(&a) }; return match g { Some(x) => { x.s.byte_length() }, None => { 9 } };', ("the value of this block holds a reference to 'a', which does not outlive the block", _OUTLIVES)),
+	"unsafe_ref_element": ('val g = unsafe { var xs: Array<String> = []; xs.push(str("a")); xs.get(0) }; return match g { Some(x) => { x.byte_length() }, None => { 9 } };', ("the value of this block holds a reference to 'xs', which does not outlive the block", _OUTLIVES)),
+	"unsafe_ref_temporary": ('val g = unsafe { &mkh("a") }; return g.s.byte_length();', ("the value of this block holds a reference to a temporary, which does not outlive the block", _OUTLIVES)),
+	"catch_ref_local": ('val o = mkh("o"); val g = try boomref(o, true) catch { val a = mkh("a"); &a }; return g.s.byte_length();', ("the value of this block holds a reference to 'a', which does not outlive the block", _OUTLIVES)),
 	"unsafe_local_after_block": ('val g = unsafe { val a = 1; a }; return g + a;', ("unknown name 'a'", _UNKNOWN)),
 	"catch_local_after_block": ('val g = try boomi(true) catch { val a = 1; a }; return g + a;', ("unknown name 'a'", _UNKNOWN)),
 	"unsafe_unknown_name": ('return unsafe { val a = 1; b };', ("unknown name 'b'", _UNKNOWN)),

@@ -3954,15 +3954,6 @@ class TypeChecker:
 				args[idx] = borrow_expr
 				updated_types[idx] = type_expr(borrow_expr)
 			return updated_types, had_error
-		# Ref origin tracking (MVP escape policy):
-		#
-		# When a binding has a reference type, record whether it is ultimately
-		# derived from a single reference *parameter* binding. This lets us enforce
-		# "return refs only derived from a ref param" without a full lifetime model.
-		#
-		# Value is the binding_id of the originating ref param, or None when the
-		# reference points at local/temporary storage.
-		ref_origin_param: Dict[int, Optional[int]] = {}
 		# Inferred-lambda return reconciliation state.  While a lambda BODY is
 		# being typed, the innermost lambda's collector sits on top of this
 		# stack and `type_stmt(HReturn)` records each return's ONE-PASS
@@ -7122,7 +7113,6 @@ class TypeChecker:
 				binding_mutable[pid] = True
 			binding_place_kind[pid] = PlaceKind.PARAM
 			if pty is not None and self.type_table.get(pty).kind is TypeKind.REF:
-				ref_origin_param[pid] = pid
 				binding_param_ref_mut[pid] = bool(self.type_table.get(pty).ref_mut)
 			elif pname == "self" and self_param_allows_mut_borrow:
 				binding_param_ref_mut[pid] = True
@@ -13409,36 +13399,6 @@ class TypeChecker:
 										span=getattr(stmt, "loc", Span()),
 									)
 								)
-				# Track origin for ref-typed locals: allow propagation from an existing
-				# ref binding, otherwise treat as local/temporary.
-				if val_ty is not None and self.type_table.get(val_ty).kind is TypeKind.REF:
-					origin: Optional[int] = None
-					origin_known = False
-					# val r = p;  (p is a ref param or a local ref derived from param)
-					if isinstance(stmt.value, H.HVar) and getattr(stmt.value, "binding_id", None) is not None:
-						if stmt.value.binding_id in ref_origin_param:
-							origin = ref_origin_param.get(stmt.value.binding_id)
-							origin_known = True
-					# val r = &(*p).x;  (reborrow through a ref that derives from param)
-					if isinstance(stmt.value, H.HBorrow):
-						def _base_lookup(hv: object) -> Optional[PlaceBase]:
-							bid = getattr(hv, "binding_id", None)
-							if bid is None:
-								return None
-							kind = binding_place_kind.get(bid, PlaceKind.LOCAL)
-							name = hv.name if hasattr(hv, "name") else str(hv)
-							return PlaceBase(kind=kind, local_id=bid, name=name)
-
-						sub_place = place_from_expr(stmt.value.subject, base_lookup=_base_lookup)
-						if sub_place is not None and any(isinstance(p, DerefProj) for p in sub_place.projections):
-							if sub_place.base.local_id in ref_origin_param:
-								origin = ref_origin_param.get(sub_place.base.local_id)
-								origin_known = True
-						elif sub_place is not None:
-							origin = None
-							origin_known = True
-					if origin_known:
-						ref_origin_param[stmt.binding_id] = origin
 			elif isinstance(stmt, H.HBlock):
 				# Block statements introduce a nested lexical scope.
 				#
@@ -13616,19 +13576,6 @@ class TypeChecker:
 								cur = td.param_types[0]
 					if immut_ref_rejected:
 						return
-				# If assigning to a ref-typed binding, track origin (simple propagation).
-				if isinstance(stmt.target, H.HVar) and getattr(stmt.target, "binding_id", None) is not None:
-					tgt_bid = stmt.target.binding_id
-					tgt_ty = binding_types.get(tgt_bid)
-					if tgt_ty is not None and self.type_table.get(tgt_ty).kind is TypeKind.REF:
-						origin: Optional[int] = None
-						origin_known = False
-						if isinstance(stmt.value, H.HVar) and getattr(stmt.value, "binding_id", None) is not None:
-							if stmt.value.binding_id in ref_origin_param:
-								origin = ref_origin_param.get(stmt.value.binding_id)
-								origin_known = True
-						if origin_known:
-							ref_origin_param[tgt_bid] = origin
 			elif hasattr(H, "HAugAssign") and isinstance(stmt, getattr(H, "HAugAssign")):
 				"""
 				Augmented assignment (`+=`) type rules (MVP).
@@ -14668,48 +14615,6 @@ class TypeChecker:
 				if typed_validation.diagnostics:
 					diagnostics.extend(typed_validation.diagnostics)
 
-		# Seed origin for reference parameters.
-		for bid in param_bindings:
-			pty = binding_types.get(bid)
-			if pty is not None and self.type_table.get(pty).kind is TypeKind.REF:
-				ref_origin_param[bid] = bid
-
-		def _return_origin(expr: H.HExpr) -> Optional[int]:
-			if isinstance(expr, H.HCall):
-				if isinstance(expr.fn, H.HVar) and expr.fn.module_id == "std.mem" and expr.fn.name in ("ptr_at_ref", "ptr_at_mut"):
-					if expr.args:
-						return _return_origin(expr.args[0])
-			if isinstance(expr, H.HMethodCall):
-				origin = _return_origin(expr.receiver)
-				if origin is not None:
-					return origin
-			# Returning an existing reference value (param or local ref).
-			if isinstance(expr, H.HVar) and getattr(expr, "binding_id", None) is not None:
-				return ref_origin_param.get(expr.binding_id)
-			if hasattr(H, "HPlaceExpr") and isinstance(expr, getattr(H, "HPlaceExpr")):
-				if isinstance(expr.base, H.HVar) and getattr(expr.base, "binding_id", None) is not None:
-					return ref_origin_param.get(expr.base.binding_id)
-			# Returning a borrow is only allowed when it reborrows through a ref
-			# that originates from a reference parameter (e.g. &(*p).x).
-			if isinstance(expr, H.HBorrow):
-				def _base_lookup(hv: object) -> Optional[PlaceBase]:
-					bid = getattr(hv, "binding_id", None)
-					if bid is None:
-						return None
-					kind = binding_place_kind.get(bid, PlaceKind.LOCAL)
-					name = hv.name if hasattr(hv, "name") else str(hv)
-					return PlaceBase(kind=kind, local_id=bid, name=name)
-
-				sub_place = place_from_expr(expr.subject, base_lookup=_base_lookup)
-				if sub_place is None:
-					return None
-				if sub_place.base.local_id in ref_origin_param:
-					return ref_origin_param.get(sub_place.base.local_id)
-				if not any(isinstance(p, DerefProj) for p in sub_place.projections):
-					return None
-				return ref_origin_param.get(sub_place.base.local_id)
-			return None
-
 		def _struct_field_layout(struct_ty: TypeId) -> tuple[list[str], list[TypeId]] | None:
 			inst = self.type_table.get_struct_instance(struct_ty)
 			if inst is not None:
@@ -14748,208 +14653,6 @@ class TypeChecker:
 				if ty is not None and _is_borrowed_aggregate_type(ty):
 					return True
 			return False
-
-		def _borrowed_aggregate_requires_mut_origin(ty: TypeId) -> bool:
-			td = self.type_table.get(ty)
-			if td.kind is not TypeKind.STRUCT:
-				return False
-			layout = _struct_field_layout(ty)
-			if layout is None:
-				return False
-			_field_names, field_types = layout
-			return any(self.type_table.get(ft).kind is TypeKind.REF and bool(getattr(self.type_table.get(ft), "ref_mut", False)) for ft in field_types)
-
-		def _ctor_name(fn_expr: H.HExpr) -> Optional[str]:
-			if isinstance(fn_expr, H.HQualifiedMember):
-				return fn_expr.member
-			if isinstance(fn_expr, H.HVar):
-				return fn_expr.name
-			return None
-
-		def _arg_for_field(call: H.HCall, *, field_name: str, field_index: int) -> Optional[H.HExpr]:
-			for kw in call.kwargs:
-				if kw.name == field_name:
-					return kw.value
-			if field_index < len(call.args):
-				return call.args[field_index]
-			return None
-
-		borrowed_return_origins_by_binding: Dict[int, Optional[set[int]]] = {}
-
-		def _borrowed_aggregate_origins(expr: H.HExpr, expected_ty: TypeId) -> Optional[set[int]]:
-			if not _is_borrowed_aggregate_type(expected_ty):
-				return None
-			# Method-call returning a borrowed aggregate: the borrow
-			# source at the call site is the auto-borrowed receiver.
-			# `_return_origin` already recurses through HMethodCall to
-			# the receiver and returns the receiver's ref-param origin
-			# (or None for a local).  Wire that into the borrowed-
-			# aggregate origin set so the MVP escape rule treats
-			# `c.view()` on a local `c` the same way it treats explicit
-			# `view_of(&c)` / `View(source = &c)`: empty origin set
-			# → rule fires the "must derive from a reference parameter"
-			# diagnostic.  Without this, an HMethodCall returning a
-			# borrowed aggregate slips past the rule because the early
-			# `not isinstance(expr, H.HCall)` bail returned None,
-			# which the caller's loop treats as "no constraint."
-			# See `work/borrow-origin-method-call-escape/notes.md`.
-			# Bug R2, 0.31.41.
-			if isinstance(expr, H.HMethodCall):
-				receiver_origin = _return_origin(expr.receiver)
-				if receiver_origin is None:
-					# Receiver doesn't trace to a ref-param (typically a
-					# local); empty set signals "no valid origin" so
-					# the caller emits the MVP-escape diagnostic.
-					return set()
-				return {receiver_origin}
-			if not isinstance(expr, H.HCall):
-				return None
-			layout = _struct_field_layout(expected_ty)
-			if layout is None:
-				return None
-			field_names, field_types = layout
-			out: set[int] = set()
-			for idx, fty in enumerate(field_types):
-				ftd = self.type_table.get(fty)
-				if ftd.kind is not TypeKind.REF:
-					continue
-				arg_expr = _arg_for_field(expr, field_name=field_names[idx], field_index=idx)
-				if arg_expr is None:
-					return None
-				origin = _return_origin(arg_expr)
-				if origin is None:
-					if isinstance(arg_expr, H.HBorrow):
-						return set()
-					if isinstance(arg_expr, H.HVar) and getattr(arg_expr, "binding_id", None) is not None:
-						if arg_expr.binding_id in ref_origin_param:
-							return set()
-					return None
-				out.add(origin)
-			return out
-
-		def _return_borrowed_aggregate_origins(expr: H.HExpr, expected_ty: TypeId) -> Optional[set[int]]:
-			d = self.type_table.get(expected_ty)
-			if isinstance(expr, H.HVar) and getattr(expr, "binding_id", None) is not None:
-				origins_cached = borrowed_return_origins_by_binding.get(int(expr.binding_id))
-				if origins_cached is not None:
-					return set(origins_cached)
-			if hasattr(H, "HMove") and isinstance(expr, getattr(H, "HMove")):
-				return _return_borrowed_aggregate_origins(expr.subject, expected_ty)
-			if hasattr(H, "HCopy") and isinstance(expr, getattr(H, "HCopy")):
-				return _return_borrowed_aggregate_origins(expr.subject, expected_ty)
-			if _is_borrowed_aggregate_type(expected_ty):
-				return _borrowed_aggregate_origins(expr, expected_ty)
-			if d.kind is not TypeKind.VARIANT:
-				return None
-			inst = self.type_table.get_variant_instance(expected_ty)
-			if inst is None:
-				return None
-			if not isinstance(expr, H.HCall):
-				return None
-			ctor = _ctor_name(expr.fn)
-			if ctor is None:
-				return None
-			arm = inst.arms_by_name.get(ctor)
-			if arm is None or len(arm.field_types) != 1:
-				return None
-			inner_ty = arm.field_types[0]
-			if not _is_borrowed_aggregate_type(inner_ty):
-				return None
-			inner_arg = _arg_for_field(
-				expr,
-				field_name=arm.field_names[0] if arm.field_names else "value",
-				field_index=0,
-			)
-			if inner_arg is None:
-				return None
-			return _borrowed_aggregate_origins(inner_arg, inner_ty)
-
-		def _return_type_carries_borrowed_aggregate(ty: TypeId) -> tuple[bool, bool]:
-			if _is_borrowed_aggregate_type(ty):
-				return True, _borrowed_aggregate_requires_mut_origin(ty)
-			td = self.type_table.get(ty)
-			if td.kind is not TypeKind.VARIANT:
-				return False, False
-			inst = self.type_table.get_variant_instance(ty)
-			if inst is None:
-				return False, False
-			for arm in inst.arms:
-				if len(arm.field_types) != 1:
-					continue
-				inner_ty = arm.field_types[0]
-				if _is_borrowed_aggregate_type(inner_ty):
-					return True, _borrowed_aggregate_requires_mut_origin(inner_ty)
-			return False, False
-
-		def _merge_borrowed_origin_maps(
-			left: dict[int, Optional[set[int]]], right: dict[int, Optional[set[int]]]
-		) -> dict[int, Optional[set[int]]]:
-			out: dict[int, Optional[set[int]]] = {}
-			for bid in sorted(set(left.keys()) | set(right.keys())):
-				lv = left.get(bid)
-				rv = right.get(bid)
-				if lv is None or rv is None:
-					out[bid] = None
-					continue
-				if lv == rv:
-					out[bid] = set(lv)
-				else:
-					out[bid] = None
-			return out
-
-		def _infer_borrowed_return_origins(block: H.HBlock) -> dict[int, Optional[set[int]]]:
-			def _expr_origins(
-				expr: H.HExpr,
-				expected_ty: TypeId,
-				env: dict[int, Optional[set[int]]],
-			) -> Optional[set[int]]:
-				if isinstance(expr, H.HVar) and getattr(expr, "binding_id", None) is not None:
-					v = env.get(int(expr.binding_id))
-					if v is None:
-						return None
-					return set(v)
-				if hasattr(H, "HMove") and isinstance(expr, getattr(H, "HMove")):
-					return _expr_origins(expr.subject, expected_ty, env)
-				if hasattr(H, "HCopy") and isinstance(expr, getattr(H, "HCopy")):
-					return _expr_origins(expr.subject, expected_ty, env)
-				return _return_borrowed_aggregate_origins(expr, expected_ty)
-
-			def _walk(cur: H.HBlock, in_env: dict[int, Optional[set[int]]]) -> dict[int, Optional[set[int]]]:
-				env: dict[int, Optional[set[int]]] = {k: (None if v is None else set(v)) for k, v in in_env.items()}
-				for s in cur.statements:
-					if isinstance(s, H.HLet) and s.binding_id is not None:
-						bid = int(s.binding_id)
-						ty = binding_types.get(bid)
-						if ty is not None and _return_type_carries_borrowed_aggregate(ty)[0]:
-							env[bid] = _expr_origins(s.value, ty, env)
-					elif isinstance(s, H.HAssign) and isinstance(s.target, H.HVar) and getattr(s.target, "binding_id", None) is not None:
-						bid = int(s.target.binding_id)
-						ty = binding_types.get(bid)
-						if ty is not None and _return_type_carries_borrowed_aggregate(ty)[0]:
-							env[bid] = _expr_origins(s.value, ty, env)
-					elif isinstance(s, H.HBlock):
-						env = _walk(s, env)
-					elif isinstance(s, H.HIf):
-						then_env = _walk(s.then_block, env)
-						else_env = _walk(s.else_block, env) if s.else_block is not None else env
-						env = _merge_borrowed_origin_maps(then_env, else_env)
-					elif isinstance(s, H.HTry):
-						body_env = _walk(s.body, env)
-						cur_env = body_env
-						for arm in s.catches:
-							arm_env = _walk(arm.block, env)
-							cur_env = _merge_borrowed_origin_maps(cur_env, arm_env)
-						env = cur_env
-					elif isinstance(s, H.HLoop):
-						loop_env = _walk(s.body, env)
-						env = _merge_borrowed_origin_maps(env, loop_env)
-					elif hasattr(H, "HUnsafeBlock") and isinstance(s, getattr(H, "HUnsafeBlock")):
-						env = _walk(s.block, env)
-				return env
-
-			return _walk(block, {})
-
-		borrowed_return_origins_by_binding = _infer_borrowed_return_origins(body)
 
 		def _decl_and_sig_for_call(expr: H.HExpr) -> tuple[CallableDecl | None, FnSignature | None]:
 			resolution = call_resolutions.get(getattr(expr, "node_id", None))
@@ -15604,120 +15307,6 @@ class TypeChecker:
 					param_label="parameter",
 					span=getattr(_arg, "loc", getattr(_consume_call, "loc", Span())),
 				)
-
-		# MVP escape policy: reference returns must be derived from a single
-		# reference parameter.
-		if return_type is not None and self.type_table.get(return_type).kind is TypeKind.REF:
-
-			def _walk_returns(block: H.HBlock, out: List[tuple[Optional[int], Span]]) -> None:
-				for s in block.statements:
-					if isinstance(s, H.HReturn) and s.value is not None:
-						out.append((_return_origin(s.value), getattr(s, "loc", getattr(s.value, "loc", Span()))))
-					elif isinstance(s, H.HIf):
-						_walk_returns(s.then_block, out)
-						if s.else_block:
-							_walk_returns(s.else_block, out)
-					elif isinstance(s, H.HLoop):
-						_walk_returns(s.body, out)
-					elif isinstance(s, H.HTry):
-						_walk_returns(s.body, out)
-						for arm in s.catches:
-							_walk_returns(arm.block, out)
-
-			returns: List[tuple[Optional[int], Span]] = []
-			_walk_returns(body, returns)
-
-			# Determine the single allowed origin param (if any).
-			origin_param: Optional[int] = None
-			for origin, span in returns:
-				if origin is None:
-					diagnostics.append(
-						_tc_diag(
-							message="reference return must be derived from a reference parameter (MVP escape rule)",
-							severity="error",
-							span=span,
-						)
-					)
-					continue
-				if self.type_table.get(return_type).ref_mut and not binding_param_ref_mut.get(origin, False):
-					diagnostics.append(
-						_tc_diag(
-							message="mutable reference return must derive from an &mut parameter",
-							severity="error",
-							span=span,
-						)
-					)
-				if origin_param is None:
-					origin_param = origin
-				elif origin != origin_param:
-					diagnostics.append(
-						_tc_diag(
-							message="reference return must derive from a single reference parameter (cannot return from different params)",
-							severity="error",
-							span=span,
-						)
-					)
-
-		# MVP borrowed-aggregate return policy:
-		# - return must derive from reference parameter provenance
-		# - exactly one origin parameter is allowed
-		# - mutable borrowed fields require origin from an &mut parameter
-		if return_type is not None:
-			carries_borrowed_aggregate, requires_mut_origin = _return_type_carries_borrowed_aggregate(return_type)
-			if carries_borrowed_aggregate:
-				returns2: List[tuple[Optional[set[int]], Span]] = []
-
-				def _walk_returns_borrowed(block: H.HBlock, out: List[tuple[Optional[set[int]], Span]]) -> None:
-					for s in block.statements:
-						if isinstance(s, H.HReturn) and s.value is not None:
-							out.append(
-								(
-									_return_borrowed_aggregate_origins(s.value, return_type),
-									getattr(s, "loc", getattr(s.value, "loc", Span())),
-								)
-							)
-						elif isinstance(s, H.HIf):
-							_walk_returns_borrowed(s.then_block, out)
-							if s.else_block:
-								_walk_returns_borrowed(s.else_block, out)
-						elif isinstance(s, H.HLoop):
-							_walk_returns_borrowed(s.body, out)
-						elif isinstance(s, H.HTry):
-							_walk_returns_borrowed(s.body, out)
-							for arm in s.catches:
-								_walk_returns_borrowed(arm.block, out)
-
-				_walk_returns_borrowed(body, returns2)
-				for origins, span in returns2:
-					if origins is None:
-						continue
-					if len(origins) == 0:
-						diagnostics.append(
-							_tc_diag(
-								message="borrowed aggregate return must derive from a reference parameter (MVP escape rule)",
-								severity="error",
-								span=span,
-							)
-						)
-						continue
-					if len(origins) != 1:
-						diagnostics.append(
-							_tc_diag(
-								message="borrowed aggregate return must derive from a single reference parameter (cannot return from different params)",
-								severity="error",
-								span=span,
-							)
-						)
-						continue
-					origin = next(iter(origins))
-					if requires_mut_origin and not binding_param_ref_mut.get(origin, False):
-						diagnostics.append(
-							_tc_diag(
-								message="borrowed aggregate return with mutable references must derive from an &mut parameter",
-								severity="error",
-								span=span,
-							)
-						)
 
 		for d in diagnostics:
 			self._stamp_diag_phase(d)

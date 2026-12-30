@@ -1,0 +1,15 @@
+module main;
+
+// A reference to a local of the inner block is stored in a variable of the
+// outer block, which is read after the inner block has ended.
+pub struct Handle { pub tag: Int }
+
+pub fn main() nothrow -> Int {
+	val a = Handle(tag = 9);
+	var r = &a;
+	if a.tag == 9 {
+		val h = Handle(tag = 42);
+		r = &h;
+	}
+	return r.tag;
+}

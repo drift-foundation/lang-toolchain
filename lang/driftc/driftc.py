@@ -134,6 +134,7 @@ from lang.driftc.stage1.call_info import CallInfo, CallSig, CallTarget, CallTarg
 from lang.driftc.call_contract import intrinsic_call_issues
 from lang.driftc.stage1.lambda_validate import validate_lambdas_non_retaining
 from lang.driftc.stage1.non_retaining_analysis import analyze_non_retaining_params
+from lang.driftc.stage1.ref_origins import analyze_ref_origins, origin_summaries_problem
 from lang.driftc.stage2 import HIRToMIR, make_builder, mir_nodes as M
 from lang.driftc.stage2.mir_lowering_error import MirLoweringError
 from lang.driftc.stage2.ownership_normalization import normalize_ownership_mir
@@ -3444,6 +3445,8 @@ def compile_stubbed_funcs(
 	# driver to eliminate duplicate registry construction and type-check.
 	pass1_state: "Pass1State | None" = None,
 	semantic_world: "Any | None" = None,
+	# What the loaded packages say a call of each of their functions does to references (`stage1/ref_origins.py`).
+	origin_summaries: Mapping[FunctionId, object] | None = None,
 ) -> (
 	Dict[FunctionId, M.MirFunc]
 	| tuple[Dict[FunctionId, M.MirFunc], CheckedProgramById]
@@ -5929,6 +5932,12 @@ def compile_stubbed_funcs(
 			entry_name=entry_name,
 			require_pub=require_public_entrypoint,
 		)
+	# One origin analysis checks the return and store rules of every function and of every lambda body written in one
+	# (`stage1/ref_origins.py`). The driver's Pass 1 has already run it when it hands over its typed functions. Here it
+	# also runs on a program with type errors, so that this entry point reports both kinds at once.
+	if pass1_state is None:
+		with _timed("ref_origins"):
+			type_diags.extend(analyze_ref_origins(typed_fns_by_id, signatures_by_id, type_table=shared_type_table, function_keys_by_fn_id=function_keys_by_fn_id, lenient=_has_error(type_diags), external_summaries=origin_summaries))
 	if type_diags:
 		checked.diagnostics.extend(type_diags)
 	typevar_diags: list[Diagnostic] = []
@@ -12435,6 +12444,11 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 	# Signatures for ALL package HIR functions (including private ones)
 	# so the type checker can resolve parameter types and call targets.
 	_pkg_hir_sigs: dict[FunctionId, FnSignature] = {}
+	# What a call of a package function does to references (`stage1/ref_origins.py`). The body of a generic function of
+	# a package is not type-checked here, so the origin analysis takes its summary from the package that analysed it.
+	_pkg_origin_summaries: dict[FunctionId, object] = {}
+	# The summaries of the functions analysed in this compilation: an emitted package carries them.
+	_origin_summaries_out: dict[FunctionId, dict] = {}
 	if loaded_pkgs:
 		for pkg in loaded_pkgs:
 			tid_map = pkg_typeid_maps.get(pkg.path, {})
@@ -12453,6 +12467,19 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 					else:
 						print(f"{_package_label()}:?:?: error: {msg}", file=sys.stderr)
 					return 1
+				# The list is required and must be readable in full: a package without it, or with an entry this compiler
+				# does not know, is refused. There is no fallback that judges the calls by their types instead.
+				_os_problem = origin_summaries_problem(payload.get("origin_summaries"))
+				if _os_problem is not None:
+					_os_pkg_id = pkg.manifest.get("package_id") if isinstance(getattr(pkg, "manifest", None), dict) else None
+					msg = f"package {_os_pkg_id!r}, module {mid!r} ({pkg.path}): {_os_problem}; rebuild the package with this compiler"
+					if args.json:
+						_emit_compile_json({"exit_code": 1, "diagnostics": [{"phase": "package", "message": msg, "severity": "error", "file": "<package>", "line": None, "column": None}]})
+					else:
+						print(f"{_package_label()}:?:?: error: {msg}", file=sys.stderr)
+					return 1
+				for _os_entry in payload["origin_summaries"]:
+					_pkg_origin_summaries[function_id_from_obj(_os_entry["fn_id"])] = _os_entry
 				hir_obj = payload.get("hir_funcs")
 				if not isinstance(hir_obj, dict) or not hir_obj:
 					continue
@@ -13243,6 +13270,9 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 		)
 
 	if type_diags:
+		# The return and store rules are reported together with the type errors (the origin analysis runs again below,
+		# after the capture checks, on a program without type errors).
+		type_diags.extend(analyze_ref_origins(typed_fns, signatures_by_id_all, type_table=type_table, function_keys_by_fn_id=pass1_function_keys, lenient=True, external_summaries=_pkg_origin_summaries, package_functions=external_template_keys_by_fn_id))
 		return _report_type_diags()
 
 	# `post_check_analysis` covers post-typecheck infrastructure work:
@@ -13284,6 +13314,25 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 			_emit_compile_json(payload)
 		else:
 			for d in lambda_diags:
+				loc = f"{d.span.line if d.span and d.span.line is not None else '?'}:{d.span.column if d.span and d.span.column is not None else '?'}"
+				_code_suffix = f" [{d.code}]" if getattr(d, "code", None) else ""
+				print(f"{_diag_label(d, source_path)}:{loc}: {d.severity}: {d.message}{_code_suffix}", file=sys.stderr)
+		return 1
+
+	# One origin analysis checks the return and store rules of every function: a value that holds a reference may not be
+	# returned or stored past what the reference points at (`stage1/ref_origins.py`). It covers the lambda bodies too. It
+	# runs after the capture checks above, which name an escaping callback more precisely.
+	origin_diags = analyze_ref_origins(typed_fns, signatures_by_id_all, type_table=type_table, function_keys_by_fn_id=pass1_function_keys, external_summaries=_pkg_origin_summaries, package_functions=external_template_keys_by_fn_id, summaries_out=_origin_summaries_out)
+	if origin_diags:
+		_assert_all_phased(origin_diags, context="typecheck")
+		if args.json:
+			payload = {
+				"exit_code": 1,
+				"diagnostics": [_diag_to_json(d, "typecheck", source_path) for d in origin_diags],
+			}
+			_emit_compile_json(payload)
+		else:
+			for d in origin_diags:
 				loc = f"{d.span.line if d.span and d.span.line is not None else '?'}:{d.span.column if d.span and d.span.column is not None else '?'}"
 				_code_suffix = f" [{d.code}]" if getattr(d, "code", None) else ""
 				print(f"{_diag_label(d, source_path)}:{loc}: {d.severity}: {d.message}{_code_suffix}", file=sys.stderr)
@@ -13648,6 +13697,7 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 			require_public_entrypoint=bool(args.output or args.emit_ir),
 			allow_unsafe=bool(getattr(args, "allow_unsafe", False)),
 			semantic_world=semantic_world,
+			origin_summaries=_pkg_origin_summaries,
 		)
 		# All semantic declarations are now complete: source types, package
 		# types, callable registration, closure environment structs from
@@ -14012,6 +14062,7 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 						signatures=sig_env,
 						hir_blocks=_module_hir_blocks,
 					),
+					origin_summaries=[{"fn_id": function_id_to_obj(_os_fn_id), **_os_obj} for _os_fn_id, _os_obj in sorted(_origin_summaries_out.items(), key=lambda kv: (kv[0].name, kv[0].ordinal)) if _os_fn_id.module == mid],
 					exported_values=exported_values,
 					exported_types=exported_types,
 					exported_traits=exported_traits,
