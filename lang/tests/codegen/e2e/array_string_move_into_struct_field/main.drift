@@ -8,7 +8,7 @@ implement Config {
     }
 
     fn with_count(self: &Config, n: Int) nothrow -> Config {
-        return Config(self.names, n);
+        return Config(self.names.dup(), n);
     }
 }
 

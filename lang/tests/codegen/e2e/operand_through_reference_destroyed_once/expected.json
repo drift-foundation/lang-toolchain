@@ -1,0 +1,6 @@
+{
+  "description": "Positive companion of the rejected operands in test_operand_through_reference_not_copied.py: a field behind a reference is borrowed, duplicated when it is Copy or ConstShare, cloned (Arc, Array) or taken with mem.replace, as a call operand and as a constructor field, also as a dereferenced referent; a &mut field is reborrowed; LoggerConfigBuilder.build and ExecutorPolicyBuilder.build consume the builder. Every Res is destroyed once.",
+  "exit_code": 0,
+  "stderr": "",
+  "stdout": "borrows = 24\nduplicates = 65\nreferents = 42\ndestroy old shared!\nspecial_calls = 58\nin_lambda = 12\ndestroy second!\ndestroy first!\ntakes = 13\ngeneric = 2\nreborrows = 3112, cell = 3111\nconfig built\ndestroy sink!\nlogs = 1\ndestroy unused sink!\nunused_builder = 1\npolicies = 7\ndestroy third!\ndestroy first shared!\ndestroy first counted!\n"
+}

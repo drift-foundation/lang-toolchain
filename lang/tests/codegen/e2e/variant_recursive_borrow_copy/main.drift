@@ -7,9 +7,20 @@ variant Tree {
 
 struct Config(tree: Tree, count: Int);
 
+fn dup_tree(t: &Tree) nothrow -> Tree {
+    return match t {
+        Tree::Leaf(xs) => { Tree::Leaf(xs.dup()) },
+        Tree::Kids(children) => {
+            var kids: Array<Tree> = [];
+            for k in children { kids.push(dup_tree(k)); }
+            Tree::Kids(move kids)
+        }
+    };
+}
+
 implement Config {
     fn with_count(self: &Config, n: Int) nothrow -> Config {
-        return Config(self.tree, n);
+        return Config(dup_tree(self.tree), n);
     }
 }
 

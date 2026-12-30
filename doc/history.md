@@ -1262,6 +1262,83 @@ The stdlib needed no change.  No runtime boundary changed, so
 Tests: `lang/tests/driver/test_lambda_by_value_capture_reads.py` and the Valgrind
 lane over its accepted programs, the file of the same name in `lang/tests/memcheck/`.
 
+### A field behind a reference is not duplicated by a call or a constructor; config and policy builders are consumed by `build`
+
+**LANGUAGE_BUG (double destroy from safe code).**  With `h: &Holder` (or
+`&mut Holder`) and a field that is neither `Copy` nor `ConstShare`, `eat(h.res)`
+and `Optional::Some(h.res)` compiled.  The callee, or the new value, destroyed the
+field and its owner destroyed it again; with a heap `String` in it the program
+aborted.  `val a = h.res` and `return h.res` were errors already.  Now every
+by-value operand is checked (spec §1.3, §4.1), and these are errors too
+(`E_FIELD_COPY_THROUGH_REF`):
+
+- an argument of a function, a method, an interface method, a function value or a
+  generic function, and a field of a struct or variant constructor;
+- the element given to `Array.push`, and the new value of `mem.replace`;
+- nested fields (`o.h.res`), `(*h).res`, a field of an array element
+  (`o.hs[0].res`), a field of a returned reference (`get(h).res`) and one read
+  inside a lambda body;
+- a dereferenced operand with no name of its own: the result of a call
+  (`eat(*same(h.res))`) and a reference reached through a reference (`eat(*h.r)`,
+  `eat(*xs[0])` with `xs: &Array<&Res>`);
+- `*r` as the new value of `mem.replace`, the element given to `Array.push`, `insert`
+  or `set`, and an argument of an immediate lambda or an interface method.  `eat(*r)`
+  was an error already; these have its code, `E_USE_AFTER_MOVE`.
+
+A field that holds a `&mut T` is not `Copy` either.  `Link(r = h.r)`,
+`Optional::Some(h.r)`, `xs.push(h.r)` and an argument whose parameter is a bare type
+variable (`fn f<T>(x: T)`, also with `T = &mut Cell`) take the reference itself (spec
+§3.6), so two values held one exclusive reference.  They are errors now; for a field of
+a value owned here the code is `E_OWNED_FIELD_COPY`, as for `val a = h.r`.  A parameter
+declared `&mut T` or `&T` still reborrows the field.  For a method of a trait
+implementation the trait's declaration counts, in `t.take(h.r)` as in
+`Take::take(t, h.r)`: with `fn take(self: &Self, v: V)` the argument is taken by value.
+So `t.take(&mut c)` is accepted there too; it was reported as a redundant borrow.
+
+In a generic function the type is checked in each instance.  `Copy` and
+`ConstShare` fields are duplicated as before, and a parameter of type `&T` borrows
+the field.  `Array<T>` is neither, so `f(h.items)` with `f(xs: Array<Int>)`, which
+silently copied the whole array, is an error as well.  An array element read by
+value inside a lambda body (`eat(h.items[0])`) stopped the compiler with an internal
+error and is reported as elsewhere.
+
+**API break (`std.log`, `std.concurrent`).**  `LoggerConfigBuilder.build` took
+`self: &LoggerConfigBuilder` and did exactly this with the sink: a user `Sink` with
+a destructor was destroyed twice.  `LoggerConfigBuilder.build` and
+`ExecutorPolicyBuilder.build` take `self` by value now and consume the builder.
+`ExecutorPolicyBuilder.build_executor` still borrows it.
+
+**Migration.**
+
+| Rejected | Write |
+|---|---|
+| `eat(h.res)`, `Optional::Some(h.res)`, `One(res = h.res)` that only reads | take `&Res` / store a reference: `look(h.res)`, `Optional::Some(&h.res)` |
+| the same, taking the value out | `mem.replace(h.res, <new value>)` with `h: &mut Holder` |
+| the same with an `Arc<T>` field | `h.res.clone()` |
+| the same with an `Array<T>` field (it was a copy) | `h.items.dup()` |
+| `eat(*same(h.res))`, `eat(*h.r)`, `mem.replace(x, *r)`, `xs.push(*r)` | as for `h.res`: borrow, or copy explicitly |
+| `Link(r = h.r)`, `Optional::Some(h.r)`, `f(h.r)` with `fn f<T>(x: T)`, for a `&mut T` field | `&mut *h.r` |
+| `return Link(r = h.r)` with `h: Link` owned | `val r = &mut *h.r; return Link(r = r);` |
+| a copying builder: `fn with_n(self: &Config, n: Int) -> Config { return Config(self.items, n); }` | `self.items.dup()`, or take `self` by value |
+| `val c = b.min_level(..).build();` (`build` on the `&mut` that a configurator returns) | `b.min_level(..); val c = b.build();` |
+| `b.build()` twice, or in a loop, on one builder | one builder for each `build` |
+| `fn f(b: &log.LoggerConfigBuilder) { .. b.build() .. }` | take the builder by value |
+
+`var b = log.config_builder(); .. b.build()` needs no change.  Packages built
+earlier can carry such reads: rebuild them.  No runtime boundary changed, so
+`DRIFT_RT_ABI_VERSION` stays 23.
+
+Tests: `lang/tests/driver/test_operand_through_reference_not_copied.py`,
+`lang/tests/memcheck/test_operand_through_reference_memcheck.py` and the e2e case
+`operand_through_reference_destroyed_once`.
+
+`std.io.configure_file` copied the `closed` cell of the `File` in the same way and now
+writes the copy out; its behavior is unchanged.  Four e2e programs passed an `Array`
+field, or a field that holds one, to a constructor through `self: &Config`
+(`array_deep_nested_struct_borrow_copy`, `array_recursive_struct_borrow_copy`,
+`array_string_move_into_struct_field`, `variant_recursive_borrow_copy`).  They now copy
+it with `.dup()` or a small recursive function; what they expect is unchanged.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

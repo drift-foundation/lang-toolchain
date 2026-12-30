@@ -1071,6 +1071,67 @@ def build_declared_ref_mask(
 	return mask
 
 
+def _declared_ref_slots(sig: object, type_table: object) -> list[bool]:
+	"""Per formal of the template `sig`: is it declared as a reference?  Unlike the W0 mask, a `self` slot is not
+	exempt.  A slot that is False and has a reference type at the call takes the reference by value (spec §3.6)."""
+	return build_declared_ref_mask(
+		list(getattr(sig, "param_types", None) or []) or None,
+		list(sig.param_type_ids),
+		type_table,
+		generic_param_names=sig_generic_param_names(sig),
+		receiver_slot_exempt=False,
+	)
+
+
+def _impl_method_trait_key(ctx: object, fn_id: FunctionId | None, sig: object) -> object | None:
+	"""The trait whose method `fn_id` implements (its template signature is `sig`); None for an inherent method and a
+	free function."""
+	trait_name = getattr(sig, "impl_trait_name", None) if sig is not None else None
+	if trait_name is not None:
+		return TraitKey(package_id=None, module=getattr(sig, "impl_trait_module", None), name=trait_name)
+	if ctx.callable_registry is not None and fn_id is not None:
+		reg_decl = ctx.callable_registry.get_by_fn_id(fn_id)
+		if reg_decl is not None and reg_decl.kind is CallableKind.METHOD_TRAIT and reg_decl.trait_id is not None and ctx.trait_key_for_id is not None:
+			return ctx.trait_key_for_id(reg_decl.trait_id)
+	return None
+
+
+def _trait_method_formals(ctx: object, trait_key: object | None, method_name: str | None, impl_module: str | None) -> tuple[list, frozenset[str]]:
+	"""The parameters that the trait declares for `method_name`, and the names that are generic there (the type
+	parameters of the trait and of the method, and `Self`).  Empty when the trait or the method is not found."""
+	if ctx.trait_index is None or trait_key is None or method_name is None:
+		return [], frozenset()
+	trait_def = ctx.trait_index.traits_by_id.get(trait_key)
+	if trait_def is None:
+		# Synthesized keys may lack package_id/module (the signature
+		# stores only the trait NAME); match by name, refining by
+		# module when both sides carry one.
+		want_mod = getattr(trait_key, "module", None)
+		matches = [
+			(k, v)
+			for k, v in ctx.trait_index.traits_by_id.items()
+			if getattr(k, "name", None) == getattr(trait_key, "name", None)
+			and (want_mod is None or getattr(k, "module", None) == want_mod)
+		]
+		# One trait def can be registered under several keys (per-world
+		# registration in harness pipelines) — dedup by definition identity.
+		matches = list({id(v): (k, v) for k, v in reversed(matches)}.values())
+		if len(matches) > 1 and want_mod is None and impl_module is not None:
+			# Still ambiguous with a module-less key: prefer the trait
+			# declared in the DIRECT impl fn own module (declaration
+			# provenance follows the resolved impl).
+			by_impl_mod = [(k, v) for k, v in matches if getattr(k, "module", None) == impl_module]
+			if len(by_impl_mod) == 1:
+				matches = by_impl_mod
+		if len(matches) == 1:
+			trait_def = matches[0][1]
+	if trait_def is None:
+		return [], frozenset()
+	method_sig = next((m for m in getattr(trait_def, "methods", []) or [] if getattr(m, "name", None) == method_name), None)
+	generic_names = frozenset(_generic_param_name(tp) for tp in [*(getattr(trait_def, "type_params", None) or []), *(getattr(method_sig, "type_params", None) or [])]) - {None}
+	return list(getattr(method_sig, "params", None) or []), generic_names | {"Self"}
+
+
 def make_call_ctx(**kwargs) -> CallResolverContext:
 	ctx = CallResolverContext(**kwargs)
 	_require_preseed_type_params(ctx)
@@ -4127,7 +4188,12 @@ def resolve_method_call(ctx: MethodResolverContext, expr: object, *, expected_ty
 			# counts per D6). fn_sig keeps method-level typevars unsubstituted,
 			# which is exactly the discriminator needed. Receiver slot is
 			# forced False — receiver position is outside the rule.
+			# For a trait-impl method the call-site contract is the TRAIT
+			# declaration, as on the qualified path (`Trait::method(..)`): an
+			# impl's concrete `&X` written for a generic trait formal `v: V`
+			# does not read as declared.
 			_declared_ref_mask = None
+			_declared_slots = None
 			_tmpl_param_names = None
 			if fn_sig is not None and getattr(fn_sig, "param_type_ids", None):
 				_tmpl_ids = list(fn_sig.param_type_ids)
@@ -4149,6 +4215,17 @@ def resolve_method_call(ctx: MethodResolverContext, expr: object, *, expected_ty
 						generic_param_names=sig_generic_param_names(fn_sig),
 						param_names=_tmpl_param_names,
 					)
+					_declared_slots = _declared_ref_slots(fn_sig, ctx.type_table)
+					if _ab_params_rotated:
+						_declared_slots = [_declared_slots[-1]] + _declared_slots[:-1]
+					_trait_formals, _trait_generic_names = _trait_method_formals(ctx, _impl_method_trait_key(ctx, cand.fn_id, fn_sig), expr.method_name, getattr(cand.fn_id, "module", None))
+					if len(_trait_formals) == len(all_args):
+						if _ab_params_rotated:
+							_trait_formals = [_trait_formals[-1]] + _trait_formals[:-1]
+						for _ti, _tf in enumerate(_trait_formals):
+							if getattr(_tf.type_expr, "name", None) in _trait_generic_names and not getattr(_tf.type_expr, "args", None):
+								_declared_ref_mask[_ti] = False
+								_declared_slots[_ti] = False
 					# Receiver slot is slot 0 on the method path regardless
 					# of the recorded param name.
 					_declared_ref_mask[0] = False
@@ -4159,6 +4236,7 @@ def resolve_method_call(ctx: MethodResolverContext, expr: object, *, expected_ty
 				span=getattr(expr, "loc", Span()),
 				skip_first=True,
 				declared_ref_mask=_declared_ref_mask,
+				declared_ref_slots=_declared_slots,
 				param_names=_tmpl_param_names,
 				synth_cache=expr.__dict__.setdefault("_ab_synth_cache", {}),
 			)
@@ -5324,6 +5402,8 @@ def resolve_call_expr(
 			list(fn_sig_params),
 			span=getattr(expr, "loc", Span()),
 			declared_ref_mask=_lam_mask,
+			# Every reference parameter of a lambda is declared, whatever its name.
+			declared_ref_slots=[True] * len(fn_sig_params),
 			param_names=_lam_names,
 			synth_cache=expr.__dict__.setdefault("_ab_synth_cache", {}),
 		)
@@ -6469,29 +6549,17 @@ def resolve_call_expr(
 				or method_res.call_info.target.kind is CallTargetKind.TRAIT
 			):
 				_assoc_mask = None
+				_assoc_declared = None
 				_assoc_names = None
 				_direct_trait_key = None
 				if method_res.call_info.target.kind is CallTargetKind.DIRECT:
 					_assoc_fn_id = method_res.call_info.target.symbol
 					if _assoc_fn_id is not None and signatures_by_id is not None:
 						_assoc_tmpl = signatures_by_id.get(_assoc_fn_id)
-						_itm = getattr(_assoc_tmpl, "impl_trait_module", None) if _assoc_tmpl is not None else None
-						_itn = getattr(_assoc_tmpl, "impl_trait_name", None) if _assoc_tmpl is not None else None
-						if _itn is None and ctx.callable_registry is not None:
-							_reg_decl = ctx.callable_registry.get_by_fn_id(_assoc_fn_id)
-							if _reg_decl is not None and getattr(getattr(_reg_decl, "kind", None), "name", "") == "METHOD_TRAIT":
-								_rt_id = getattr(_reg_decl, "trait_id", None)
-								if _rt_id is not None and ctx.trait_key_for_id is not None:
-									_direct_trait_key = ctx.trait_key_for_id(_rt_id)
-						if _direct_trait_key is None and _itn is not None:
-							# TRAIT-IMPL method resolved directly: the call-
-							# site contract is the TRAIT declaration — an
-							# impl's concrete `&X` written for a generic
-							# trait formal `v: V` must NOT read as declared
-							# (mirror of the D6 generic-by-value exemption).
-							from lang.driftc.traits.world import TraitKey as _TraitKey
-							_direct_trait_key = _TraitKey(package_id=None, module=_itm, name=_itn)
-						elif _assoc_tmpl is not None and getattr(_assoc_tmpl, "param_type_ids", None):
+						# TRAIT-IMPL method resolved directly: the call-site
+						# contract is the TRAIT declaration.
+						_direct_trait_key = _impl_method_trait_key(ctx, _assoc_fn_id, _assoc_tmpl)
+						if _direct_trait_key is None and _assoc_tmpl is not None and getattr(_assoc_tmpl, "param_type_ids", None):
 							_tmpl_ids = list(_assoc_tmpl.param_type_ids)
 							if len(_tmpl_ids) == len(expr.args):
 								_names = list(getattr(_assoc_tmpl, "param_names", None) or [])
@@ -6506,6 +6574,7 @@ def resolve_call_expr(
 									generic_param_names=sig_generic_param_names(_assoc_tmpl),
 									param_names=_assoc_names or _names or None,
 								)
+								_assoc_declared = _declared_ref_slots(_assoc_tmpl, ctx.type_table)
 				if _direct_trait_key is not None or method_res.call_info.target.kind is CallTargetKind.TRAIT:
 					# Trait-qualified static (`Trait::method(recv, …)`) or a
 					# directly-resolved trait-impl method: the TRAIT DECL's
@@ -6514,53 +6583,8 @@ def resolve_call_expr(
 					# trait-type-param names are generic-by-value (exempt).
 					_tk = _direct_trait_key if _direct_trait_key is not None else getattr(method_res.call_info.target, "trait_key", None)
 					_mn = getattr(method_res.call_info.target, "method_name", None) or qm.member
-					_td = ctx.trait_index.traits_by_id.get(_tk) if (ctx.trait_index is not None and _tk is not None) else None
-					if _td is None and ctx.trait_index is not None and _tk is not None:
-						# Synthesized keys may lack package_id/module (the
-						# signature stores only the trait NAME); match by
-						# name, refining by module when both sides carry one.
-						_want_mod = getattr(_tk, "module", None)
-						_matches = [
-							(_k2, _v2)
-							for _k2, _v2 in ctx.trait_index.traits_by_id.items()
-							if getattr(_k2, "name", None) == getattr(_tk, "name", None)
-							and (_want_mod is None or getattr(_k2, "module", None) == _want_mod)
-						]
-						if len(_matches) > 1:
-							# One trait def can be registered under several keys
-							# (per-world registration in harness pipelines) —
-							# dedup by definition identity.
-							_seen_defs = set()
-							_deduped = []
-							for _k2, _v2 in _matches:
-								if id(_v2) in _seen_defs:
-									continue
-								_seen_defs.add(id(_v2))
-								_deduped.append((_k2, _v2))
-							_matches = _deduped
-						if len(_matches) > 1 and _want_mod is None:
-							# Still ambiguous with a module-less key: prefer the
-							# trait declared in the DIRECT impl fn own module
-							# (declaration provenance follows the resolved impl).
-							_impl_mod = getattr(getattr(method_res.call_info.target, "symbol", None), "module", None)
-							if _impl_mod is not None:
-								_by_impl_mod = [
-									(_k2, _v2) for _k2, _v2 in _matches
-									if getattr(_k2, "module", None) == _impl_mod
-								]
-								if len(_by_impl_mod) == 1:
-									_matches = _by_impl_mod
-						if len(_matches) == 1:
-							_td = _matches[0][1]
-					_msig = None
-					if _td is not None and _mn:
-						_msig = next((m for m in getattr(_td, "methods", []) or [] if getattr(m, "name", None) == _mn), None)
-					_tparams = list(getattr(_msig, "params", []) or []) if _msig is not None else []
+					_tparams, _tq_generic_names = _trait_method_formals(ctx, _tk, _mn, getattr(getattr(method_res.call_info.target, "symbol", None), "module", None))
 					if _tparams and len(_tparams) == len(expr.args):
-						_tq_generic_names = frozenset(
-							[(tp if isinstance(tp, str) else getattr(tp, "name", None)) for tp in (list(getattr(_td, "type_params", []) or []) + list(getattr(_msig, "type_params", []) or []))]
-							+ ["Self"]
-						) - {None}
 						_sig_ptypes = list(method_res.call_info.sig.param_types)
 						_assoc_names = [p.name for p in _tparams]
 						_assoc_mask = build_declared_ref_mask(
@@ -6570,6 +6594,12 @@ def resolve_call_expr(
 							generic_param_names=_tq_generic_names,
 							param_names=_assoc_names,
 						)
+						# Before the receiver exemption below: `self: Self`
+						# at a reference type takes the reference by value.
+						_assoc_declared = [
+							declared_ref_formal(p.type_expr, tid, ctx.type_table, generic_param_names=_tq_generic_names)
+							for p, tid in zip(_tparams, _sig_ptypes)
+						]
 						# Trait `self` can appear at any slot name; exempt
 						# every self-named slot, not only slot 0.
 						for _pi, _p in enumerate(_tparams):
@@ -6581,6 +6611,7 @@ def resolve_call_expr(
 					list(method_res.call_info.sig.param_types),
 					span=getattr(expr, "loc", Span()),
 					declared_ref_mask=_assoc_mask,
+					declared_ref_slots=_assoc_declared,
 					param_names=_assoc_names,
 					synth_cache=expr.__dict__.setdefault("_ab_synth_cache", {}),
 				)
@@ -8163,6 +8194,7 @@ def resolve_call_expr(
 		# signature (typevar formals stay False — generic-by-value exemption;
 		# alias-resolved REF counts as declared per D6).
 		_declared_ref_mask = None
+		_declared_slots = None
 		_tmpl_param_names = None
 		if decl.fn_id is not None and signatures_by_id is not None:
 			_tmpl_sig = signatures_by_id.get(decl.fn_id)
@@ -8179,12 +8211,14 @@ def resolve_call_expr(
 						generic_param_names=sig_generic_param_names(_tmpl_sig),
 						param_names=_tmpl_param_names,
 					)
+					_declared_slots = _declared_ref_slots(_tmpl_sig, ctx.type_table)
 		updated_types, had_autoborrow_error = _apply_autoborrow_args(
 			expr.args,
 			arg_types,
 			list(sig_inst.param_types),
 			span=getattr(expr, "loc", Span()),
 			declared_ref_mask=_declared_ref_mask,
+			declared_ref_slots=_declared_slots,
 			param_names=_tmpl_param_names,
 			synth_cache=expr.__dict__.setdefault("_ab_synth_cache", {}),
 		)

@@ -327,7 +327,7 @@ pub struct LoggerConfig {
 /// timeouts, block-with-timeout backpressure, JSON ISO-8601
 /// formatter).  Configurator methods mutate in place and return
 /// `&mut Self` for chaining.  Call `.build()` to freeze into a
-/// `LoggerConfig`.
+/// `LoggerConfig`; it consumes the builder.
 ///
 /// **See also:** `config_builder`, `LoggerConfigBuilder.build`,
 /// `create_logger`.
@@ -624,9 +624,14 @@ implement LoggerConfigBuilder {
 
 	/// Materializes the builder into a `LoggerConfig` value
 	/// suitable for `create_logger`.
-	pub fn build(self: &LoggerConfigBuilder) nothrow -> LoggerConfig {
+	///
+	/// Consumes the builder: its sink moves into the result, so one
+	/// builder makes one config.  Call it on the builder itself
+	/// (`b.build()`), not on the `&mut` that a configurator returns.
+	pub fn build(var self: LoggerConfigBuilder) nothrow -> LoggerConfig {
+		val placeholder: Sink = stderr_sink();
 		return LoggerConfig(
-			sink = self.sink,
+			sink = mem.replace(self.sink, move placeholder),
 			min_level = self.min_level,
 			queue_capacity = self.queue_capacity,
 			write_timeout = self.write_timeout,

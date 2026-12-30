@@ -1,0 +1,20 @@
+// Two ConfiguredFiles of one File (build with --test-build-only). Doc comment: they share the closed cell. Observed on bb20e10a: they do not;
+// prints "c1 err 9", then "c2 read 8 same_fd=true": after c1.close(), c2 reads another file that reuses the descriptor number.
+module main;
+import std.io as io;
+import std.concurrent as conc;
+import std.console as console;
+import lang.thread as thread;
+pub fn main() nothrow -> Int {
+	val fd = thread.test_eventfd_create();
+	val f = io.file_from_fd(fd);
+	val c1 = io.configure_file(&f, conc.Duration(millis = 50));
+	val c2 = io.configure_file(&f, conc.Duration(millis = 50));
+	match c1.close() { Ok(_) => { }, Err(_) => { return 2; } }
+	val fd2 = thread.test_eventfd_create();
+	thread.test_eventfd_write(fd2, 1);
+	var buf = io.buffer(8);
+	match c1.read(buf) { Ok(n) => { console.println(f"c1 read {n}"); }, Err(e) => { console.println(f"c1 err {e.code}"); } }
+	match c2.read(buf) { Ok(n) => { console.println(f"c2 read {n} same_fd={fd == fd2}"); }, Err(e) => { console.println(f"c2 err {e.code}"); } }
+	return 0;
+}

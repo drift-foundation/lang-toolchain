@@ -3,9 +3,15 @@ module main;
 struct Node(children: Array<Node>);
 struct Config(node: Node, count: Int);
 
+fn dup_node(n: &Node) nothrow -> Node {
+    var kids: Array<Node> = [];
+    for k in n.children { kids.push(dup_node(k)); }
+    return Node(move kids);
+}
+
 implement Config {
     fn with_count(self: &Config, n: Int) nothrow -> Config {
-        return Config(self.node, n);
+        return Config(dup_node(self.node), n);
     }
 }
 

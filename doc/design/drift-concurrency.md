@@ -300,8 +300,8 @@ You can pass a lambda directly; the compiler will wrap it as a `core.callback0(.
 Methods:
 
 - `ExecutorPolicyBuilder.min_threads/max_threads/queue_limit/timeout/on_saturation -> &mut ExecutorPolicyBuilder`
-- `ExecutorPolicyBuilder.build() -> ExecutorPolicy`
-- `ExecutorPolicyBuilder.build_executor() -> Executor`
+- `ExecutorPolicyBuilder.build() -> ExecutorPolicy` (takes `self` by value: it consumes the builder)
+- `ExecutorPolicyBuilder.build_executor() -> Executor` (borrows the builder)
 - `VirtualThread.join() -> Result<T, ConcurrencyError>`
 - `VirtualThread.join_timeout(d: Duration) -> Result<T, ConcurrencyError>`
 - `VirtualThread.cancel() -> Void` (requires `&mut self`)

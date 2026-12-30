@@ -1543,7 +1543,7 @@ fn _file_close(self: &File, timeout: conc.Duration) nothrow -> core.Result<Void,
 ///
 /// **See also:** `ConfiguredFile`, `FileBuilder.build`.
 pub fn configure_file(self: &File, timeout: conc.Duration) nothrow -> ConfiguredFile {
-	return ConfiguredFile(inner = File(fd = self.fd, closed = self.closed, io_class = self.io_class), timeout = timeout);
+	return ConfiguredFile(inner = File(fd = self.fd, closed = core.cell(self.closed.get()), io_class = self.io_class), timeout = timeout);
 }
 
 implement InputStreamBuilder {

@@ -1,0 +1,8 @@
+// `Go::go(r)` with an implementation for `&mut Cell`: clang rejects the emitted module ("defined with type '%Struct_main_Cell..' but expected 'ptr'").
+// `r.go()` compiles and runs.
+module main;
+use trait main.Go;
+pub struct Cell { pub n: Int }
+pub trait Go { fn go(self: Self) nothrow -> Int; }
+implement Go for &mut Cell { pub fn go(self: &mut Cell) nothrow -> Int { return self.n; } }
+pub fn main() nothrow -> Int { var c = Cell(n = 0); val r = &mut c; return Go::go(r); }

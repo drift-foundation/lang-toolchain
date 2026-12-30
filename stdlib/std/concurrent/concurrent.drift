@@ -304,8 +304,9 @@ implement core.Copy for ExecutorPolicy {
 /// defaults (1 worker, no queue limit, immediate timeout, return-busy
 /// on saturation, 256 KiB stack).  Configurator methods mutate the
 /// builder in place and return `&mut Self` for chaining.  Call
-/// `.build()` to freeze into an `ExecutorPolicy`, or
-/// `.build_executor()` to construct the running `Executor` directly.
+/// `.build()` to freeze into an `ExecutorPolicy` (it consumes the
+/// builder), or `.build_executor()` to construct the running
+/// `Executor` directly.
 ///
 /// **See also:** `executor_policy_builder`,
 /// `ExecutorPolicyBuilder.build`, `ExecutorPolicyBuilder.build_executor`.
@@ -1462,31 +1463,47 @@ implement ExecutorPolicyBuilder {
 
 	/// Materializes the builder into an immutable `ExecutorPolicy`.
 	///
+	/// Consumes the builder.  Call it on the builder itself
+	/// (`b.build()`), not on the `&mut` that a configurator returns.
+	///
 	/// **Returns:** a `Copy` policy value suitable for passing to
 	/// `build_executor`.
 	///
 	/// **See also:** `ExecutorPolicyBuilder.build_executor`,
 	/// `build_executor`.
-	pub fn build(self: &ExecutorPolicyBuilder) nothrow -> ExecutorPolicy {
+	pub fn build(var self: ExecutorPolicyBuilder) nothrow -> ExecutorPolicy {
 		return ExecutorPolicy(
 			min_threads = self.min_threads,
 			max_threads = self.max_threads,
 			queue_limit = self.queue_limit,
 			timeout = self.timeout,
-			on_saturation = self.on_saturation,
+			on_saturation = mem.replace(self.on_saturation, SaturationPolicy::ReturnBusy()),
 			stack_bytes = self.stack_bytes
 		);
 	}
 
-	/// Convenience that calls `.build()` and immediately constructs
-	/// the running `Executor` from the resulting policy.
+	/// Convenience that constructs the running `Executor` from the
+	/// policy that `.build()` would return.  The builder is borrowed,
+	/// not consumed.
 	///
 	/// **Returns:** an `Executor` ready to receive `spawn_on`
 	/// submissions.
 	///
 	/// **See also:** `build_executor`.
 	pub fn build_executor(self: &ExecutorPolicyBuilder) nothrow -> Executor {
-		var policy = self.build();
+		var on_saturation = SaturationPolicy::ReturnBusy();
+		match &self.on_saturation {
+			Block => { on_saturation = SaturationPolicy::Block(); },
+			ReturnBusy => { },
+		}
+		var policy = ExecutorPolicy(
+			min_threads = self.min_threads,
+			max_threads = self.max_threads,
+			queue_limit = self.queue_limit,
+			timeout = self.timeout,
+			on_saturation = move on_saturation,
+			stack_bytes = self.stack_bytes
+		);
 		var sat = 0;
 		match &policy.on_saturation {
 			ReturnBusy => { sat = 1; },

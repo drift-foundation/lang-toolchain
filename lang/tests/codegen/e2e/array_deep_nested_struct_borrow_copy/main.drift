@@ -1,15 +1,21 @@
 module main;
 
+import std.core as core;
+
 struct S4(s: String);
 struct S3(inner: S4);
 struct S2(inner: S3);
 struct S1(inner: S2);
+implement core.Copy for S4 {}
+implement core.Copy for S3 {}
+implement core.Copy for S2 {}
+implement core.Copy for S1 {}
 
 struct Config(items: Array<S1>, count: Int);
 
 implement Config {
     fn with_count(self: &Config, n: Int) nothrow -> Config {
-        return Config(self.items, n);
+        return Config(self.items.dup(), n);
     }
 }
 

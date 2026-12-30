@@ -3459,9 +3459,12 @@ class TypeChecker:
 			span: Span,
 			skip_first: bool = False,
 			declared_ref_mask: list[bool] | None = None,
+			declared_ref_slots: list[bool] | None = None,
 			param_names: list[str | None] | None = None,
 			synth_cache: dict | None = None,
 		) -> tuple[list[TypeId], bool]:
+			# `declared_ref_mask` is for the redundant-borrow rule and exempts a `self` slot.  `declared_ref_slots` tells for
+			# every slot whether it is declared as a reference; it defaults to the mask where no slot is exempt.
 			_AUTOBORROW_MUT_GENERIC = "cannot auto-borrow as &mut; argument is not mutable"
 
 			def _autoborrow_mut_failure(place_expr: H.HExpr, place: Place) -> str | None:
@@ -3651,6 +3654,13 @@ class TypeChecker:
 
 			if len(args) != len(param_types) or len(arg_types) != len(param_types):
 				return list(arg_types), False
+			slots = declared_ref_slots if declared_ref_slots is not None else declared_ref_mask
+			for idx, (param_ty, arg_expr) in enumerate(zip(param_types, args)):
+				# Without a mask (a function value) the declared shape is unknown, and the slot counts as a borrowing one.
+				if slots is not None and not slots[idx] and self.type_table.get(param_ty).kind is TypeKind.REF:
+					_by_value_ref_args.add(arg_expr.node_id)
+				else:
+					_by_value_ref_args.discard(arg_expr.node_id)
 			updated_types = list(arg_types)
 			had_error = False
 			for idx, (param_ty, arg_ty, arg_expr) in enumerate(zip(param_types, arg_types, args)):
@@ -4367,6 +4377,12 @@ class TypeChecker:
 		# `expr_types`: the scopes that the read stands in are closed by then, so resolving its names again could
 		# pick another binding with the same name.
 		_settled_expr_ids: set[int] = set()
+		# The E_CONSUME_THROUGH_BORROWED_PROJECTION error of a receiver, by its node_id.
+		_consumed_through_ref_receivers: dict[int, Diagnostic] = {}
+		# Arguments and receivers, by node_id, whose parameter is a bare type variable (`x: T`, a trait's `self: Self`)
+		# at a reference type: the call takes the reference itself (spec §3.6).  At a parameter declared `&T` / `&mut T`
+		# it borrows.
+		_by_value_ref_args: set[int] = set()
 
 		def _proves_const_share(ty_id: TypeId | None) -> bool:
 			"""Returns True iff `ty_id` proves `std.core.shareable.ConstShare`
@@ -4601,20 +4617,27 @@ class TypeChecker:
 			parameter is checked in each instantiation instead."""
 			return ty != self._unknown and self.type_table.copy_status(ty) is not True and not self.type_table.has_typevar(ty)
 
-		def _field_read_through_ref(expr: H.HField) -> bool:
-			"""True when a step of the already-typed field chain `expr` goes through a reference."""
+		def _field_read_through_ref(expr: H.HField | H.HIndex, *, shared_only: bool = False) -> bool:
+			"""True when a step of the already-typed chain of fields and elements `expr` goes through a reference (with
+			`shared_only`, through a `&T`)."""
 			node = expr.subject
 			while True:
 				ty = expr_types.get(node.node_id)
-				if ty is not None and self.type_table.get(ty).kind is TypeKind.REF:
+				ty_def = self.type_table.get(ty) if ty is not None else None
+				if ty_def is not None and ty_def.kind is TypeKind.REF and not (shared_only and ty_def.ref_mut):
 					return True
-				if not isinstance(node, (H.HField, H.HIndex)):
-					return isinstance(node, H.HUnary) and node.op is H.UnaryOp.DEREF
-				node = node.subject
+				if isinstance(node, H.HUnary) and node.op is H.UnaryOp.DEREF:
+					if not shared_only:
+						return True
+					node = node.expr
+				elif isinstance(node, (H.HField, H.HIndex)):
+					node = node.subject
+				else:
+					return False
 
-		def _require_owned_field_copy(expr: H.HField, field_ty: TypeId, *, span: Span) -> None:
-			"""A by-value read of `expr` (a field of a value owned here, not reached through a reference) must
-			duplicate the field: the subject keeps it and still destroys it.  Only a Copy type may be duplicated
+		def _require_owned_field_copy(expr: H.HField, field_ty: TypeId, *, span: Span, through_ref: bool = False) -> None:
+			"""A by-value read of `expr` (a field of a value owned here, or reached through a reference with `through_ref`)
+			must duplicate the field: its owner keeps it and still destroys it.  Only a Copy type may be duplicated
 			(spec §1.3, §4.1), and moving one field out is not supported (§4.13.1)."""
 			status = self.type_table.copy_status(field_ty)
 			if status is True or (status is None and not _contains_interface_value(field_ty)) or _is_const_share_only(field_ty):
@@ -4624,7 +4647,19 @@ class TypeChecker:
 				return
 			pretty = self._pretty_type_name(field_ty, current_module=current_module_name)
 			place = _owned_field_text(expr)
-			if _contains_interface_value(field_ty):
+			# A field that holds a `&mut T` (`&T` is Copy): the way to hand it on is a reborrow of what it refers to, which a
+			# path through a shared reference allows as `&` only.
+			reborrow = None
+			if self.type_table.get(field_ty).kind is TypeKind.REF:
+				reborrow = f"{'&' if _field_read_through_ref(expr, shared_only=True) else '&mut '}*{place or '<field>'}"
+			if through_ref:
+				code = "E_FIELD_COPY_THROUGH_REF"
+				if reborrow is not None:
+					hint = f"reborrow it with {reborrow}"
+				else:
+					hint = f"borrow it with &{place}, or take the field through a &mut with std.mem.replace({place}, <new value>)" if place else "borrow it with & instead"
+				message = f"cannot copy field '{place or expr.name}' through a reference: type '{pretty}' is not Copy ({hint})"
+			elif _contains_interface_value(field_ty):
 				code = "E_IFACE_FIELD_COPY"
 				message = (
 					f"cannot copy field '{expr.name}' out of an owned struct: type "
@@ -4634,7 +4669,9 @@ class TypeChecker:
 				)
 			else:
 				code = "E_OWNED_FIELD_COPY"
-				if place is None:
+				if reborrow is not None:
+					hint = f"reborrow it with {reborrow}, or move the whole struct"
+				elif place is None:
 					hint = f"bind the whole value with var first, then borrow its field or take it with std.mem.replace(value.{expr.name}, <new value>)"
 				else:
 					hint = f"borrow it with &{place}, move the whole struct, or take the field with std.mem.replace({place}, <new value>)"
@@ -11165,6 +11202,7 @@ class TypeChecker:
 										span=getattr(expr.receiver, "loc", getattr(expr, "loc", Span())),
 									)
 								)
+								_consumed_through_ref_receivers[expr.receiver.node_id] = diagnostics[-1]
 						if decl_self_mode is SelfMode.SELF_BY_REF and autoborrow_mode is None:
 							recv_place = place_expr_from_lvalue_expr(expr.receiver)
 							# Allow rvalue ref-returning calls as
@@ -14246,7 +14284,9 @@ class TypeChecker:
 
 		def _by_value_operands(call: H.HCall | H.HMethodCall | H.HInvoke) -> Iterable[H.HExpr]:
 			"""The receiver and arguments that `call` takes by value.  Auto-borrowed operands are `HBorrow` by now; the
-			parameter types cover the rest (the places of `mem.swap` / `mem.replace`)."""
+			parameter types cover the rest (the places of `mem.swap` / `mem.replace`, a `&mut T` value that is reborrowed).
+			A slot of a reference type takes the reference by value when it stores it (a constructor field, an array
+			element) or when the parameter is a bare type variable (spec §3.6)."""
 			info = call_info_by_callsite_id.get(getattr(call, "callsite_id", None))
 			if info is None:
 				# The call did not resolve; its own error is reported.
@@ -14261,9 +14301,12 @@ class TypeChecker:
 				if isinstance(resolution, MethodResolution) and resolution.receiver_autoborrow is None:
 					args.insert(0, call.receiver)
 					param_types = [resolution.decl.signature.param_types[0], *param_types]
+			stores_args = info.target.kind is CallTargetKind.CONSTRUCTOR or (
+				isinstance(call, H.HMethodCall) and call.method_name in ("push", "insert", "set") and info.target.symbol == _intrinsic_method_fn_id(call.method_name)
+			)
 			for idx, arg in enumerate(args):
 				param_ty = param_types[idx] if idx < len(param_types) else None
-				if param_ty is None or self.type_table.get(param_ty).kind is not TypeKind.REF:
+				if param_ty is None or self.type_table.get(param_ty).kind is not TypeKind.REF or (stores_args and arg is not getattr(call, "receiver", None)) or arg.node_id in _by_value_ref_args:
 					yield arg
 
 		_PLACE_SLOTS = frozenset({(H.HBorrow, "subject"), (H.HMove, "subject"), (H.HCopy, "subject"), (H.HPlaceExpr, "base"), (H.HAssign, "target"), (H.HAugAssign, "target")})
@@ -14389,24 +14432,54 @@ class TypeChecker:
 			)
 
 		def _check_owned_field_call_operands(root: H.HBlock) -> None:
-			"""Reject `f(h.res)`, `h.res.consume()`, `xs.push(make().res)`: a by-value operand is a by-value read, but it
-			is typed before the call decides whether it borrows, so the `HField` rule cannot judge it there.  The walk
-			reaches every call, at any depth and inside lambda bodies."""
+			"""Reject `f(h.res)`, `Some(h.res)`, `h.res.consume()`, `xs.push(make().res)`: a by-value operand is a by-value
+			read, but it is typed before the call decides whether it borrows, so the `HField` rule cannot judge it there.
+			That holds for a field of a value owned here and for one reached through a reference (`h: &Holder`): either way
+			its owner keeps it and destroys it, and a `&mut T` that it holds stays usable there.  `f(*r)` reads the whole
+			referent the same way.  The walk reaches every call, at any depth and inside lambda bodies."""
 			for call in iter_hir_walk(root, should_descend=default_should_descend):
 				if not isinstance(call, (H.HCall, H.HMethodCall, H.HInvoke)):
 					continue
 				for operand in _by_value_operands(call):
-					if not isinstance(operand, H.HField):
-						continue
-					field_ty = expr_types.get(operand.node_id)
-					if field_ty is None or not _owned_field_must_copy(field_ty) or _field_read_through_ref(operand):
+					value_ty = expr_types.get(operand.node_id)
+					if value_ty is None or not _owned_field_must_copy(value_ty):
 						continue
 					# A field node carries no location of its own; the root it reads from does.
-					base = operand.subject
-					while isinstance(base, (H.HField, H.HIndex)):
-						base = base.subject
-					base_span = Span.from_loc(getattr(base, "loc", None))
-					_require_owned_field_copy(operand, field_ty, span=base_span if base_span.line is not None else Span.from_loc(getattr(call, "loc", None)))
+					base: H.HExpr = operand
+					while isinstance(base, (H.HField, H.HIndex)) or (isinstance(base, H.HUnary) and base.op is H.UnaryOp.DEREF):
+						base = base.expr if isinstance(base, H.HUnary) else base.subject
+					span = Span.from_loc(getattr(base, "loc", None))
+					if span.line is None:
+						span = Span.from_loc(getattr(call, "loc", None))
+					if isinstance(operand, H.HUnary) and operand.op is H.UnaryOp.DEREF:
+						# Judged here for every call.  The borrow checker reports `eat(*r)` with the message below, but it does
+						# not look at an argument of an immediate lambda or an interface method, at the value of `mem.replace`
+						# or `xs.push`, nor at a referent for which it has no place or type.
+						general = f"cannot copy value of type '{self._pretty_type_name(value_ty, current_module=current_module_name)}' (use move <expr>)"
+						if any(d.message == general and d.span in (span, Span.from_loc(operand.loc)) for d in diagnostics):
+							# The general rule for a value position has reported it (the operand of a stored lambda).
+							continue
+						if self.type_table.copy_status(value_ty) is None or _is_const_share_only(value_ty) or place_expr_from_lvalue_expr(operand) is None:
+							_require_copy_value(value_ty, span=span, expr=operand)
+						else:
+							diagnostics.append(_tc_diag(message="move of a projected place is not supported in v1; move a local/param or use swap/replace", code="E_USE_AFTER_MOVE", severity="error", span=span))
+						continue
+					if not isinstance(operand, (H.HField, H.HIndex)):
+						continue
+					through_ref = _field_read_through_ref(operand)
+					if isinstance(operand, H.HIndex) and not through_ref:
+						# An element of an array owned here: the borrow checker reports it.
+						continue
+					if through_ref:
+						# The receiver rule and the general rule for a value position have reported some of these reads.
+						general = f"cannot copy value of type '{self._pretty_type_name(value_ty, current_module=current_module_name)}' (use move <expr>)"
+						receiver_error = _consumed_through_ref_receivers.get(operand.node_id)
+						if any(d is receiver_error or (d.span == span and d.message == general) for d in diagnostics):
+							continue
+					if isinstance(operand, H.HIndex):
+						_require_copy_value(value_ty, span=span, expr=operand)
+					else:
+						_require_owned_field_copy(operand, value_ty, span=span, through_ref=through_ref)
 
 		# Before the rewrite below: it takes stored lambda bodies out of this HIR.
 		_check_owned_field_call_operands(body)

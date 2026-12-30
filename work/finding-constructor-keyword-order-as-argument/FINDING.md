@@ -8,3 +8,10 @@ LANGUAGE_BUG (silent miscompile), open. Met while testing `finding-leading-dot-a
 - Expected: spec "Evaluation order": arguments are evaluated in source order, then assigned to the fields by name.
 - **Inferred:** the named arguments reach the lowering in source order and the argument path loses the field indices
   (`checker/call_resolver.py`, `ctor_arg_field_indices`). Not traced.
+
+## Added 2026-12-30: variant constructors
+
+- **Observed** on bb20e10a: `V::Full(n = 1, res = move r)` for `variant V { Full(res: Res, n: Int), Empty }` is rejected with
+  `argument 0 to <call> has type Int, expected main.Res`; `W::Full(n = 1, s = s)` with a `String` likewise (`variant.drift`). Valid code is
+  rejected here, not miscompiled. The declaration order works, and so does `val q = V::Full(n = 1, res = Res(n = 3))` with a temporary.
+- **Inferred:** the same loss of `ctor_arg_field_indices`, seen by the borrow checker's type check. Not traced.

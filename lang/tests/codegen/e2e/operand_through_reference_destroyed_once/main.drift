@@ -1,0 +1,142 @@
+// Positive companion of lang/tests/driver/test_operand_through_reference_not_copied.py: every accepted way to use a
+// field behind a reference in a call or a constructor leaves the value with one owner.  Each `Res` prints when it is
+// destroyed.
+module main;
+
+import std.concurrent as conc;
+import std.console as console;
+import std.core as core;
+import std.log as log;
+import std.mem as mem;
+use trait main.Bump;
+
+pub struct Res { pub name: String }
+implement core.Destructible for Res { pub fn destroy(self: Res) nothrow -> Void { console.println("destroy " + self.name); } }
+implement Res { pub fn size(self: &Res) nothrow -> Int { return self.name.byte_length(); } }
+pub struct Tag { pub label: String, pub n: Int }
+implement core.Copy for Tag {}
+pub struct Holder { pub res: Res, pub tag: Tag, pub text: String, pub items: Array<Int>, pub shared: core.ConstArc<Res>, pub counted: core.Arc<Res> }
+pub struct View { pub res: &Res, pub tag: Tag }
+pub struct Gen<T> { pub value: T }
+pub struct Cell { pub n: Int }
+pub struct Link { pub cell: &mut Cell }
+pub struct Refs { pub res: &Res, pub tag: &Tag }
+pub trait Bump<V> { fn bump(self: &Self, v: V, k: Int) nothrow -> Int; }
+implement Bump<&mut Cell> for Tag { pub fn bump(self: &Tag, v: &mut Cell, k: Int) nothrow -> Int { v.n = v.n + k * self.n; return v.n; } }
+
+// A user sink with a destructor: the builder owns it, then the config.
+pub struct ResSink { pub res: Res }
+implement log.Sink for ResSink {
+	pub fn write(self: &ResSink, rec: &log.LogRecord) nothrow -> Bool { return true; }
+	pub fn flush(self: &ResSink, timeout_ms: Int) nothrow -> Bool { return true; }
+}
+
+fn res(name: String) nothrow -> Res { return Res(name = name + "!"); }
+fn holder(name: String) nothrow -> Holder {
+	return Holder(res = res(name), tag = Tag(label = "tag" + "!", n = 2), text = "text" + "!", items = [1, 2, 3], shared = core.const_arc(res(name + " shared")), counted = core.arc(res(name + " counted")));
+}
+
+fn eat(r: Res) nothrow -> Int { return r.size(); }
+fn look(r: &Res) nothrow -> Int { return r.size(); }
+fn eat_tag(t: Tag) nothrow -> Int { return t.label.byte_length() + t.n; }
+fn eat_text(s: String) nothrow -> Int { return s.byte_length(); }
+fn eat_items(xs: Array<Int>) nothrow -> Int { return xs.len; }
+fn eat_shared(c: core.ConstArc<Res>) nothrow -> Int { return c.get().size(); }
+fn eat_counted(a: core.Arc<Res>) nothrow -> Int { return a.get().size(); }
+fn eat_any<T>(var t: T) nothrow -> Int { return 1; }
+fn eat_field<T>(g: &Gen<T>) nothrow -> Int { return eat_any(g.value); }
+
+fn borrows(h: &Holder) nothrow -> Int {
+	val view = View(res = &h.res, tag = h.tag);
+	val some = Optional::Some(&h.res);
+	return look(h.res) + h.res.size() + view.res.size() + (match some { Some(r) => { r.size() }, None => { 0 } });
+}
+fn duplicates(h: &Holder) nothrow -> Int {
+	val a = Optional::Some(h.tag);
+	val b = Optional::Some(h.text);
+	val c = Optional::Some(h.shared);
+	val n = (match a { Some(t) => { eat_tag(t) }, None => { 0 } }) + (match b { Some(s) => { s.byte_length() }, None => { 0 } }) + (match c { Some(s) => { s.get().size() }, None => { 0 } });
+	return n + eat_tag(h.tag) + eat_text(h.text) + eat_shared(h.shared) + eat_counted(h.counted.clone()) + eat_items(h.items.dup());
+}
+// A dereferenced operand duplicates a Copy or ConstShare referent and borrows any other.
+fn same<T>(r: &T) nothrow -> &T { return r; }
+fn referents(h: &Holder) nothrow -> Int {
+	val refs = Refs(res = &h.res, tag = &h.tag);
+	return eat_tag(*same(h.tag)) + eat_text(*same(h.text)) + eat_shared(*same(h.shared)) + look(*same(h.res)) + through_refs(refs);
+}
+// The borrow checker visits the operands of `mem.replace`, an array method and an immediate lambda in ways of their own.
+fn special_calls(t: &Tag, s: &String, c: &core.ConstArc<Res>, r: &Res) nothrow -> Int {
+	var tag = Tag(label = "old" + "!", n = 1);
+	val old = mem.replace(tag, *t);
+	var shared = core.const_arc(res("old shared"));
+	val old_shared = mem.replace(shared, *c);
+	var texts: Array<String> = [];
+	texts.push(*s);
+	val n = (|v: Tag, w: String, x: core.ConstArc<Res>, y: &Res| nothrow => { return v.n + w.byte_length() + x.get().size() + y.size(); })(*t, *s, *c, *r);
+	return n + tag.n + old.n + shared.get().size() + old_shared.get().size() + texts[0].byte_length();
+}
+fn through_refs(r: &Refs) nothrow -> Int { val some = Optional::Some(*r.tag); return eat_tag(*r.tag) + look(*r.res); }
+fn takes(h: &mut Holder) nothrow -> Int {
+	val boxed = Optional::Some(mem.replace(h.res, res("second")));
+	return eat(mem.replace(h.res, res("third"))) + (match boxed { Some(r) => { r.size() }, None => { 0 } });
+}
+fn in_lambda(h: &Holder) nothrow -> Int { return (| | nothrow => { return look(h.res) + eat_tag(h.tag); })(); }
+
+// A field that holds a `&mut`: a declared `&mut` parameter reborrows it, a constructor and a bare `T` take an explicit reborrow.
+fn add(c: &mut Cell, k: Int) nothrow -> Int { c.n = c.n + k; return c.n; }
+fn reborrows(h: &mut Link) nothrow -> Int {
+	add(h.cell, 1);
+	val inner = Link(cell = &mut *h.cell);
+	add(inner.cell, 10);
+	val any = eat_any(&mut *h.cell);
+	val by = Tag(label = "by" + "!", n = 2);
+	by.bump(&mut *h.cell, 1000);
+	return add(h.cell, 100) + any;
+}
+
+fn logs() nothrow -> Int {
+	var b = log.config_builder();
+	val sink: log.Sink = ResSink(res = res("sink"));
+	b.sink(move sink);
+	b.min_level(log.Level::Error()).queue_capacity(4);
+	val config = b.build();
+	console.println("config built");
+	return match &config.min_level { Error => { 1 }, default => { 0 } };
+}
+
+fn unused_builder() nothrow -> Int {
+	var b = log.config_builder();
+	val sink: log.Sink = ResSink(res = res("unused sink"));
+	b.sink(move sink);
+	return 1;
+}
+
+fn policies() nothrow -> Int {
+	var b = conc.executor_policy_builder();
+	b.max_threads(2).on_saturation(conc.SaturationPolicy::Block());
+	val policy = b.build();
+	val reused = policy;
+	return match conc.spawn_on(conc.build_executor(reused), core.callback0(| | => { return 7; })) {
+		core.Result::Ok(started) => { var vt = move started; match vt.join() { core.Result::Ok(n) => { n }, core.Result::Err(_) => { 0 } } },
+		core.Result::Err(_) => { 0 },
+	};
+}
+
+pub fn main() nothrow -> Int {
+	var h = holder("first");
+	console.println(f"borrows = {borrows(h)}");
+	console.println(f"duplicates = {duplicates(h)}");
+	console.println(f"referents = {referents(h)}");
+	console.println(f"special_calls = {special_calls(h.tag, h.text, h.shared, h.res)}");
+	console.println(f"in_lambda = {in_lambda(h)}");
+	console.println(f"takes = {takes(h)}");
+	val g = Gen(value = Tag(label = "generic" + "!", n = 1));
+	console.println(f"generic = {eat_field(g) + eat_field(g)}");
+	var cell = Cell(n = 1000);
+	var link = Link(cell = &mut cell);
+	console.println(f"reborrows = {reborrows(link)}, cell = {cell.n}");
+	console.println(f"logs = {logs()}");
+	console.println(f"unused_builder = {unused_builder()}");
+	console.println(f"policies = {policies()}");
+	return 0;
+}
