@@ -47,7 +47,7 @@ class TypeKind(Enum):
 
 
 class ContainsRef(Enum):
-	"""Answer of `TypeTable.contains_ref`: can a value of the type hold a reference?
+	"""Answer of `TypeTable.contains_ref` and `TypeTable.stores_ref`: can a value of the type hold a reference?
 
 	- `YES`: a `&T` / `&mut T` is reachable inside the type.
 	- `NO`: none is, and every part of the type could be inspected.
@@ -453,6 +453,8 @@ class TypeTable:
 		self._needs_drop_cache: dict[TypeId, bool] = {}
 		# Cache for `contains_ref`; see there for what is kept and when it is dropped.
 		self._contains_ref_cache: dict[TypeId, ContainsRef] = {}
+		# The same for `stores_ref`, whose answers differ.
+		self._stores_ref_cache: dict[TypeId, ContainsRef] = {}
 		# Default Destructible query fallback so early instantiations don't error.
 		self.set_destructible_query(lambda _tid: None, allow_fallback=True)
 		# Compile-time constants keyed by their fully-qualified symbol name.
@@ -1730,6 +1732,7 @@ class TypeTable:
 			# Redefinition (e.g. `finalize_variants` rebuilding instances): answers
 			# computed from the old arms are stale.
 			self._contains_ref_cache.clear()
+			self._stores_ref_cache.clear()
 		self.variant_instances[inst_id] = VariantInstance(
 			base_id=base_id,
 			type_args=list(type_args),
@@ -1873,6 +1876,7 @@ class TypeTable:
 		if inst_id in self.struct_instances:
 			# Redefinition: answers computed from the old fields are stale.
 			self._contains_ref_cache.clear()
+			self._stores_ref_cache.clear()
 		self.struct_instances[inst_id] = StructInstance(
 			base_id=base_id,
 			type_args=list(type_args),
@@ -2088,6 +2092,7 @@ class TypeTable:
 		)
 		# The struct's fields changed: `contains_ref` answers that went through it are stale.
 		self._contains_ref_cache.clear()
+		self._stores_ref_cache.clear()
 		schema = self.struct_bases.get(struct_id)
 		if schema is not None and not schema.type_params:
 			inst = self.struct_instances.get(struct_id)
@@ -2598,7 +2603,40 @@ class TypeTable:
 		without its instance) is not kept, and the cache is dropped when a struct or
 		variant that already had a definition gets a new one.
 		"""
-		cache = self._contains_ref_cache
+		return self._find_ref(ty, self._contains_ref_cache, every_type_arg=True)
+
+	def stores_ref(self, ty: TypeId) -> ContainsRef:
+		"""
+		Does a value of type `ty` store a reference (`&T` / `&mut T`)?
+
+		The structural test of `Unborrowed` (spec 5.14.1): a type is `Unborrowed`
+		unless the answer is YES. It is `contains_ref` except for the type
+		arguments of structs and variants: one counts only if the type stores it,
+		which its fields show. `Router<&Request>`, whose fields are
+		`Callback1<&Request, Int>`, stores no reference: a callback type names
+		what a call receives. Three types keep their argument where no field
+		shows it, and count it:
+		- `std.mem.RawBuffer<T>`, which `Arc`, `Box`, `Mutex` and the containers
+		  are built on,
+		- `std.mem.MaybeUninit<T>`,
+		- `Arc<Interface>`, whose layout is three raw pointers.
+
+		A raw pointer does not count, whatever it points at. An interface value
+		answers UNKNOWN, as in `contains_ref`: its type cannot show what is behind
+		it. That is not a reason to call the type borrowed; the conversion that
+		makes such a value is where a reference can be seen.
+		"""
+		return self._find_ref(ty, self._stores_ref_cache, every_type_arg=False)
+
+	def _hides_type_arg(self, ty: TypeId, base_id: TypeId) -> bool:
+		"""True for a struct instance that stores its type argument although no field shows it."""
+		base = self.get(base_id)
+		if base.module_id == "std.mem" and base.name in ("RawBuffer", "MaybeUninit"):
+			return True
+		return self.is_arc_fat_layout_instance(ty)
+
+	def _find_ref(self, ty: TypeId, cache: dict[TypeId, ContainsRef], *, every_type_arg: bool) -> ContainsRef:
+		"""The walk behind `contains_ref` (which counts every type argument) and `stores_ref`, each with its own cache."""
 		hit = cache.get(ty)
 		if hit is not None:
 			return hit
@@ -2650,7 +2688,8 @@ class TypeTable:
 				struct_inst = self.struct_instances.get(tid)
 				if struct_inst is not None:
 					stack.extend(struct_inst.field_types)
-					stack.extend(struct_inst.type_args)
+					if every_type_arg or self._hides_type_arg(tid, struct_inst.base_id):
+						stack.extend(struct_inst.type_args)
 				elif td.field_names is not None:
 					stack.extend(td.param_types)
 				else:
@@ -2662,13 +2701,15 @@ class TypeTable:
 				if variant_inst is not None:
 					for arm in variant_inst.arms:
 						stack.extend(arm.field_types)
-					stack.extend(variant_inst.type_args)
+					if every_type_arg:
+						stack.extend(variant_inst.type_args)
 				else:
 					# No arms to look at (a generic base, or instances not built
 					# yet): only the type arguments are visible.
 					unknown = True
 					settled = False
-					stack.extend(td.param_types)
+					if every_type_arg:
+						stack.extend(td.param_types)
 				continue
 			# ARRAY (element type) and FNRESULT (ok and error types).
 			stack.extend(td.param_types)

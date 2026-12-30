@@ -1744,8 +1744,6 @@ Every 0.41 package built before this change must be rebuilt with this compiler: 
 belongs to the payload version 0.41 already introduced; this change adds no version
 number of its own.  No runtime boundary changed, so `DRIFT_RT_ABI_VERSION` stays 23.
 
-||||||| /tmp/drift/ttl/4h/06w/b/doc/history.md
-
 ### A lambda in a `catch` arm captures the binder of the arm
 
 **LANGUAGE_BUG.**  A free name of a lambda body that is a binding around the lambda is
@@ -1801,6 +1799,46 @@ snapshot carries no identity for these binders: rebuild it.  No runtime boundary
 Tests: `lang/tests/driver/test_lambda_uses_catch_binder.py` (compiled and run; also the
 rejected uses and functions from a package) and the Valgrind lane over the same program,
 `lang/tests/memcheck/test_lambda_uses_catch_binder.py`.
+
+### An escaping callback cannot share a value that holds a reference
+
+`captures(move x)` and `captures(copy x)` of a value that holds a reference were rejected
+in a callback that is stored, returned or given to a thread (`E_ESCAPE_REF_CAPTURE`).
+`captures(share x)` was not: both checks looked at `move` and `copy` captures only.  Safe
+code could read a dead frame this way:
+
+```drift
+struct Pair { a: core.Arc<Int>, r: Optional<&Array<Int>> }
+implement shareable.Share for Pair { pub fn share(self: &Pair) nothrow -> Pair { return Pair(a = self.a.clone(), r = self.r); } }
+fn make() nothrow -> core.Callback0<Int> {
+	val b = [42, 1, 2];
+	val x = Pair(a = core.arc(1), r = Optional::Some(&b));
+	return core.callback0(| | captures(share x) nothrow => { return first(x.r); });
+}
+```
+
+The callback now gets the same error at the capture, also in the instance of a generic
+function and of a template from a package.  An `Arc<Optional<&T>>` shared into
+`conc.spawn` is rejected too.  A callback that is only called where it is made, or is
+passed to a parameter that does not keep it, may still share such a value.
+
+What counts for `share` is what the type stores (`TypeTable.stores_ref`).  A callback, a
+function type or another interface that *takes* a reference stores none, so sharing an
+`Arc<Router<&Request>>`, whose router holds only `Callback1<&Request, Int>` values, into a
+callback works as before.  A type argument counts only if the type keeps a value of it; a raw
+pointer does not count; `std.mem.RawBuffer<T>` and `std.mem.MaybeUninit<T>` count their `T`.
+`move` and `copy` captures are judged as before, by `TypeTable.contains_ref`, which counts
+every type argument.
+
+**Migration.** If `captures(share x)` now reports `E_ESCAPE_REF_CAPTURE`, let the shared
+value own its data: hold an `Arc<Config>` or `core.ConstArc<Config>` instead of a
+`&Config`, or an index or a key into an owned collection.  A reference that the callback
+needs only while it runs can be a parameter of the callback.
+
+No runtime boundary changed, so `DRIFT_RT_ABI_VERSION` stays 23.
+
+Tests: `lang/tests/driver/test_share_capture_escape.py`,
+`lang/tests/core/test_type_table_stores_ref.py`.
 
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 

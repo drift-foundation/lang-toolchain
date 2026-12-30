@@ -14,7 +14,7 @@ def _cap_diag(*args, **kwargs):
 
 from lang.driftc.core.internal_names import match_binder_source_name
 from lang.driftc.core.span import Span
-from lang.driftc.core.types_core import TypeKind
+from lang.driftc.core.types_core import ContainsRef, TypeKind
 from lang.driftc.stage1 import closures as C
 from lang.driftc.stage1 import hir_nodes as H
 from lang.driftc.stage1.place_expr import place_expr_from_lvalue_expr
@@ -61,6 +61,20 @@ def resolve_projected_capture_type(key: "C.HCaptureKey", binding_types, type_tab
 		_, field_ty, _is_pub = info
 		ty = field_ty
 	return ty
+
+
+def capture_holds_reference(kind: C.HCaptureKind, ty: int, type_table) -> bool:
+	"""True if capturing a value of type `ty` by `kind` puts a reference held by the value into the closure environment.
+
+	`move`, `copy` and `share` all store a value of type `ty` (spec §22.2.2, §22.2.4). For `move` and `copy` every type
+	argument counts (`TypeTable.contains_ref`); for `share` only what the type stores (`TypeTable.stores_ref`), so an
+	`Arc<Router<&Request>>` whose router holds only callbacks can be shared. A borrowed capture is no such value: its
+	environment slot is itself the borrow, which the callers check on their own."""
+	if kind in (C.HCaptureKind.MOVE, C.HCaptureKind.COPY):
+		return type_table.contains_ref(ty) is ContainsRef.YES
+	if kind is C.HCaptureKind.SHARE:
+		return type_table.stores_ref(ty) is ContainsRef.YES
+	return False
 
 
 def match_consumes_capture(binding_types, type_table) -> "Callable[[C.HCaptureKey], bool]":

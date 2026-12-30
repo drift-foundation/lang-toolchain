@@ -33,7 +33,7 @@ from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Seque
 
 from lang.driftc import stage1 as H
 from lang.driftc.stage1 import closures as C
-from lang.driftc.stage1.capture_discovery import discover_captures, match_consumes_capture, roots_captured_whole
+from lang.driftc.stage1.capture_discovery import capture_holds_reference, discover_captures, match_consumes_capture, roots_captured_whole
 from lang.driftc.stage1.node_ids import default_should_descend, iter_hir_walk
 from lang.driftc.borrow_checker import (
 	EscapeLevel,
@@ -620,7 +620,7 @@ class BorrowChecker:
 		`validate_lambdas_non_retaining` (for an explicit `&e`, `_check_boxed_error_escape`) where it goes.  A wrapper of three or
 		more parameters whose lambda borrows anything else is still an escape, because no loan guards that.
 		"""
-		return bool(self._boxed_error_captures(expr)) and not self._has_ref_valued_move_or_copy_capture(lam) and all(
+		return bool(self._boxed_error_captures(expr)) and not self._has_ref_valued_capture(lam) and all(
 			cap.kind not in (C.HCaptureKind.REF, C.HCaptureKind.REF_MUT) or roots_captured_whole(self.binding_types, self.type_table)(cap.key.root_local) for cap in lam.captures
 		)
 
@@ -653,17 +653,17 @@ class BorrowChecker:
 		return ids
 
 	def _capture_holds_reference(self, cap: C.HCapture) -> bool:
-		"""True if a MOVE/COPY capture puts a reference into the closure env.
+		"""True if a MOVE/COPY/SHARE capture puts a reference into the closure env.
 
-		The captured value is judged by its type with `TypeTable.contains_ref`:
+		The captured value is judged by its type with `capture_holds_reference`:
 		a reference itself, or a value that holds one anywhere inside it (a
-		variant arm, a nested struct field, a type argument, an array element).
+		variant arm, a nested struct field, an array element, what an `Arc` owns).
 		A projected capture is judged by the projected FIELD's type (a `&T`
-		field is bitcopy, so it passes the Copy-projected gate). UNKNOWN (an
-		interface value, a type variable) does not count: bounding on it would
+		field is bitcopy, so it passes the Copy-projected gate). A type that cannot tell
+		(an interface, a type variable) does not count: bounding on it would
 		bound every lambda that captures a callback.
 		"""
-		if cap.kind not in (C.HCaptureKind.MOVE, C.HCaptureKind.COPY):
+		if cap.kind in (C.HCaptureKind.REF, C.HCaptureKind.REF_MUT):
 			return False
 		if cap.key.proj:
 			place = self._place_from_capture_key(cap.key)
@@ -672,10 +672,10 @@ class BorrowChecker:
 			if self._is_ref_binding_id(int(cap.key.root_local)):
 				return True
 			ty = self.binding_types.get(int(cap.key.root_local)) if self.binding_types is not None else None
-		return ty is not None and self.type_table.contains_ref(ty) is ContainsRef.YES
+		return ty is not None and capture_holds_reference(cap.kind, ty, self.type_table)
 
-	def _has_ref_valued_move_or_copy_capture(self, lam: H.HLambda) -> bool:
-		"""True if any MOVE/COPY capture stores a reference into the env.
+	def _has_ref_valued_capture(self, lam: H.HLambda) -> bool:
+		"""True if any MOVE/COPY/SHARE capture stores a reference into the env.
 
 		Such a capture copies the raw borrow-pointer (or a value carrying it)
 		into the closure env. The loan-based escape computation cannot see it:
@@ -690,11 +690,11 @@ class BorrowChecker:
 	def _lambda_escape_level(self, lam: H.HLambda, state: _FlowState) -> EscapeLevel:
 		"""Compute the effective escape level of a lambda based on its captured loans."""
 		self._check_lambda_captures(lam)
-		# Ref-valued MOVE/COPY captures bound the lambda at LOCAL regardless of
+		# Ref-valued MOVE/COPY/SHARE captures bound the lambda at LOCAL regardless of
 		# the loan-based computation below: immediate/synchronous use stays
 		# legal (required <= LOCAL), while THREAD/STATIC escape sites reject
 		# through the existing _check_lambda_escape_level machinery.
-		ref_valued_bound = self._has_ref_valued_move_or_copy_capture(lam)
+		ref_valued_bound = self._has_ref_valued_capture(lam)
 		capture_ids = self._captured_loan_binding_ids(lam)
 		if not capture_ids:
 			return EscapeLevel.LOCAL if ref_valued_bound else EscapeLevel.STATIC
@@ -728,7 +728,7 @@ class BorrowChecker:
 				name = self.binding_names.get(loan.ref_binding_id, "?") if self.binding_names else "?"
 				notes.append(f"captured borrow of `{user_facing_binding_name(name)}` restricts escape level to {loan.max_escape.name}")
 				break
-		if not notes and self._has_ref_valued_move_or_copy_capture(lam):
+		if not notes and self._has_ref_valued_capture(lam):
 			for cap in lam.captures or []:
 				if self._capture_holds_reference(cap):
 					name = self.binding_names.get(int(cap.key.root_local), "?") if self.binding_names else "?"
