@@ -16,8 +16,8 @@
 - This execution-ownership rule is project-specific; do not copy it into the Baton mailbox protocol or protocol release announcements.
 
 ## Announcements
-- Cross-team communication (release announcements, breaking changes, requests) goes by Baton mail only: `mail send --to <team>`, one message per team. Full release detail lives in `doc/history.md`; the mail says what each team must do.
-- Never exchange messages or files with other teams through `/tmp` or any other shared directory.
+- Cross-team communication (release announcements, breaking changes, requests) goes by hi5 mail only: `hi5 send --from drift.copilot --to <team address>`, one message per team. Baton mail is retired. Full release detail lives in `doc/history.md`; the mail says what each team must do.
+- Messages to other teams never go through `/tmp` or any other shared directory. Code artifacts (sources, logs, a tar) go as hi5 attachments (`hi5 send --attach FILE`).
 
 ## Language Specification Authority (strict)
 
