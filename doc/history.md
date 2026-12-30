@@ -1229,6 +1229,39 @@ result has a type annotation.
 **Migration.** For a `Copy` value, write `yes ? *r : mk("u")`. To select a
 reference, supply references in both arms, as in `yes ? r : &other`.
 
+### A lambda that copies or shares a captured value reads it when it is created
+
+**LANGUAGE_BUG (use after move accepted).**  The borrow checker looked at the
+by-value captures of a lambda only when they move.  A capture that copies or
+shares was not checked at all, so a moved value could be captured:
+
+```drift
+val g = Res(n = 4);
+val a = eat(move g);
+return a + run(| | => g.n);   // compiled; read what the move left behind
+```
+
+A boxed lambda that only reads a Copy field captures a copy of that field, which is
+why `g.n` was missed; `g` itself was reported.  `captures(copy x)` and
+`captures(share x)` after `move x` compiled too, also in an immediately called
+lambda; the shared one aborted at run time.  Each such capture is now checked where
+the lambda is created: a `captures(..)` item like `copy x` or `share x` outside a
+lambda (§4.1, §22.2.2), a field read like in an immediately called lambda, with the
+same messages.
+
+**Migration.**
+
+| Now an error | Write |
+|---|---|
+| `cannot borrow from moved or uninitialized 'g'` (a boxed lambda reads `g.n`), `use after move of 'x'` (`captures(copy x)`, `captures(share x)`): the lambda is created after the move | create the lambda, or read the field into a `val`, before the move |
+| `cannot take shared borrow while mutable borrow active on 'g'` (`g.n`), `cannot read 'x' while it is mutably borrowed` (`captures(..)`): a `&mut` borrow of the value is still in use | create the lambda before the borrow or after its last use |
+
+The stdlib needed no change.  No runtime boundary changed, so
+`DRIFT_RT_ABI_VERSION` stays 23.
+
+Tests: `lang/tests/driver/test_lambda_by_value_capture_reads.py` and the Valgrind
+lane over its accepted programs, the file of the same name in `lang/tests/memcheck/`.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

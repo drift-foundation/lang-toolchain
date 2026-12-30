@@ -1,0 +1,17 @@
+module main;
+
+import std.core as core;
+
+struct D { pub n: Int, pub s: String }
+implement core.Destructible for D { fn destroy(self: D) nothrow -> Void { } }
+fn mk(n: Int) nothrow -> D { return D(n = n, s = "aa" + "bb"); }
+fn eat(d: D) nothrow -> Int { return d.n; }
+
+// Expected: rejected, `d` is moved while `cb` borrows it.  Observed: compiles, then aborts in `cb.call()`:
+// "[drift:contract] String tombstone observed (byte access)".
+pub fn main() nothrow -> Int {
+	val d = mk(4);
+	val cb = core.callback0(| | nothrow => d.s.byte_length());
+	val a = eat(move d);
+	return a * 10 + cb.call();
+}

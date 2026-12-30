@@ -761,14 +761,32 @@ class BorrowChecker:
 		)
 
 	def _apply_lambda_capture_moves(self, state: _FlowState, lam: H.HLambda) -> None:
+		"""
+		Apply the by-value captures of `lam` where it is created.
+
+		A MOVE capture moves the place out.  A COPY or SHARE capture reads it: the place must be initialised and not
+		mutably borrowed.  An item of a `captures(..)` list is checked like `copy x` or `share x` outside a lambda.  Without a
+		list, the only COPY capture is that of a field which a boxed lambda reads (`_is_copy_projected_field`); an immediately
+		invoked lambda borrows the same field, so it is checked as that shared borrow, with the same diagnostics, but no loan
+		is kept: the lambda owns its copy.  Borrow captures are checked by `_add_lambda_capture_loans`.
+		"""
 		self._check_lambda_captures(lam)
 		for cap in lam.captures:
-			if cap.kind is not C.HCaptureKind.MOVE:
+			if cap.kind in (C.HCaptureKind.REF, C.HCaptureKind.REF_MUT):
 				continue
 			place = self._place_from_capture_key(cap.key)
 			if place is None:
 				continue
-			self._force_move_place_use(state, place, cap.span)
+			if cap.kind is C.HCaptureKind.MOVE:
+				self._force_move_place_use(state, place, cap.span)
+				continue
+			span = cap.span if cap.span.line is not None else self._best_effort_expr_span(lam)
+			if lam.explicit_captures is not None:
+				self._consume_place_use(state, place, span)
+				continue
+			before = set(state.loans)
+			self._borrow_place(state, place, LoanKind.SHARED, temporary=True, span=span)
+			state.loans = before
 
 	def _is_copy_projected_field(self, key: C.HCaptureKey) -> bool:
 		"""Type-aware check used to let `discover_captures` downgrade a
