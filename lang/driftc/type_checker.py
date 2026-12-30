@@ -4422,6 +4422,14 @@ class TypeChecker:
 				return False
 			return self.type_table.copy_status(inner_ty) is True or _proves_const_share(inner_ty)
 
+		def _ref_or_pretty(ty: TypeId) -> str:
+			td = self.type_table.get(ty)
+			if td.kind is TypeKind.REF and td.param_types:
+				inner = self._pretty_type_name(td.param_types[0], current_module=current_module_name)
+				prefix = "&mut " if getattr(td, "ref_mut", False) else "&"
+				return f"{prefix}{inner}"
+			return self._pretty_type_name(ty, current_module=current_module_name)
+
 		def _slot_type_mismatch_message(slot: str, have_ty: TypeId, declared_ty: TypeId) -> str:
 			"""Message for a value that does not fit its declared slot
 			(`slot` is "return" or "initializer").  A `&T` offered to an
@@ -12595,8 +12603,20 @@ class TypeChecker:
 						type_expr(expr.cond)
 				then_ty = type_expr(expr.then_expr)
 				else_ty = type_expr(expr.else_expr)
-				_tern_ty = then_ty if then_ty == else_ty else self._unknown
-				if _tern_ty == self._unknown:
+				# Both arms must have the same type (§8.4). An expected
+				# result type can type the hidden local in lowering, but
+				# cannot convert either of the values stored into it.
+				if then_ty not in (None, self._unknown) and else_ty not in (None, self._unknown):
+					if then_ty == else_ty:
+						return record_expr(expr, then_ty)
+					notes = []
+					for arm, arm_ty, other_ty in ((expr.then_expr, then_ty, else_ty), (expr.else_expr, else_ty, then_ty)):
+						if _ref_to_value_coerce_applies(arm_ty, other_ty):
+							hint = f"*{arm.name}" if isinstance(arm, H.HVar) else "*"
+							notes.append(f"to read the referenced value, dereference it explicitly with '{hint}'")
+					diagnostics.append(_tc_diag(code="E_TERNARY_ARM_TYPE_MISMATCH", message=f"ternary arms must have the same type (got '{_ref_or_pretty(then_ty)}' and '{_ref_or_pretty(else_ty)}')", severity="error", span=expr.loc, notes=notes))
+					_mark_node_unknown_cause(expr.node_id, "ternary-arm-type-mismatch")
+				else:
 					# Reachability-aware caused join (fails toward the
 					# tripwire): with a literal condition only the selected
 					# arm is reachable (same folding rule as the shared
@@ -12609,7 +12629,7 @@ class TypeChecker:
 					_unknown_arms = [(e, t) for e, t in _reachable if t == self._unknown or t is None]
 					if _unknown_arms and all(_expr_unknown_is_caused(e) for e, _t in _unknown_arms):
 						_mark_node_unknown_cause(getattr(expr, "node_id", None), "caused-ternary")
-				return record_expr(expr, _tern_ty)
+				return record_expr(expr, self._unknown)
 
 			if isinstance(expr, H.HExceptionInit):
 				from lang.driftc.core.exception_ctor_args import KwArg as _KwArg, resolve_exception_ctor_args
@@ -12699,13 +12719,6 @@ class TypeChecker:
 					# contract.  Users who want a borrow either
 					# declare the field as `&T` or dereference at the
 					# call site.
-					def _ref_or_pretty(ty: TypeId) -> str:
-						td = self.type_table.get(ty)
-						if td.kind is TypeKind.REF and td.param_types:
-							inner = self._pretty_type_name(td.param_types[0], current_module=current_module_name)
-							prefix = "&mut " if getattr(td, "ref_mut", False) else "&"
-							return f"{prefix}{inner}"
-						return self._pretty_type_name(ty, current_module=current_module_name)
 					declared_name = _ref_or_pretty(declared_ty)
 					val_name = _ref_or_pretty(val_ty)
 					message = (

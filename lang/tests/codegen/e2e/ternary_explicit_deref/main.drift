@@ -1,0 +1,21 @@
+module main;
+import std.core as core;
+
+pub struct Tag { pub text: String }
+implement core.Copy for Tag {}
+fn mk(s: String) nothrow -> Tag { return Tag(text = s + "-heap"); }
+
+fn check(yes: Bool) nothrow -> Bool {
+	val t = mk("t");
+	val u = mk("u");
+	val r = &t;
+	val g: Tag = yes ? *r : mk("u");
+	val selected = yes ? r : &u;
+	return g.text == selected.text and t.text == "t-heap" and u.text == "u-heap";
+}
+
+pub fn main() nothrow -> Int {
+	if not check(true) { return 1; }
+	if not check(false) { return 2; }
+	return 0;
+}

@@ -1218,6 +1218,17 @@ Tests: `lang/tests/driver/test_read_through_reference_not_copied.py`,
 and the program in `lang/tests/driver/test_constshare_generic_field_frontend.py` used
 `match *r` on such a type and now use `match r`; what they expect is unchanged.
 
+### A ternary with different arm types reports both types
+
+**LANGUAGE_BUG.** With `r: &Tag` and `mk("u")` returning a `Tag`, the expression
+`yes ? r : mk("u")` could crash LLVM code generation or report an internal
+lowering error. The type checker now reports `E_TERNARY_ARM_TYPE_MISMATCH`
+at the expression. Both arms must have the same type (§8.4), even when the
+result has a type annotation.
+
+**Migration.** For a `Copy` value, write `yes ? *r : mk("u")`. To select a
+reference, supply references in both arms, as in `yes ? r : &other`.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

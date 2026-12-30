@@ -1,0 +1,6 @@
+{
+  "description": "Both ternary arms produce Tag with an explicit dereference, or both produce &Tag. The selected value and the original heap strings remain usable.",
+  "exit_code": 0,
+  "stdout": "",
+  "stderr": ""
+}
