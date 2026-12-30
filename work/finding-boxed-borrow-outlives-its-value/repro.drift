@@ -1,0 +1,11 @@
+module main;
+import std.core as core;
+struct Res { pub s: String }
+fn size(s: &String) nothrow -> Int { return s.byte_length(); }
+fn eat(r: Res) nothrow -> Int { return r.s.byte_length(); }
+pub fn main() nothrow -> Int {
+	val d = Res(s = "ab" + "c");
+	val f = core.callback0(| | => size(d.s));
+	val k = eat(move d);
+	return f.call() + k;
+}

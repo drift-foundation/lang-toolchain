@@ -78,6 +78,22 @@ def match_consumes_capture(binding_types, type_table) -> "Callable[[C.HCaptureKe
 	return consumes
 
 
+def roots_captured_whole(binding_types, type_table) -> "Callable[[H.BindingId], bool]":
+	"""The `captured_whole` test of `discover_captures` for a caller that knows the types of the enclosing bindings.
+
+	A caught error has no fields in memory: `e.n`, `e.params` and `e.context` are decoded from the error on each read, so
+	there is no part of it to capture."""
+	def whole(root: "H.BindingId") -> bool:
+		ty = binding_types.get(int(root))
+		if ty is None:
+			return False
+		td = type_table.get(ty)
+		while td.kind is TypeKind.REF and td.param_types:
+			td = type_table.get(td.param_types[0])
+		return td.kind is TypeKind.ERROR
+	return whole
+
+
 @dataclass
 class _LambdaUses:
 	"""What the body of one lambda uses from the bindings around it, before a capture mode is chosen."""
@@ -94,8 +110,14 @@ def _implicit_capture_kind(
 	*,
 	capture_as_move: bool,
 	match_consumes: "Callable[[C.HCaptureKey], bool] | None",
+	captured_whole: "Callable[[H.BindingId], bool] | None",
 ) -> C.HCaptureKind | None:
-	"""The capture mode of a lambda without a `captures(...)` list for one used place (spec §22.2.1)."""
+	"""The capture mode of a lambda without a `captures(...)` list for one used place (spec §22.2.1).
+
+	A boxed lambda (`capture_as_move`) takes what it reads by value.  Not a caught error: a read borrows it, as the spec says
+	of every read, so that it does not leave the arm, which owns it and may `rethrow` it, without a `move`."""
+	if captured_whole is not None and captured_whole(key.root_local):
+		capture_as_move = False
 	if use.move or (use.matched and match_consumes is not None and match_consumes(key)):
 		return C.HCaptureKind.MOVE
 	if use.borrow_mut or use.write:
@@ -111,19 +133,14 @@ def _collect_uses(
 	lambda_expr: H.HLambda,
 	*,
 	match_consumes: "Callable[[C.HCaptureKey], bool] | None",
-	outer_arm_binders: list[str],
+	captured_whole: "Callable[[H.BindingId], bool] | None",
 ) -> _LambdaUses:
-	"""Walk a lambda body, and the lambdas nested in it, for the places it uses from outside.  Changes no node.
-
-	`outer_arm_binders` names the arm binders of the enclosing lambda that are in scope where this lambda is made."""
+	"""Walk a lambda body, and the lambdas nested in it, for the places it uses from outside.  Changes no node."""
 	usage: dict[C.HCaptureKey, _CaptureUsage] = {}
 	diags: list[Diagnostic] = []
 	used_root_spans: dict[int, Span] = {}
 	used_root_names: dict[int, set[str]] = {}
 
-	# Binders of the match and catch arms around the node being walked.  A catch binder has no binding id before type
-	# checking, when stage 1 discovers captures, so a use of it is recognized by its name inside the arm.
-	arm_binder_names: list[str] = list(outer_arm_binders)
 	lambda_local_ids: Set[H.BindingId] = set()
 	lambda_local_names: Set[str] = set()
 	for p in lambda_expr.params:
@@ -160,8 +177,10 @@ def _collect_uses(
 		matched: bool = False,
 		nested: bool = False,
 	) -> None:
-		if root is None or root in lambda_local_ids or root_name in arm_binder_names:
+		if root is None or root in lambda_local_ids:
 			return
+		if fields and captured_whole is not None and captured_whole(root):
+			fields = []
 		if int(root) not in used_root_spans:
 			used_root_spans[int(root)] = span
 		if root_name is not None and root_name != "":
@@ -273,9 +292,9 @@ def _collect_uses(
 			for cap in lam.explicit_captures:
 				_add_usage(cap.binding_id, [], cap.span, root_name=cap.name, read=cap.kind not in ("move", "ref_mut"), mutated=cap.kind == "ref_mut", move=cap.kind == "move", nested=True)
 			return
-		nested = _collect_uses(lam, match_consumes=match_consumes, outer_arm_binders=arm_binder_names)
+		nested = _collect_uses(lam, match_consumes=match_consumes, captured_whole=captured_whole)
 		for key, use in nested.usage.items():
-			kind = _implicit_capture_kind(key, use, capture_as_move=bool(getattr(lam, "capture_as_move", False)), match_consumes=match_consumes)
+			kind = _implicit_capture_kind(key, use, capture_as_move=bool(getattr(lam, "capture_as_move", False)), match_consumes=match_consumes, captured_whole=captured_whole)
 			if kind is None:
 				continue
 			moves = kind is C.HCaptureKind.MOVE and not key.proj
@@ -356,19 +375,14 @@ def _collect_uses(
 				elif isinstance(child, (H.HNode, H.HKwArg)):
 					_walk_children(child)
 
-	def _walk_arm(arm: "H.HMatchArm | H.HTryExprArm | H.HCatchArm", binders: list[str]) -> None:
-		arm_binder_names.extend(binders)
-		_walk_children(arm)
-		del arm_binder_names[len(arm_binder_names) - len(binders):]
-
 	def _walk_expr_arm(arm: "H.HMatchArm | H.HTryExprArm") -> None:
 		nonlocal arm_depth
 		arm_depth += 1
 		if isinstance(arm, H.HMatchArm):
 			lambda_local_ids.update(arm.binder_ids)
-			_walk_arm(arm, arm.binders)
-		else:
-			_walk_arm(arm, [arm.binder] if arm.binder is not None else [])
+		elif arm.binder_id is not None:
+			lambda_local_ids.add(arm.binder_id)
+		_walk_children(arm)
 		arm_depth -= 1
 
 	def _walk_stmt(s: H.HStmt) -> None:
@@ -379,7 +393,9 @@ def _collect_uses(
 		elif isinstance(s, H.HCatchArm):
 			if s.binder is not None:
 				_record_local_name(s.binder)
-			_walk_arm(s, [s.binder] if s.binder is not None else [])
+			if s.binder_id is not None:
+				lambda_local_ids.add(s.binder_id)
+			_walk_children(s)
 		else:
 			_walk_children(s)
 
@@ -400,6 +416,7 @@ def _covered_by_wider_capture(
 	*,
 	capture_as_move: bool,
 	match_consumes: "Callable[[C.HCaptureKey], bool] | None",
+	captured_whole: "Callable[[H.BindingId], bool] | None",
 ) -> bool:
 	"""True for a part of a place that only nested lambdas use while the lambda takes the wider place by move or `&mut`.
 
@@ -409,7 +426,7 @@ def _covered_by_wider_capture(
 	for n in range(len(key.proj)):
 		wider = C.HCaptureKey(root_local=key.root_local, proj=key.proj[:n])
 		use = usage.get(wider)
-		if use is not None and _implicit_capture_kind(wider, use, capture_as_move=capture_as_move, match_consumes=match_consumes) in (C.HCaptureKind.MOVE, C.HCaptureKind.REF_MUT):
+		if use is not None and _implicit_capture_kind(wider, use, capture_as_move=capture_as_move, match_consumes=match_consumes, captured_whole=captured_whole) in (C.HCaptureKind.MOVE, C.HCaptureKind.REF_MUT):
 			return True
 	return False
 
@@ -419,6 +436,7 @@ def discover_captures(
 	*,
 	is_copy_projected_field: "Callable[[C.HCaptureKey], bool] | None" = None,
 	match_consumes: "Callable[[C.HCaptureKey], bool] | None" = None,
+	captured_whole: "Callable[[H.BindingId], bool] | None" = None,
 ) -> CaptureDiscoveryResult:
 	"""
 	Discover captures for a lambda (v0: locals/params + field projections only).
@@ -426,6 +444,9 @@ def discover_captures(
 	`match_consumes`, when given, says whether a by-value `match` on a captured root consumes it; an implicit capture
 	is then by move (spec §22.2.1), as it is for `move x`.  It needs the root's type, so every caller that has types
 	passes `match_consumes_capture(..)`: the first discovery of a lambda decides its captures.
+
+	`captured_whole`, when given, says whether a use of a part of a root (`e.n`) captures the root.  Every caller that has
+	types passes `roots_captured_whole(..)`.
 
 	`is_copy_projected_field`, when given, is consulted only for a MOVE-kind
 	capture of a PROJECTED place (see below): this stage runs before type
@@ -450,7 +471,7 @@ def discover_captures(
 	- What a nested lambda captures is a use here as well (`_collect_uses`).
 	- Captures are deduped and sorted deterministically.
 	"""
-	uses = _collect_uses(lambda_expr, match_consumes=match_consumes, outer_arm_binders=[])
+	uses = _collect_uses(lambda_expr, match_consumes=match_consumes, captured_whole=captured_whole)
 	usage = uses.usage
 	diags = uses.diagnostics
 
@@ -591,7 +612,7 @@ def discover_captures(
 	captures: list[C.HCapture] = []
 	capture_as_move = bool(getattr(lambda_expr, "capture_as_move", False))
 	for key, use in usage.items():
-		if _covered_by_wider_capture(key, usage, capture_as_move=capture_as_move, match_consumes=match_consumes):
+		if _covered_by_wider_capture(key, usage, capture_as_move=capture_as_move, match_consumes=match_consumes, captured_whole=captured_whole):
 			continue
 		if use.move and (use.borrow_shared or use.borrow_mut or use.write):
 			diags.append(
@@ -609,7 +630,7 @@ def discover_captures(
 					span=use.span,
 				)
 			)
-		kind = _implicit_capture_kind(key, use, capture_as_move=capture_as_move, match_consumes=match_consumes)
+		kind = _implicit_capture_kind(key, use, capture_as_move=capture_as_move, match_consumes=match_consumes, captured_whole=captured_whole)
 		if kind is None:
 			continue
 		# A MOVE-kind capture of a PROJECTED place (a struct field, not a

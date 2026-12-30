@@ -22,9 +22,10 @@ Entry points (stage API):
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, fields, is_dataclass, replace
-from typing import List, Optional
+from typing import Iterator, List, Optional
 
 # Import stage0 AST via package API to keep stage layering explicit.
 from lang.driftc.stage0 import ast
@@ -161,6 +162,20 @@ class AstToHIR:
 			if name in scope:
 				return scope[name]
 		return None
+
+	@contextmanager
+	def _catch_binder_scope(self, binder: str | None) -> Iterator[H.BindingId | None]:
+		"""
+		The scope of a `catch` arm: its binder, around the handler block.
+
+		The binder gets its id before the handler is lowered, as a `match` binder does, so that a use of it in a nested lambda
+		names the binder and is captured, and never an outer variable of the same name.
+		"""
+		self._push_scope()
+		try:
+			yield self._alloc_binding(binder) if binder is not None else None
+		finally:
+			self._pop_scope()
 
 	def lower_expr(self, expr: ast.Expr) -> H.HExpr:
 		"""
@@ -337,22 +352,20 @@ class AstToHIR:
 		Later passes look variables up by name, so the receiver `p` of `p.apply(|p| => p + .n)` would be the parameter there.
 		"""
 		new_name: str | None = None
-		stack: list[tuple[object, bool]] = [(root, False)]
+		stack: list[object] = [root]
 		while stack:
-			node, in_handler = stack.pop()
+			node = stack.pop()
 			if isinstance(node, list):
-				stack.extend((child, in_handler) for child in node)
+				stack.extend(node)
 				continue
 			if not is_dataclass(node) or type(node).__module__ != H.__name__:
 				continue
 			if new_name is None:
 				new_name = f"{self._fresh_temp('__shadowing_')}_{name}"
 			if isinstance(node, (H.HTryExprArm, H.HCatchArm)) and node.binder == name:
-				# The binder has no id yet: what its handler calls `name` is the binder.
 				node.binder = new_name
-				in_handler = True
 			elif isinstance(node, H.HVar):
-				if node.name == name and node.module_id is None and (in_handler or node.binding_id != binding_id):
+				if node.name == name and node.module_id is None and node.binding_id != binding_id:
 					node.name = new_name
 			elif isinstance(node, H.HMatchArm):
 				node.binders = [new_name if b == name else b for b in node.binders]
@@ -360,9 +373,9 @@ class AstToHIR:
 				if node.name == name:
 					node.name = new_name
 			elif isinstance(node, H.HExplicitCapture):
-				if node.name == name and (in_handler or node.binding_id != binding_id):
+				if node.name == name and node.binding_id != binding_id:
 					node.name = new_name
-			stack.extend((getattr(node, f.name), in_handler) for f in fields(node))
+			stack.extend(getattr(node, f.name) for f in fields(node))
 
 	def _fill_holes(self, root: object, use: _ReceiverUse, receiver: H.HExpr) -> object:
 		"""Put a copy of `receiver` in every place of `root` that stands for it, and return `root`."""
@@ -1178,7 +1191,8 @@ class AstToHIR:
 				elif value_context:
 					stmts.pop()
 					result = last_expr
-			arm_block, arm_result = self._lower_value_block(stmts, result)
+			with self._catch_binder_scope(arm.binder) as binder_id:
+				arm_block, arm_result = self._lower_value_block(stmts, result)
 			catch_loc = Span.from_loc(arm.loc)
 			arms.append(
 				H.HTryExprArm(
@@ -1187,6 +1201,7 @@ class AstToHIR:
 					block=arm_block,
 					result=arm_result,
 					loc=catch_loc,
+					binder_id=binder_id,
 				)
 			)
 
@@ -1729,10 +1744,10 @@ class AstToHIR:
 		for arm in stmt.catches:
 			event_name = arm.event
 			event_fqn = self._resolve_event_fqn(event_name) if event_name is not None else None
-			binder = arm.binder
-			handler_block = self.lower_block(arm.block)
+			with self._catch_binder_scope(arm.binder) as binder_id:
+				handler_block = self.lower_block(arm.block)
 			catch_loc = Span.from_loc(arm.loc)
-			catch_arms.append(H.HCatchArm(event_fqn=event_fqn, binder=binder, block=handler_block, loc=catch_loc))
+			catch_arms.append(H.HCatchArm(event_fqn=event_fqn, binder=arm.binder, block=handler_block, loc=catch_loc, binder_id=binder_id))
 
 		return H.HTry(body=body_block, catches=catch_arms)
 
@@ -1750,10 +1765,10 @@ class AstToHIR:
 		catch_arms: list[H.HCatchArm] = []
 		for arm in expr.catch_arms:
 			event_fqn = self._resolve_event_fqn(arm.event) if arm.event is not None else None
-			binder = arm.binder
-			handler_block = self.lower_block(arm.block)
+			with self._catch_binder_scope(arm.binder) as binder_id:
+				handler_block = self.lower_block(arm.block)
 			catch_loc = Span.from_loc(arm.loc)
-			catch_arms.append(H.HCatchArm(event_fqn=event_fqn, binder=binder, block=handler_block, loc=catch_loc))
+			catch_arms.append(H.HCatchArm(event_fqn=event_fqn, binder=arm.binder, block=handler_block, loc=catch_loc, binder_id=binder_id))
 
 		return H.HTry(body=body_block, catches=catch_arms)
 

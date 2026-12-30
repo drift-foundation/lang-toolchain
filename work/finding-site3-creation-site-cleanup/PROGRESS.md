@@ -768,11 +768,11 @@ It keeps the old binder scan as a fallback and does not fix the other child find
 |---|---|---|
 | `findings/finding-conditional-discard-no-flag` | open, fix tried in the prototype; from review 4, finding 1 | **after the edge finding and slices 2 and 3, before slice 5** |
 | `work/finding-edge-drop-before-scope-end` | promoted to a top-level finding, its status is there; from review 5 | **before slice 3** |
-| `findings/finding-typed-catch-view-scope` | open, no code | after slice 2, which adds the arm scope it needs |
+| `findings/finding-typed-catch-view-scope` | resolved 2026-12-30 (its `PROGRESS.md`) | after slice 2, which adds the arm scope it needs |
 | `findings/finding-arm-result-temporaries` | open, waits for an owner decision; case (c) added | independent; slices 2 and 4 keep today's behavior |
 | `findings/finding-iife-return-only-in-try` | open, no code | unrelated to cleanup; promote to a top-level finding |
 | `findings/finding-tryexpr-nested-control-flow` | open, waits for an owner decision; from review finding 4 | checker; independent |
-| `findings/finding-rethrow-consumes-caught-error` | open, waits for the owner's reading; includes a SIGSEGV | checker; independent |
+| `findings/finding-rethrow-consumes-caught-error` | resolved 2026-12-30 (its `PROGRESS.md`) | checker; independent |
 | `findings/finding-argument-values-on-throw` | open, no code | every call, not only immediate ones; promote to a top-level finding |
 | `findings/finding-double-underscore-locals` | open, waits for an owner decision; from review 2, finding 2 | ordinary locals; independent; promote to a top-level finding |
 | `findings/finding-interface-overwrite` | open, no code; from review 3, finding 1 | every local; independent; promote to a top-level finding |

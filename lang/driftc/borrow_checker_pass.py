@@ -27,13 +27,13 @@ Scope:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from enum import Enum, auto
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 from lang.driftc import stage1 as H
 from lang.driftc.stage1 import closures as C
-from lang.driftc.stage1.capture_discovery import discover_captures, match_consumes_capture
+from lang.driftc.stage1.capture_discovery import discover_captures, match_consumes_capture, roots_captured_whole
 from lang.driftc.stage1.node_ids import default_should_descend, iter_hir_walk
 from lang.driftc.borrow_checker import (
 	EscapeLevel,
@@ -261,6 +261,11 @@ class BorrowChecker:
 	_synthetic_ref_binding_ids: Set[int] = field(init=False, default_factory=set, repr=False)
 	_block_facts_in: Optional[Dict[int, Set[Tuple[int, int]]]] = field(init=False, default=None, repr=False)
 	_catch_binders_by_block: Dict[int, Tuple[str, Optional[int]]] = field(init=False, default_factory=dict, repr=False)
+	# The error a `catch` arm holds, also without a binder: by arm identity, by `rethrow` identity (the innermost arm around
+	# it), and by the block that enters the arm.  See `_collect_caught_errors`.
+	_caught_error_places: Dict[int, Place] = field(init=False, default_factory=dict, repr=False)
+	_rethrown_errors: Dict[int, Place] = field(init=False, default_factory=dict, repr=False)
+	_caught_errors_by_block: Dict[int, Place] = field(init=False, default_factory=dict, repr=False)
 	local_const_binding_ids: Set[int] = field(default_factory=set)
 	copy_type_params: frozenset[TypeId] = frozenset()  # Type parameters that the function requires to be Copy.
 	# When the checked block is the body of a lambda: its captures, with the binding ids the body uses for their roots.
@@ -574,6 +579,70 @@ class BorrowChecker:
 				return True
 		return False
 
+	def _boxed_error_captures(self, expr: H.HExpr) -> List[Tuple[C.HCapture, Place, Span]]:
+		"""The captures through which a call that boxes a lambda (`core.callback0(| | => e.n)`) points at a caught error.
+
+		That is a borrowed capture of the error, and any capture of a reference to it (`val p = &e;`): by borrow or by value, the
+		box reads the error through it.  Other values that a boxed lambda points at are not tracked here.
+		"""
+		if not isinstance(expr, H.HCall) or self.binding_types is None:
+			return []
+		found: List[Tuple[C.HCapture, Place, Span]] = []
+		is_error = roots_captured_whole(self.binding_types, self.type_table)
+		for lam in [*expr.args, *(kw.value for kw in expr.kwargs)]:
+			if not isinstance(lam, H.HLambda) or not getattr(lam, "capture_as_move", False):
+				continue
+			for cap in lam.captures:
+				if not is_error(cap.key.root_local) or (cap.kind is not C.HCaptureKind.REF and not self._is_ref_binding_id(int(cap.key.root_local))):
+					continue
+				place = self._place_from_capture_key(cap.key)
+				if place is not None:
+					found.append((cap, place, cap.span if cap.span.line is not None else self._best_effort_expr_span(lam)))
+		return found
+
+	def _boxed_error_loans(self, state: _FlowState, expr: H.HExpr) -> Set[Loan]:
+		"""The loans that the box made by `expr` needs up to its last use: on what it borrows, and on the errors behind that.
+
+		Without them the error could be moved, or sent on by `rethrow`, while the box holds its address.  With `val p = &e;` the
+		box may be used after the last use of `p` itself, so it takes over the loan of `p` on `e`.
+		"""
+		loans: Set[Loan] = set()
+		for cap, place, span in self._boxed_error_captures(expr):
+			if cap.kind is C.HCaptureKind.REF:
+				loans.add(Loan(place=place, kind=LoanKind.SHARED, origin_span=span))
+			loans |= self._loans_through_ref(state, place, is_mut=False)
+		return loans
+
+	def _boxes_only_error_borrows(self, expr: H.HExpr, lam: H.HLambda) -> bool:
+		"""True if `expr` boxes `lam` with any number of parameters, and all that `lam` borrows are caught errors.
+
+		Such a box is transparent, like those of `_CALLBACK_WRAPPER_NAMES`: `_boxed_error_loans` guards what it borrows, and
+		`validate_lambdas_non_retaining` (for an explicit `&e`, `_check_boxed_error_escape`) where it goes.  A wrapper of three or
+		more parameters whose lambda borrows anything else is still an escape, because no loan guards that.
+		"""
+		return bool(self._boxed_error_captures(expr)) and not self._has_ref_valued_move_or_copy_capture(lam) and all(
+			cap.kind not in (C.HCaptureKind.REF, C.HCaptureKind.REF_MUT) or roots_captured_whole(self.binding_types, self.type_table)(cap.key.root_local) for cap in lam.captures
+		)
+
+	def _check_boxed_error_escape(self, state: _FlowState, arg: H.HExpr, sig: Optional[FnSignature], fn_id: Optional[FunctionId], param_index: Optional[int], call_span: Span) -> None:
+		"""Check a call argument that boxes a lambda with `captures(&e)`: the parameter may not keep the box (spec §22.2.3).
+
+		The compiler makes such a box for a lambda passed to a callback parameter, with any number of parameters and also for a
+		method.  Implicit captures are checked by `validate_lambdas_non_retaining`, which leaves explicit borrows to this pass.
+		"""
+		if not self._boxed_error_captures(arg):
+			return
+		lam = next(a for a in arg.args if isinstance(a, H.HLambda))
+		if lam.explicit_captures is None:
+			return
+		span = getattr(lam, "loc", call_span)
+		if sig is None:
+			self._report_lambda_escape_if_borrowed(lam, span=span)
+			return
+		required = self._effective_escape_level(fn_id, sig, param_index) if param_index is not None else EscapeLevel.THREAD
+		from_unannotated = self._is_unannotated_param(fn_id, sig, param_index) if param_index is not None else True
+		self._check_lambda_escape_level(lam, state, required, span, from_unannotated=from_unannotated)
+
 	def _captured_loan_binding_ids(self, lam: H.HLambda) -> set:
 		"""Return the set of ref_binding_ids for REF/REF_MUT captures in lam."""
 		self._check_lambda_captures(lam)
@@ -828,7 +897,8 @@ class BorrowChecker:
 		if not lam.captures:
 			resolver = self._is_copy_projected_field if self.binding_types is not None else None
 			match_consumes = match_consumes_capture(self.binding_types, self.type_table) if self.binding_types is not None else None
-			result = discover_captures(lam, is_copy_projected_field=resolver, match_consumes=match_consumes)
+			captured_whole = roots_captured_whole(self.binding_types, self.type_table) if self.binding_types is not None else None
+			result = discover_captures(lam, is_copy_projected_field=resolver, match_consumes=match_consumes, captured_whole=captured_whole)
 			lam.captures = result.captures
 			for d in result.diagnostics:
 				self.diagnostics.append(d)
@@ -1523,6 +1593,8 @@ class BorrowChecker:
 			parts = [*expr.args, *(kw.value for kw in expr.kwargs)]
 		if parts:
 			return {ln for part in parts for ln in self._carried_loans(state, part)}
+		if self._boxed_error_captures(expr):
+			return self._boxed_error_loans(state, expr)
 		if isinstance(expr, H.HCall) and expr.origin == "for_iter":
 			return {replace(ln, inside=True, by_iterator=True) for ln in self._iterated_loans(state, expr.args[0])}
 		if isinstance(expr, H.HCall) and expr.origin == "for_next":
@@ -2417,6 +2489,9 @@ class BorrowChecker:
 				return
 
 			pre_loans = set(state.loans)
+			for cap, place, cap_span in self._boxed_error_captures(expr):
+				if cap.kind is C.HCaptureKind.REF:
+					self._borrow_place(state, place, LoanKind.SHARED, temporary=True, span=cap_span)
 			resolution = self.call_resolutions.get(expr.node_id) if self.call_resolutions is not None else None
 			call_info = self._call_info_for_expr(expr)
 			callee_is_value = True
@@ -2454,7 +2529,7 @@ class BorrowChecker:
 				param_types = self._param_types_for_call(expr)
 			for idx, arg in enumerate(expr.args):
 				pty = param_types[idx] if param_types and idx < len(param_types) else None
-				if isinstance(arg, H.HLambda) and not _is_callback_wrapper_call(expr):
+				if isinstance(arg, H.HLambda) and not _is_callback_wrapper_call(expr) and not self._boxes_only_error_borrows(expr, arg):
 					# Skip all escape checks when the current call is a callback
 					# wrapper (callback0/1/2 etc.).  Escape is enforced at the
 					# outer THREAD/STATIC-annotated call site via the transparent-
@@ -2477,6 +2552,8 @@ class BorrowChecker:
 						required = self._effective_escape_level(_call_fn_id, sig, pi) if pi is not None else EscapeLevel.THREAD
 						from_unannotated = self._is_unannotated_param(_call_fn_id, sig, pi) if pi is not None else True
 						self._check_lambda_escape_level(inner_lam, state, required, getattr(inner_lam, "loc", getattr(expr, "loc", Span())), from_unannotated=from_unannotated)
+				else:
+					self._check_boxed_error_escape(state, arg, sig, _call_fn_id, self._param_index_for_call(sig, arg_index=idx) if sig is not None else None, getattr(expr, "loc", Span()))
 				self._visit_call_arg_with_param(
 					state,
 					arg_expr=arg,
@@ -2605,6 +2682,11 @@ class BorrowChecker:
 						self._check_lambda_escape_level(arg, state, required, getattr(arg, "loc", getattr(expr, "loc", Span())), from_unannotated=from_unannotated)
 					else:
 						self._report_lambda_escape_if_borrowed(arg, span=getattr(arg, "loc", getattr(expr, "loc", Span())))
+				else:
+					# The method that was resolved, whose parameters `validate_lambdas_non_retaining` judges too.
+					method_id = resolution.decl.fn_id if isinstance(resolution, MethodResolution) else None
+					method_sig = self.signatures_by_id.get(method_id) if self.signatures_by_id and method_id is not None else None
+					self._check_boxed_error_escape(state, arg, method_sig, method_id, self._param_index_for_call(method_sig, arg_index=idx) if method_sig is not None else None, getattr(expr, "loc", Span()))
 				self._visit_call_arg_with_param(
 					state,
 					arg_expr=arg,
@@ -2642,6 +2724,7 @@ class BorrowChecker:
 		if isinstance(expr, H.HInvoke):
 			pre_loans = set(state.loans)
 			sig = self._resolve_sig_for_call(expr)
+			_call_fn_id = None  # the callee is a function value
 			self._visit_expr(state, expr.callee, consume=False, escapes=False)
 			call_info = self._call_info_for_expr(expr)
 			param_types = list(call_info.sig.param_types) if call_info is not None else None
@@ -2655,6 +2738,8 @@ class BorrowChecker:
 						self._check_lambda_escape_level(arg, state, required, getattr(arg, "loc", getattr(expr, "loc", Span())), from_unannotated=from_unannotated)
 					else:
 						self._report_lambda_escape_if_borrowed(arg, span=getattr(arg, "loc", getattr(expr, "loc", Span())))
+				else:
+					self._check_boxed_error_escape(state, arg, sig, _call_fn_id, self._param_index_for_call(sig, arg_index=idx) if sig is not None else None, getattr(expr, "loc", Span()))
 				self._visit_call_arg_with_param(
 					state,
 					arg_expr=arg,
@@ -3048,6 +3133,9 @@ class BorrowChecker:
 					shadow_block = H.HBlock(statements=list(block.statements))
 					bids = self._binding_ids_for_name_in_block(shadow_block, catch_binder)
 				self._mark_binder_valid(state, catch_binder, bids)
+			caught = self._caught_errors_by_block.get(block.id)
+			if caught is not None:
+				self._set_state(state, caught, PlaceState.VALID)
 			self._add_throw_exits(block, state)
 			for stmt_i, stmt in enumerate(block.statements):
 				stmt_loc = getattr(stmt, "loc", None)
@@ -3174,7 +3262,12 @@ class BorrowChecker:
 					self._eval_temporary(state, stmt.cond)
 					if stmt.msg is not None:
 						self._eval_temporary(state, stmt.msg)
-				# The rest evaluates nothing (a local constant, a rethrow) or ends the block (`_build_cfg`).
+				elif isinstance(stmt, H.HRethrow):
+					# The caught error goes back to the unwinder (spec §14.5.2): a move out of the arm.
+					caught = self._rethrown_errors.get(id(stmt))
+					if caught is not None:
+						self._force_move_place_use(state, caught)
+				# The rest evaluates nothing (a local constant) or ends the block (`_build_cfg`).
 				self._drop_dead_ref_bound_loans(state)
 				self._add_throw_exits(block, state)
 
@@ -3230,7 +3323,11 @@ class BorrowChecker:
 		"""Run move tracking on a HIR block by building a CFG and flowing states."""
 		self.diagnostics.clear()
 		self._catch_binders_by_block = {}
+		self._caught_errors_by_block = {}
+		self._collect_caught_errors(block)
 		self._synthetic_ref_binding_ids.clear()
+		# A callback that borrows a caught error holds that borrow as a reference does, up to its last use.
+		self._synthetic_ref_binding_ids.update(int(stmt.binding_id) for stmt in iter_hir_walk(block) if isinstance(stmt, H.HLet) and stmt.binding_id is not None and self._boxed_error_captures(stmt.value))
 		self._result_loans.clear()
 		self._capture_diagnostics.clear()
 		self._next_block_id = 0
@@ -3318,6 +3415,33 @@ class BorrowChecker:
 			result.place_states[place] = merge_place_state(state_a, state_b)
 		return result
 
+	def _collect_caught_errors(self, body: H.HBlock) -> None:
+		"""Give the error of each `catch` arm its place, and find the one that each `rethrow` sends on: the innermost arm's.
+
+		An arm without a binder has an owner too; its place has an id that no binding has.
+		"""
+		self._caught_error_places = {}
+		self._rethrown_errors = {}
+		stack: List[Tuple[object, Optional[Place]]] = [(body, None)]
+		while stack:
+			node, caught = stack.pop()
+			if isinstance(node, H.HRethrow) and caught is not None:
+				self._rethrown_errors[id(node)] = caught
+			elif isinstance(node, (H.HCatchArm, H.HTryExprArm)):
+				if node.binder is None:
+					caught = Place(PlaceBase(PlaceKind.LOCAL, -1 - len(self._caught_error_places), "the caught error"))
+				elif node.binder_id is not None:
+					caught = Place(PlaceBase(PlaceKind.LOCAL, int(node.binder_id), node.binder))
+				else:
+					caught = None
+				if caught is not None:
+					self._caught_error_places[id(node)] = caught
+			# A lambda body is checked on its own.
+			if isinstance(node, list):
+				stack.extend((child, caught) for child in node)
+			elif node is not None and not isinstance(node, H.HLambda) and default_should_descend(node):
+				stack.extend((getattr(node, f.name), caught) for f in fields(node))
+
 	def _build_cfg(self, block: H.HBlock, *, exits: List[str], nested: bool) -> Tuple[Dict[int, BasicBlock], int, List[Set[int]], Dict[str, int]]:
 		"""
 		Lower a structured HIR block into a rudimentary CFG.
@@ -3386,6 +3510,9 @@ class BorrowChecker:
 						if arm.binder is not None:
 							self._catch_binders_by_block[entry] = (
 								arm.binder, getattr(arm, "binder_id", None))
+						caught = self._caught_error_places.get(id(arm))
+						if caught is not None:
+							self._caught_errors_by_block[entry] = caught
 					# What a catch-all arm catches does not reach the handlers around the `try`.
 					catches_all = any(arm.event_fqn is None for arm in stmt.catches)
 					body_entry, body_ids = build(stmt.body.statements, cont_entry, brk, cnt, tuple(catch_entries) if catches_all else (*catch_entries, *handlers), [])
@@ -3395,6 +3522,7 @@ class BorrowChecker:
 					bb.statements.append(stmt)
 					bb.terminator = Terminator(kind="return" if isinstance(stmt, H.HReturn) else "throw", targets=[], value=stmt.value)
 				elif isinstance(stmt, H.HRethrow):
+					bb.statements.append(stmt)
 					bb.terminator = Terminator(kind="throw", targets=[])
 				elif isinstance(stmt, (H.HBreak, H.HContinue)):
 					target = brk if isinstance(stmt, H.HBreak) else cnt

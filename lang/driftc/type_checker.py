@@ -28,7 +28,7 @@ from lang.driftc import debug as drift_debug
 from lang.driftc.stage1.call_info import CallInfo, CallSig, CallTarget, CallTargetKind, IntrinsicKind
 from lang.driftc.stage1 import hir_flow
 from lang.driftc.stage1.node_ids import assign_node_ids, assign_missing_callsite_ids, default_should_descend, iter_hir_walk
-from lang.driftc.stage1.capture_discovery import discover_captures, match_consumes_capture
+from lang.driftc.stage1.capture_discovery import discover_captures, match_consumes_capture, roots_captured_whole
 from lang.driftc.stage1.closures import HCaptureKind as _HCaptureKind
 
 
@@ -751,6 +751,10 @@ class TypedFn:
 	# Hidden-function binding ids whose reference came from an explicit
 	# borrow, including those reborrowed by an intervening implicit lambda.
 	explicit_borrow_kinds: Dict[int, str] = field(default_factory=dict)
+	# Binding id of a catch binder -> the declared error its arm catches.  A
+	# lambda that captures the binder reads the same fields of it, so the
+	# check of its body as a function starts from the entries of its captures.
+	typed_catch_binders: Dict[int, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -2518,6 +2522,7 @@ class TypeChecker:
 		visibility_provenance: Mapping[ModuleId, tuple[str, ...]] | None = None,
 		visibility_imports: set[str] | None = None,
 		preseed_explicit_capture_kinds: Mapping[int, str] | None = None,
+		preseed_typed_catch_binders: Mapping[int, str] | None = None,
 	) -> TypeCheckResult:
 		# Best-effort current module id in canonical string form.
 		#
@@ -2532,8 +2537,9 @@ class TypeChecker:
 		# unrelated binding in the next, falsely tagging it as catch-provenance
 		# (which previously cascaded false constructor mismatches into stdlib).
 		# Reset at entry so `self._typed_catch_binders` only ever holds the
-		# current function's binders.
-		self._typed_catch_binders = {}
+		# current function's binders, and those the lambda whose body this is
+		# captured from a `catch` arm around it.
+		self._typed_catch_binders = dict(preseed_typed_catch_binders or {})
 		sig = signatures_by_id.get(fn_id) if signatures_by_id is not None else None
 		if isinstance(signatures_by_id, ChainMap):
 			derived_sig = signatures_by_id.maps[0].get(fn_id)
@@ -2901,7 +2907,7 @@ class TypeChecker:
 			"""
 			caps = list(getattr(lam, "captures", []) or [])
 			if not caps and lam.explicit_captures is None:
-				res = discover_captures(lam, match_consumes=match_consumes_capture(binding_types, self.type_table))
+				res = discover_captures(lam, match_consumes=match_consumes_capture(binding_types, self.type_table), captured_whole=roots_captured_whole(binding_types, self.type_table))
 				diagnostics.extend(res.diagnostics)
 				caps = res.captures
 				lam.captures = res.captures
@@ -8048,13 +8054,12 @@ class TypeChecker:
 				scope_env.append({})
 				scope_bindings.append({})
 				if expr.explicit_captures is None:
+					# The innermost binding of a name is the one the lambda captures.
 					for outer_scope in scope_env[:-1]:
-						for name, ty in outer_scope.items():
-							scope_env[-1].setdefault(name, ty)
+						scope_env[-1].update(outer_scope)
 					for outer_scope in scope_bindings[:-1]:
-						for name, bid in outer_scope.items():
-							scope_bindings[-1].setdefault(name, bid)
-					res = discover_captures(expr, match_consumes=match_consumes_capture(binding_types, self.type_table))
+						scope_bindings[-1].update(outer_scope)
+					res = discover_captures(expr, match_consumes=match_consumes_capture(binding_types, self.type_table), captured_whole=roots_captured_whole(binding_types, self.type_table))
 					if res.captures:
 						outer_by_id: dict[int, str] = {}
 						for outer_scope in scope_bindings[:-1]:
@@ -8126,10 +8131,7 @@ class TypeChecker:
 						elif cap.name is not None:
 							# A capture names the binding that is in scope where
 							# the lambda stands, as a read of the name does
-							# (`HVar` above).  The id stage 1 recorded is older
-							# than the bindings the checker itself brings into
-							# scope: in `catch e { (| | captures(copy e) ...) }`
-							# stage 1 knew no binder and recorded an outer `e`.
+							# (`HVar` above), whatever id the capture carries.
 							# The lambda's own scope (the last one) is skipped:
 							# it holds the lambda's parameters and earlier
 							# captures, not what the capture list can name.
@@ -8605,7 +8607,7 @@ class TypeChecker:
 						)
 						return record_expr(expr, self._unknown)
 					if not captures:
-						res = discover_captures(expr, match_consumes=match_consumes_capture(binding_types, self.type_table))
+						res = discover_captures(expr, match_consumes=match_consumes_capture(binding_types, self.type_table), captured_whole=roots_captured_whole(binding_types, self.type_table))
 						diagnostics.extend(res.diagnostics)
 						captures = res.captures
 						expr.captures = res.captures
@@ -8664,7 +8666,7 @@ class TypeChecker:
 					return record_expr(expr, fn_ty)
 				captures = list(getattr(expr, "captures", []) or [])
 				if not captures and expr.explicit_captures is None:
-					res = discover_captures(expr, match_consumes=match_consumes_capture(binding_types, self.type_table))
+					res = discover_captures(expr, match_consumes=match_consumes_capture(binding_types, self.type_table), captured_whole=roots_captured_whole(binding_types, self.type_table))
 					diagnostics.extend(res.diagnostics)
 					captures = res.captures
 					expr.captures = res.captures
@@ -10891,7 +10893,7 @@ class TypeChecker:
 								],
 							))
 						if arm.binder and not _typed_binder_rejected_expr:
-							bid = self._alloc_local_id()
+							bid = arm.binder_id if arm.binder_id is not None else self._alloc_local_id()
 							locals.append(bid)
 							scope_env[-1][arm.binder] = self._error
 							scope_bindings[-1][arm.binder] = bid
@@ -10899,10 +10901,10 @@ class TypeChecker:
 							binding_names[bid] = arm.binder
 							binding_mutable[bid] = False
 							binding_place_kind[bid] = PlaceKind.LOCAL
-							# Record the binder's binding identity ON THE ARM,
-							# as the statement form does: MIR lowering names
-							# the binder's slot from it.  Without it lowering
-							# had to find the id by scanning the arm for a use
+							# The binder's binding identity is ON THE ARM, as in
+							# the statement form: MIR lowering names the
+							# binder's slot from it.  Without it lowering had to
+							# find the id by scanning the arm for a use
 							# of the name, which found none for an unused
 							# binder and none inside `throw`, so the binder
 							# shared the slot of whatever else had its name.
@@ -13974,7 +13976,7 @@ class TypeChecker:
 							#     fallback to Unknown)
 							# The binder's storage type stays `Error` (no
 							# separate native struct local).
-							bid = self._alloc_local_id()
+							bid = arm.binder_id if arm.binder_id is not None else self._alloc_local_id()
 							locals.append(bid)
 							scope_env[-1][arm.binder] = self._error
 							scope_bindings[-1][arm.binder] = bid
@@ -13982,7 +13984,7 @@ class TypeChecker:
 							binding_names[bid] = arm.binder
 							binding_mutable[bid] = False
 							binding_place_kind[bid] = PlaceKind.LOCAL
-							# Record the binder's binding identity ON THE ARM:
+							# The binder's binding identity is ON THE ARM:
 							# sibling arms may reuse the same source name, and
 							# downstream name-keyed lookups would resolve to the
 							# wrong arm's binding (spanless "uninitialized"
@@ -14495,6 +14497,7 @@ class TypeChecker:
 			binding_mutable=binding_mutable,
 			binding_place_kind=binding_place_kind,
 			copy_type_params=copy_type_params,
+			typed_catch_binders=dict(self._typed_catch_binders),
 			explicit_borrow_kinds={bid: kind for bid, kind in (preseed_explicit_capture_kinds or {}).items() if _capture_kind_is_borrow(kind)},
 			call_resolutions=dict(call_resolutions),
 			# Callsite-indexed tables are detached PARTITIONED by finalized-

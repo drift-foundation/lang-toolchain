@@ -479,9 +479,9 @@ class HTryExprArm:
 	The block must ultimately produce a value (checked later); control-flow
 	statements are not allowed in expression-form catch arms.
 
-	binder_id: the binder's BINDING IDENTITY, as on `HCatchArm`: set by the
-	    type checker when it allocates the arm-scoped binding, and carried
-	    by every pass that rebuilds the arm.  MIR lowering names the
+	binder_id: the binder's BINDING IDENTITY, as on `HCatchArm`: allocated
+	    when the arm is lowered to HIR, before its block, and carried by
+	    every pass that rebuilds the arm.  MIR lowering names the
 	    binder's slot from it, so a binder that the arm never reads, or
 	    that has the name of another binding, still gets its own slot.
 	"""
@@ -650,9 +650,11 @@ class HCatchArm(HStmt):
 
 	event_fqn: canonical FQN of the exception/event to match (None = catch-all)
 	binder: local name to bind the Error to inside the arm (None = no binder)
-	binder_id: the binder's BINDING IDENTITY, set by the type checker
-	    when it allocates the arm-scoped binding, and carried by every
-	    pass that rebuilds the arm.  Downstream passes (borrow checker
+	binder_id: the binder's BINDING IDENTITY, allocated when the arm is
+	    lowered to HIR, before its block (so a lambda in the handler
+	    captures the binder by it), and carried by every pass that
+	    rebuilds the arm.  The type checker allocates one only for an arm
+	    of hand-built HIR that has none.  Downstream passes (borrow checker
 	    catch-entry initialization, the slot name in MIR lowering) must
 	    use THIS, not the source name: sibling arms may reuse the same
 	    source name (`catch A(e) {} catch B(e) {}`), and name-keyed

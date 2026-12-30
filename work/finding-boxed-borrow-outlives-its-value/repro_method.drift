@@ -1,0 +1,7 @@
+module main;
+import std.core as core;
+struct Res { pub s: String }
+struct Host { pub n: Int }
+implement Host { pub fn keep(self: &Host, f: core.Callback0<Int>) nothrow -> core.Callback0<Int> { return move f; } }
+fn make(h: &Host) nothrow -> core.Callback0<Int> { val d = Res(s = "ab" + "c"); return h.keep(| | captures(&d) => d.s.byte_length()); }
+pub fn main() nothrow -> Int { val h = Host(n = 1); val f = make(h); return f.call(); }

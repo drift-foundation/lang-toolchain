@@ -128,7 +128,7 @@ from lang.driftc import stage1 as H
 from lang.driftc.stage1 import assign_callsite_ids, assign_node_ids
 from lang.driftc.stage1 import normalize_hir
 from lang.driftc.stage1 import closures as C
-from lang.driftc.stage1.capture_discovery import discover_captures, match_consumes_capture
+from lang.driftc.stage1.capture_discovery import discover_captures, match_consumes_capture, roots_captured_whole
 from lang.driftc.stage1.closures import sort_captures
 from lang.driftc.stage1.call_info import CallInfo, CallSig, CallTarget, CallTargetKind, IntrinsicKind
 from lang.driftc.call_contract import intrinsic_call_issues
@@ -5304,11 +5304,9 @@ def compile_stubbed_funcs(
 				# so a body normalized from the template itself shares every
 				# read (`HVar`) with the template's body, and this
 				# instantiation's check writes its binding ids into the
-				# template.  That shows where the checker allocates an id per
-				# check: a catch binder.  The template's arm kept its own id,
-				# the shared read got the instantiation's, and the borrow check
-				# of the template found a read of a binding that no arm had
-				# initialized (`use of uninitialized 'e'`).
+				# template.  For a binding whose id the checker allocates per
+				# check, the borrow check of the template then finds a read of
+				# a binding that nothing in the template has initialized.
 				inst_hir = normalize_hir(copy.deepcopy(template_hir))
 				_clear_var_binding_ids(inst_hir)
 				normalized_hirs_by_id[inst_fn_id] = inst_hir
@@ -6738,6 +6736,7 @@ def compile_stubbed_funcs(
 		# inside a stored captureless lambda).  Early error-return values
 		# propagate: a non-None result aborts compile_stubbed_funcs.
 		nonlocal hidden_lambda_index
+		from lang.driftc.stage1.node_ids import iter_hir_walk
 		while hidden_lambda_index < len(hidden_lambda_specs):
 			spec = hidden_lambda_specs[hidden_lambda_index]
 			hidden_lambda_index += 1
@@ -6747,7 +6746,11 @@ def compile_stubbed_funcs(
 			lam = copy.deepcopy(spec.lambda_expr)
 			capture_name_to_id: dict[str, int] = {}
 			if not getattr(lam, "captures", None):
-				discovery = discover_captures(lam, match_consumes=match_consumes_capture(origin_typed.binding_types, shared_type_table) if origin_typed is not None else None)
+				discovery = discover_captures(
+					lam,
+					match_consumes=match_consumes_capture(origin_typed.binding_types, shared_type_table) if origin_typed is not None else None,
+					captured_whole=roots_captured_whole(origin_typed.binding_types, shared_type_table) if origin_typed is not None else None,
+				)
 				lam.captures = discovery.captures
 			if not lam.captures and getattr(lam, "explicit_captures", None):
 				# Capture-mode keywords map 1-to-1 onto HCaptureKind.  No
@@ -6803,6 +6806,9 @@ def compile_stubbed_funcs(
 					bid = getattr(obj, "binding_id", None)
 					if bid is not None:
 						max_existing = max(max_existing, int(bid))
+					# A `catch` arm declares its binder by a bare id as well.
+					if isinstance(obj, (H.HCatchArm, H.HTryExprArm)) and obj.binder_id is not None:
+						max_existing = max(max_existing, int(obj.binder_id))
 					# `HMatchArm.binder_ids` (added in 0.33.4 to give
 					# match-arm binders first-class HIR binding
 					# identity) is a list of bare `int`s.  Walking
@@ -7411,6 +7417,7 @@ def compile_stubbed_funcs(
 			preseed_binding_mutable: dict[int, bool] = {}
 			preseed_binding_place_kind: dict[int, PlaceKind] = {}
 			preseed_explicit_capture_kinds: dict[int, str] = {}
+			preseed_typed_catch_binders: dict[int, str] = {}
 			remapped_capture_map: dict[C.HCaptureKey, int] = {}
 			if origin_typed is not None and lam.explicit_captures:
 				name_to_bid: dict[str, int] = {}
@@ -7486,6 +7493,8 @@ def compile_stubbed_funcs(
 					preseed_binding_names[bid] = cap_name
 					preseed_binding_mutable[bid] = origin_typed.binding_mutable.get(orig_bid, False)
 					preseed_binding_place_kind[bid] = PlaceKind.CAPTURE
+					if orig_bid in origin_typed.typed_catch_binders:
+						preseed_typed_catch_binders[bid] = origin_typed.typed_catch_binders[orig_bid]
 			if preseed_binding_names:
 				unknown_ty = shared_type_table.ensure_unknown()
 				for bid, name in preseed_binding_names.items():
@@ -7552,6 +7561,7 @@ def compile_stubbed_funcs(
 				preseed_scope_env=preseed_scope_env,
 				preseed_scope_bindings=preseed_scope_bindings,
 				preseed_explicit_capture_kinds=preseed_explicit_capture_kinds,
+				preseed_typed_catch_binders=preseed_typed_catch_binders,
 			)
 			if hidden_typed.diagnostics:
 				type_diags.extend(hidden_typed.diagnostics)
@@ -7613,21 +7623,7 @@ def compile_stubbed_funcs(
 			# nested shapes too — exactly where a nested closure can capture
 			# the ENCLOSING lambda's `&T` param and escape with the raw
 			# pointer.
-			def _hir_contains_lambda(node: object) -> bool:
-				for _fname in getattr(node, "__dataclass_fields__", {}) or {}:
-					_val = getattr(node, _fname, None)
-					if isinstance(_val, H.HLambda):
-						return True
-					if isinstance(_val, (H.HExpr, H.HNode)) and _hir_contains_lambda(_val):
-						return True
-					if isinstance(_val, list):
-						for _item in _val:
-							if isinstance(_item, H.HLambda):
-								return True
-							if isinstance(_item, (H.HExpr, H.HNode)) and _hir_contains_lambda(_item):
-								return True
-				return False
-			if _hir_contains_lambda(lambda_body):
+			if any(isinstance(node, H.HLambda) for node in iter_hir_walk(lambda_body)):
 				_nested_lam_res = validate_lambdas_non_retaining(
 					lambda_body,
 					# Prefer the analysis-enriched signatures (computed

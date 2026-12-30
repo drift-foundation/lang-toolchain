@@ -78,7 +78,7 @@ from lang.driftc.core.types_core import (
 )
 from lang.driftc.core.type_resolve_common import resolve_opaque_type
 from lang.driftc.core.generic_type_expr import GenericTypeExpr
-from lang.driftc.stage1.capture_discovery import discover_captures, match_consumes_capture
+from lang.driftc.stage1.capture_discovery import discover_captures, match_consumes_capture, roots_captured_whole
 from lang.driftc.stage1.closures import sort_captures
 from lang.driftc.call_contract import call_contract_issues, repair_named_hcall_callinfo
 from . import mir_nodes as M
@@ -420,16 +420,10 @@ class HIRToMIR:
 		self._try_stack: list["_TryCtx"] = []
 		# Owner slot of the error caught by the innermost catch arm (if any), for `rethrow`; see `_open_catch_arm`.
 		self._current_catch_error: str | None = None
-		# Lazily-materialized typed-catch-binder storage.  Keyed by the
-		# binder's binding_id (globally unique per fn); value is
-		# (storage_local_name, struct_type_id).  Populated on first
-		# field projection via `_get_or_materialize_typed_catch_storage`;
-		# enables `&e.field` (HBorrow path) by giving the field a real
-		# struct local to take the address of.  HField direct-read path
-		# (existing legacy per-access JSON-decode helper) is unchanged
-		# for now; future unification into the storage model is a
-		# follow-up.
-		self._typed_catch_binder_storage: dict[int, tuple[str, "TypeId"]] = {}
+		# Typed catch binder with a borrowed field -> (local, struct type) of its decoded fields, by binding id.  Made where the
+		# binder starts to exist in this function (`_materialize_typed_catch_view`).  A by-value read (`e.field`) decodes on
+		# its own.
+		self._typed_catch_views: dict[int, tuple[str, "TypeId"]] = {}
 		# Optional exception environment: maps exception FQN -> event code.
 		self._exc_env = exc_env
 		# Track best-effort local types (TypeId) to tag typed MIR nodes.
@@ -5619,7 +5613,7 @@ class HIRToMIR:
 				explicit_list.append(C.HCapture(kind=kind, key=C.HCaptureKey(root_local=cap.binding_id, proj=()), span=cap.span))
 			lam.captures = explicit_list
 		elif not lam.captures:
-			discover_captures(lam, match_consumes=match_consumes_capture(self._binding_types, self._type_table))
+			discover_captures(lam, match_consumes=match_consumes_capture(self._binding_types, self._type_table), captured_whole=roots_captured_whole(self._binding_types, self._type_table))
 		if lam.captures and getattr(lam, "explicit_captures", None) is None:
 			# Ensure deterministic capture ordering for env layout and slots.  A `captures(..)` list keeps its order: the items
 			# are evaluated left to right (spec 22.2.2), and the body destroys them in reverse.
@@ -5899,7 +5893,7 @@ class HIRToMIR:
 				explicit_list.append(C.HCapture(kind=kind, key=C.HCaptureKey(root_local=cap.binding_id, proj=()), span=cap.span))
 			lam.captures = explicit_list
 		elif not lam.captures:
-			discover_captures(lam, match_consumes=match_consumes_capture(self._binding_types, self._type_table))
+			discover_captures(lam, match_consumes=match_consumes_capture(self._binding_types, self._type_table), captured_whole=roots_captured_whole(self._binding_types, self._type_table))
 		if lam.captures:
 			lam.captures = sort_captures(lam.captures)
 		# B4: borrowed captures in callback env are allowed — the borrow checker
@@ -6125,6 +6119,8 @@ class HIRToMIR:
 		lower._push_scope(include_params=False)
 		lower._emit_lambda_capture_prologue()
 		lower._scope_stack[-1].extend(lower._param_drop_locals)
+		for use in lower._borrowed_typed_catch_binders(block).values():
+			lower._register_drop_local(*lower._materialize_typed_catch_view(*use))
 		*prefix, last = block.statements
 		for stmt in prefix:
 			lower.lower_stmt(stmt)
@@ -6810,39 +6806,32 @@ class HIRToMIR:
 		self._local_types[result] = field_ty
 		return result
 
-	def _get_or_materialize_typed_catch_storage(
-		self,
-		*,
-		binding_id: int,
-		binder_local: str,
-		event_fqn: str,
-	) -> tuple[str, "TypeId"]:
-		"""Return (storage_local_name, struct_type_id) for a typed
-		catch binder, materializing the storage local lazily on
-		first use.
+	def _borrowed_typed_catch_binders(self, *roots: object) -> "dict[int, tuple[H.HVar, str]]":
+		"""The typed catch binders from outside `roots` with a field borrowed there (`&e.tag`): binding id -> (a use, the error).
 
-		The storage is a parallel struct local of the `pub error`'s
-		Path-A co-registered struct type.  Each declared scalar
-		field is decoded once (via `_typed_params_field_<scalar>`
-		helpers) and stored in the corresponding struct slot at
-		materialization time.  Subsequent field reads / borrows
-		project from the storage rather than re-decoding from the
-		envelope JSON.
-
-		Allocation strategy: lazy on first projection through this
-		helper.  The storage local is registered for normal scope
-		cleanup at materialization time, so its lifetime matches
-		the catch arm scope -- no envelope-owned double-drop (the
-		envelope and the storage own independent +1s of each
-		String field; both drop independently).
-
-		Returns the existing entry if already materialized for this
-		binding_id (binding_ids are globally unique per fn).
+		A nested lambda is a function of its own and makes its own view of what it captures.
 		"""
-		existing = self._typed_catch_binder_storage.get(binding_id)
-		if existing is not None:
-			return existing
+		found: dict[int, tuple[H.HVar, str]] = {}
+		declared: set[int] = set()
+		for root in roots:
+			for node in iter_hir_walk(root, should_descend=lambda obj: default_should_descend(obj) and not isinstance(obj, H.HLambda)):
+				if isinstance(node, (H.HCatchArm, H.HTryExprArm)) and node.binder_id is not None:
+					declared.add(int(node.binder_id))
+				elif isinstance(node, H.HPlaceExpr) and isinstance(node.base, H.HVar) and node.base.binding_id is not None:
+					event_fqn = getattr(node, "typed_proj_event_fqn", None)
+					if event_fqn is not None:
+						found.setdefault(int(node.base.binding_id), (node.base, event_fqn))
+		return {bid: use for bid, use in found.items() if bid not in declared}
 
+	def _materialize_typed_catch_view(self, binder: H.HVar, event_fqn: str) -> "tuple[str, TypeId]":
+		"""Decode the fields of a typed catch binder into a struct local, the place that `&e.field` borrows.
+
+		Called where the binder starts to exist in this function: at the entry of its `catch` arm, or of the body of a lambda
+		that captured it.  So the view is there on every path to a use, also when the first use is in a branch or a loop.  The
+		caller registers it in the scope that ends with the binder.  The view and the error own their `String`s separately.
+
+		Returns (local name, struct type).
+		"""
 		if ":" not in event_fqn:
 			raise AssertionError(
 				f"typed catch binder event_fqn {event_fqn!r} is not in "
@@ -6876,7 +6865,7 @@ class HIRToMIR:
 
 		# Allocate the storage local typed as the struct so AddrOfField
 		# projections downstream see a STRUCT base.
-		storage_local = f"__typed_catch_view_{binder_local}_{self.b.new_temp()}"
+		storage_local = f"__typed_catch_view_{binder.name}_{self.b.new_temp()}"
 		self.b.ensure_local(storage_local)
 		self._local_types[storage_local] = struct_id
 
@@ -6908,10 +6897,12 @@ class HIRToMIR:
 			string_ty: "_typed_params_field_string",
 		}
 
-		# Load envelope from binder local; extract params_json once
-		# for the whole field-decode batch.
+		# Load envelope from the binder's place (its own slot, or the
+		# environment slot of a lambda that captured it); extract
+		# params_json once for the whole field-decode batch.
+		error_addr, error_ty = self._lower_addr_of_place(H.HPlaceExpr(base=binder, projections=[], loc=binder.loc), is_mut=False)
 		envelope_val = self.b.new_temp()
-		self.b.emit(M.LoadLocal(dest=envelope_val, local=binder_local))
+		self.b.emit(M.LoadRef(dest=envelope_val, ptr=error_addr, inner_ty=error_ty))
 		self._local_types[envelope_val] = self._type_table.ensure_error()
 		json_text = self.b.new_temp()
 		self.b.emit(M.ExcGetParamsJson(dest=json_text, error=envelope_val))
@@ -6968,13 +6959,8 @@ class HIRToMIR:
 		self.b.emit(M.ConstructStruct(dest=struct_val, struct_ty=struct_id, args=field_values))
 		self._local_types[struct_val] = struct_id
 		self.b.emit(M.StoreLocal(local=storage_local, value=struct_val))
-		# Register for normal scope cleanup at catch-arm exit.  Fields
-		# are independently owned (Strings carry their own +1 from the
-		# decode helper); dropping storage releases them without
-		# touching envelope-owned copies.
-		self._register_drop_local(storage_local, struct_id)
-
-		self._typed_catch_binder_storage[binding_id] = (storage_local, struct_id)
+		assert binder.binding_id is not None
+		self._typed_catch_views[int(binder.binding_id)] = (storage_local, struct_id)
 		return (storage_local, struct_id)
 
 
@@ -10344,7 +10330,8 @@ class HIRToMIR:
 
 		`error_local` only carries the error from the throw to the dispatch.  It is emptied here, before the owner slot is
 		written, and nothing reads it afterwards.  The owner is the binder's slot, or an invented one (`__try_err_caught*`) if
-		the arm has none.  It is the only entry of its own scope, so every way out of the arm drops it where that way leaves
+		the arm has none.  Its scope holds nothing else, except the view of the fields if the arm borrows a field of a typed
+		binder (`_materialize_typed_catch_view`), so every way out of the arm drops it where that way leaves
 		the scope: fall-through (`_close_catch_arm`), `return`, `break`, `continue`, and an error that leaves the arm.  A
 		throw that an inner `try` of the arm catches does not leave the scope and does not touch the owner.  `rethrow` and
 		`move e` empty the slot first, on their path only.
@@ -10366,6 +10353,13 @@ class HIRToMIR:
 		self.b.emit(M.MoveOut(dest=caught, local=error_local, ty=error_ty))
 		self._local_types[caught] = error_ty
 		self.b.emit(M.StoreLocal(local=owner, value=caught))
+		if arm.binder_id is not None:
+			use = self._borrowed_typed_catch_binders(arm.block, arm.result if isinstance(arm, H.HTryExprArm) else None).get(int(arm.binder_id))
+			if use is not None:
+				view, view_ty = self._materialize_typed_catch_view(*use)
+				if self._needs_runtime_drop(view_ty):
+					self._scope_stack[-1].append(view)
+					self.b.func.owner_slots.add(view)
 		outer_catch_error = self._current_catch_error
 		self._current_catch_error = owner
 		return outer_catch_error
@@ -12921,11 +12915,10 @@ class HIRToMIR:
 					and isinstance(expr.base, H.HVar)
 					and expr.base.binding_id is not None
 				):
-					storage_local, storage_struct_id = self._get_or_materialize_typed_catch_storage(
-						binding_id=int(expr.base.binding_id),
-						binder_local=base_name,
-						event_fqn=expr.typed_proj_event_fqn,
-					)
+					view = self._typed_catch_views.get(int(expr.base.binding_id))
+					if view is None:
+						raise AssertionError(f"borrow of field {proj.name!r} of catch binder {expr.base.name!r} without a view of its fields (compiler bug)")
+					storage_local, storage_struct_id = view
 					storage_info = self._type_table.struct_field(storage_struct_id, proj.name)
 					if storage_info is None:
 						raise AssertionError(

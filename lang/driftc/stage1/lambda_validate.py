@@ -3,8 +3,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from lang.driftc.stage1.capture_discovery import discover_captures, match_consumes_capture, resolve_projected_capture_type
+from lang.driftc.stage1.capture_discovery import discover_captures, match_consumes_capture, resolve_projected_capture_type, roots_captured_whole
 from lang.driftc.stage1 import hir_nodes as H
+from lang.driftc.stage1.node_ids import default_should_descend, iter_hir_walk
 
 
 @dataclass
@@ -73,7 +74,14 @@ def validate_lambdas_non_retaining(
 			ty = resolve_projected_capture_type(key, binding_types, type_table)
 			return ty is not None and bool(type_table.copy_status(ty))
 
-	match_consumes = match_consumes_capture(binding_types, type_table) if binding_types is not None and type_table is not None else None
+	if binding_types is not None and type_table is not None:
+		match_consumes = match_consumes_capture(binding_types, type_table)
+		captured_whole = roots_captured_whole(binding_types, type_table)
+	else:
+		match_consumes = None
+		# Before type checking the caught errors are the binders of the `catch` arms.
+		catch_binders = {n.binder_id for n in iter_hir_walk(node) if isinstance(n, (H.HCatchArm, H.HTryExprArm)) and n.binder_id is not None}
+		captured_whole = catch_binders.__contains__
 
 	def _unsafe_boxed_capture(lam: H.HLambda) -> tuple[str, str] | None:
 		"""If `lam` is a boxed callback whose env would hold a raw pointer
@@ -101,7 +109,7 @@ def validate_lambdas_non_retaining(
 			return None
 		from lang.driftc.core.types_core import ContainsRef as _ContainsRef, TypeKind as _TK
 		from lang.driftc.stage1 import closures as _C
-		caps = lam.captures or discover_captures(lam, is_copy_projected_field=is_copy_projected_field, match_consumes=match_consumes).captures
+		caps = lam.captures or discover_captures(lam, is_copy_projected_field=is_copy_projected_field, match_consumes=match_consumes, captured_whole=captured_whole).captures
 		# EXPLICIT `captures(&x)` / `captures(ref_mut x)` clauses already have
 		# owners with better diagnostics: the wrap resolver rejects them on
 		# plain boxed wraps ("closures with borrowed captures are non-escaping
@@ -267,7 +275,7 @@ def validate_lambdas_non_retaining(
 				# validation pass is the earliest (and in `--test-build-only`
 				# mode the ONLY) point where nested wraps are visible, so the
 				# scan must see wraps at every nesting depth.
-				caps = node.captures or discover_captures(node, is_copy_projected_field=is_copy_projected_field, match_consumes=match_consumes).captures
+				caps = node.captures or discover_captures(node, is_copy_projected_field=is_copy_projected_field, match_consumes=match_consumes, captured_whole=captured_whole).captures
 				for cap in caps or []:
 					binding_uses.setdefault(int(cap.key.root_local), []).append("other")
 				if node.body_expr is not None:
@@ -312,12 +320,10 @@ def validate_lambdas_non_retaining(
 				return
 			for _fname in getattr(node, "__dataclass_fields__", {}) or {}:
 				_val = getattr(node, _fname, None)
-				if isinstance(_val, (H.HExpr, H.HNode)):
-					_scan(_val)
-				elif isinstance(_val, list):
-					for _item in _val:
-						if isinstance(_item, (H.HExpr, H.HNode)):
-							_scan(_item)
+				# Whatever holds an expression or a statement, also what is no `HNode`: an arm of a `try` expression, a keyword argument.
+				for _item in _val if isinstance(_val, list) else [_val]:
+					if default_should_descend(_item):
+						_scan(_item)
 
 		_scan(root)
 		let_wrap_ids = {id(call) for call, _ in let_bound.values()}
@@ -351,7 +357,7 @@ def validate_lambdas_non_retaining(
 	def _walk(n: object) -> None:
 		"""Discover the captures of every lambda below a node, whatever holds it (an f-string hole, a keyword argument)."""
 		if isinstance(n, H.HLambda):
-			res = discover_captures(n, is_copy_projected_field=is_copy_projected_field, match_consumes=match_consumes)
+			res = discover_captures(n, is_copy_projected_field=is_copy_projected_field, match_consumes=match_consumes, captured_whole=captured_whole)
 			diags.extend(res.diagnostics)
 			_walk(n.body_expr)
 			_walk(n.body_block)

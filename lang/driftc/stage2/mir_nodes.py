@@ -1753,7 +1753,7 @@ class MirFunc:
 	# Empty dict means status was not recorded (e.g. synthesized wrappers).
 	param_drop_status: Dict[str, str] = field(default_factory=dict)
 	# Owner slots: locals that hold a value on behalf of the program although no `val` or `var` declares them, recorded by
-	# HIR-to-MIR lowering where it makes them (today: the slot of the error caught by a `catch` arm).  Each is registered in the
+	# HIR-to-MIR lowering where it makes them (today: the slot of the error caught by a `catch` arm, and the view of its fields that a borrow of one needs).  Each is registered in the
 	# scope that ends its life, and only the program's own moves and discards empty it before that.  `drop_flags` and
 	# `cleanup_authoring` decide by membership here and never by the slot's name: a binder may be called `__e`.  A pass that
 	# renames or splits locals must keep this set in step, or the slot loses its drop flag and the check for it.

@@ -1744,6 +1744,64 @@ Every 0.41 package built before this change must be rebuilt with this compiler: 
 belongs to the payload version 0.41 already introduced; this change adds no version
 number of its own.  No runtime boundary changed, so `DRIFT_RT_ABI_VERSION` stays 23.
 
+||||||| /tmp/drift/ttl/4h/06w/b/doc/history.md
+
+### A lambda in a `catch` arm captures the binder of the arm
+
+**LANGUAGE_BUG.**  A free name of a lambda body that is a binding around the lambda is
+captured (§22.2.1).  The binder of a `catch` arm was not:
+
+```drift
+try { throw Odd(n = 6); } catch Odd(e) { return (| | nothrow => { return e.n; })(); } catch { }
+```
+
+- It was rejected: `unknown name 'e'`; in a boxed lambda, with a `captures(...)` list, or
+  inside another lambda `Typed catch field projection is only supported on the immediate
+  catch binder`; for a borrowed field or a stored callback an internal error.
+- **Wrong value, no error.**  With a variable `e` outside the `try`, the lambda
+  read that variable instead of the caught error.
+- **The same without `catch`.**  A lambda without a `captures(...)` list read the
+  *outermost* variable of a name, not the innermost:
+  `val e = f(40); if c { val e = f(6); return (| | nothrow => { return e; })(); }` returned 40.
+
+The binder gets its identity before the arm is lowered, as a `match` binder does, so capture
+discovery finds it, and the body of the lambda knows which declared error it is.  This holds
+for both `try` forms, typed and untyped arms, immediate, boxed and nested lambdas, and
+functions from a package.
+
+A caught error is captured whole, not field by field, because its fields are decoded on each
+read.  A lambda that only reads it borrows it, also a boxed one (`core.callbackN`), so such a
+callback cannot leave the `catch` arm, and the error cannot be moved or sent on by `rethrow`
+before the callback's last call, also when the callback reads it through `val p = &e;`:
+take the error with `captures(move e)` for that.
+A lambda that moves the error (`captures(move e)`, `throw e` in the body) compiles now.
+
+**`rethrow` needs the caught error.**  `val f = move e; rethrow;` compiled and crashed, and so
+did a second `rethrow` after one that an inner `try` caught; a read of `e` after such a
+`rethrow` gave 0.  `rethrow` gives the error back to the unwinder (§14.5.2), so it counts as
+a move of it now: these are `use after move of 'e'`, on every path, also when a lambda took
+the error, and `use after move of 'the caught error'` in an arm without a binder.
+
+**Callbacks in an arm of a `try` expression.**  A callback that borrows a local could be
+stored outside such an arm, or be its value, and was called after the local was gone.  It is
+`E_CALLBACK_BORROWED_CAPTURE` now, as everywhere else.
+
+**Borrowed fields of a caught error.**  `if c { size(e.tag); } size(e.tag)` aborted, with `c`
+true or false: the fields were decoded at the first borrow, inside the branch.  They are
+decoded at the start of the arm, or of the lambda that captured `e`, and live as long as it.
+
+**Migration.**  Check lambdas that use a name declared twice around them: they read the
+inner variable now.  After a `move` of the caught error, or a `rethrow` that is caught inside
+the arm, do not `rethrow` or use it again.  A `captures(...)` list must name the catch binder if the body uses it
+(`value used in closure body is not listed in captures(...)`).  No `.drift` file in the tree
+needed a change.  The package format is unchanged, but a package built by an earlier 0.41.0
+snapshot carries no identity for these binders: rebuild it.  No runtime boundary changed, so
+`DRIFT_RT_ABI_VERSION` stays 23.
+
+Tests: `lang/tests/driver/test_lambda_uses_catch_binder.py` (compiled and run; also the
+rejected uses and functions from a package) and the Valgrind lane over the same program,
+`lang/tests/memcheck/test_lambda_uses_catch_binder.py`.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`
