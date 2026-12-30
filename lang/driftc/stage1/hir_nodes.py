@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from lang.driftc.core.function_id import FunctionRefId
 from lang.driftc.core.span import Span
@@ -387,6 +387,10 @@ class HCall(HExpr):
 	callsite_id: Optional[int] = None
 	origin: str | None = None
 	loc: Span = field(default_factory=Span)
+	# Field names of `args`, in order, once the checker has moved the named
+	# arguments of a constructor from `kwargs` to `args`.  The call can be typed
+	# again (against a parameter, or for an instance of a generic function).
+	ctor_arg_names: Optional[Tuple[str, ...]] = None
 
 
 @dataclass
@@ -850,6 +854,7 @@ class HBinary(HExpr):
 class HArrayLiteral(HExpr):
 	"""Array literal with element expressions."""
 	elements: List[HExpr]
+	loc: Span = field(default_factory=Span)
 
 
 @dataclass
@@ -863,6 +868,7 @@ class HMapEntry(HNode):
 class HMapLiteral(HExpr):
 	"""Map literal with key/value entries."""
 	entries: List[HMapEntry]
+	loc: Span = field(default_factory=Span)
 
 
 # Statements

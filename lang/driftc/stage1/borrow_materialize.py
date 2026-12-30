@@ -312,6 +312,7 @@ class BorrowMaterializeRewriter:
 				callsite_id=getattr(expr, "callsite_id", None),
 				origin=getattr(expr, "origin", None),
 				loc=getattr(expr, "loc", Span()),
+				ctor_arg_names=expr.ctor_arg_names,
 			)
 		if isinstance(expr, getattr(H, "HInvoke", ())):
 			pfx_callee, callee = self._rewrite_expr(expr.callee)
@@ -430,7 +431,7 @@ class BorrowMaterializeRewriter:
 				epfx, ev = self._rewrite_expr(e)
 				pfx.extend(epfx)
 				new_elems.append(ev)
-			return pfx, H.HArrayLiteral(elements=new_elems)
+			return pfx, H.HArrayLiteral(elements=new_elems, loc=expr.loc)
 		if hasattr(H, "HMapLiteral") and isinstance(expr, getattr(H, "HMapLiteral")):
 			pfx: List[H.HStmt] = []
 			new_entries: List[H.HMapEntry] = []
@@ -440,7 +441,7 @@ class BorrowMaterializeRewriter:
 				pfx.extend(kpfx)
 				pfx.extend(vpfx)
 				new_entries.append(H.HMapEntry(key=kv, value=vv))
-			return pfx, H.HMapLiteral(entries=new_entries)
+			return pfx, H.HMapLiteral(entries=new_entries, loc=expr.loc)
 		if isinstance(expr, H.HFString):
 			pfx: List[H.HStmt] = []
 			new_holes: List[H.HFStringHole] = []

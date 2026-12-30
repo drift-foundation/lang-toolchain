@@ -935,7 +935,7 @@ class AstToHIR:
 
 	def _visit_expr_ArrayLiteral(self, expr: ast.ArrayLiteral) -> H.HExpr:
 		"""Lower array literal by lowering each element expression."""
-		return H.HArrayLiteral(elements=[self.lower_expr(e) for e in expr.elements])
+		return H.HArrayLiteral(elements=[self.lower_expr(e) for e in expr.elements], loc=self._as_span(getattr(expr, "loc", None)))
 
 	def _visit_expr_MapLiteral(self, expr: ast.MapLiteral) -> H.HExpr:
 		"""Lower map literal by lowering each entry key/value expression."""
@@ -943,7 +943,8 @@ class AstToHIR:
 			entries=[
 				H.HMapEntry(key=self.lower_expr(entry.key), value=self.lower_expr(entry.value))
 				for entry in expr.entries
-			]
+			],
+			loc=self._as_span(getattr(expr, "loc", None)),
 		)
 
 	def _visit_expr_Lambda(self, expr: ast.Lambda) -> H.HExpr:
@@ -1283,7 +1284,7 @@ class AstToHIR:
 					loc=e.loc,
 				)
 			if isinstance(e, H.HArrayLiteral):
-				return H.HArrayLiteral(elements=[_rename_expr(a, mapping) for a in e.elements])
+				return H.HArrayLiteral(elements=[_rename_expr(a, mapping) for a in e.elements], loc=e.loc)
 			if hasattr(H, "HMapLiteral") and isinstance(e, getattr(H, "HMapLiteral")):
 				return H.HMapLiteral(
 					entries=[
@@ -1292,7 +1293,8 @@ class AstToHIR:
 							value=_rename_expr(entry.value, mapping),
 						)
 						for entry in e.entries
-					]
+					],
+					loc=e.loc,
 				)
 			if isinstance(e, H.HExceptionInit):
 				return H.HExceptionInit(

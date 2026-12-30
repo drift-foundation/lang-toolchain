@@ -185,6 +185,7 @@ class PlaceCanonicalizeRewriter:
 				callsite_id=getattr(expr, "callsite_id", None),
 				origin=getattr(expr, "origin", None),
 				loc=getattr(expr, "loc", Span()),
+				ctor_arg_names=expr.ctor_arg_names,
 			)
 		if isinstance(expr, getattr(H, "HInvoke", ())):
 			_, callee = self._rewrite_expr(expr.callee)
@@ -246,14 +247,14 @@ class PlaceCanonicalizeRewriter:
 			for e in expr.elements:
 				_, ev = self._rewrite_expr(e)
 				new_elems.append(ev)
-			return [], H.HArrayLiteral(elements=new_elems)
+			return [], H.HArrayLiteral(elements=new_elems, loc=expr.loc)
 		if hasattr(H, "HMapLiteral") and isinstance(expr, getattr(H, "HMapLiteral")):
 			new_entries: List[H.HMapEntry] = []
 			for entry in expr.entries:
 				_, key = self._rewrite_expr(entry.key)
 				_, value = self._rewrite_expr(entry.value)
 				new_entries.append(H.HMapEntry(key=key, value=value))
-			return [], H.HMapLiteral(entries=new_entries)
+			return [], H.HMapLiteral(entries=new_entries, loc=expr.loc)
 		if isinstance(expr, H.HFString):
 			new_holes: List[H.HFStringHole] = []
 			for hole in expr.holes:

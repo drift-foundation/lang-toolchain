@@ -969,6 +969,10 @@ class CallResolverContext:
 	# Expression-level cause query (node cause OR caused-binding HVar read);
 	# used by receiver-position suppression in `resolve_method_call`.
 	expr_unknown_is_caused: Callable[[object], bool] | None = None
+	# CallInfo recorded for a call node earlier in this check, or None.  A call
+	# is typed again when its parameter type is known; an ordinary function it
+	# already resolved to must not give way to a constructor of the same name.
+	recorded_call_info: Callable[[object], object | None] | None = None
 
 
 def _require_preseed_type_params(ctx: CallResolverContext) -> dict:
@@ -2763,6 +2767,10 @@ def resolve_method_call(ctx: MethodResolverContext, expr: object, *, expected_ty
 				ret_ty = elem_ty
 			else:
 				ret_ty = ctx.void_ty
+			# An argument whose type waits for its parameter (`xs.push([])`) is
+			# typed by the caller against the type recorded here.
+			formal_types = {"push": [elem_ty], "insert": [ctx.int_ty, elem_ty], "set": [ctx.int_ty, elem_ty]}.get(expr.method_name, [])
+			arg_types = [formal_types[i] if i < len(formal_types) and (t is None or _has_unknown(t)) else t for i, t in enumerate(arg_types)]
 			info = _call_info([recv_ty] + arg_types, ret_ty, False, _intrinsic_method_fn_id(expr.method_name))
 			return MethodCallResult(ret_ty, info)
 
@@ -4867,7 +4875,7 @@ def _infer_failure_code(res: "InferResult") -> str | None:
 # cells, and the probed subtree's own attributes.  Shapes that can create
 # bindings or scopes (lambdas, match expressions, blocks, let/statements,
 # try) — or any node kind not explicitly listed here, including future
-# ones — take the legacy silent deferral instead.  This is what makes the
+# ones — are resolved live instead, never speculatively.  This is what makes the
 # owner's table enumeration COMPLETE for probed shapes by construction.
 _DEFER_PROBE_SAFE_NODES = (
 	H.HCall, H.HInvoke, H.HMethodCall, H.HVar, H.HQualifiedMember,
@@ -4894,9 +4902,8 @@ class PendingLambdaBarrier(BaseException):
 
 	Handling contract (probe machinery below): the probe that catches it
 	rolls back; a NESTED probe re-raises so the signal reaches the
-	OUTERMOST active probe, which alone converts it into the ordinary
-	silent expected-type deferral — no diagnostic, no
-	`_defer_probe_hard_error` marker, no `rollbacks_exception` increment.
+	OUTERMOST active probe, which alone resolves the call live, with no
+	transaction open — no `rollbacks_exception` increment.
 	Derives from BaseException deliberately so broad `except Exception`
 	guards in typing code cannot swallow it.
 	"""
@@ -4905,9 +4912,9 @@ class PendingLambdaBarrier(BaseException):
 # Probe frequency / outcome counters (perf + behavior measurement; read by
 # tools and the corpus timing harness — cheap unconditional increments).
 # Barrier counters are split so corpus deltas stay interpretable:
-#   deferrals_pending_barrier — OUTERMOST probes that converted the
-#     pending-lambda barrier into the ordinary silent deferral (one per
-#     affected candidate; the retry with expected context follows);
+#   deferrals_pending_barrier — OUTERMOST probes ended by the
+#     pending-lambda barrier (one per affected candidate; the live
+#     resolution follows);
 #   pending_barrier_nested — inner-probe plumbing re-raises only (never a
 #     user-visible outcome by itself).
 _DEFER_PROBE_STATS = {
@@ -4928,8 +4935,8 @@ def _consume_pending_barrier(txn: object) -> bool:
 	path delegates here so the branch is directly testable).
 
 	Rolls the transaction back and returns True when the caller is the
-	OUTERMOST probe and must convert the barrier into the ordinary silent
-	expected-type deferral (counted `deferrals_pending_barrier`), or
+	OUTERMOST probe and must resolve the call live, outside any
+	transaction (counted `deferrals_pending_barrier`), or
 	False when the caller must RE-RAISE: either a NESTED probe (counted
 	`pending_barrier_nested`) or — FAIL CLOSED — a transaction object
 	that does not implement `rollback_report_outer()`, in which case the
@@ -4974,6 +4981,11 @@ def resolve_call_expr(
 	record_call_info: Callable[[object, list[TypeId], TypeId, bool, CallTarget], None],
 	record_invoke_call_info: Callable[[object, list[TypeId], TypeId, bool], None],
 ) -> TypeId:
+	_arg_names = getattr(expr, "ctor_arg_names", None)
+	if _arg_names and not expr.kwargs and len(_arg_names) == len(expr.args):
+		# A constructor typed before (`_set_ctor_args`): resolve the names again.
+		expr.kwargs = [H.HKwArg(name=_name, value=_value, loc=_best_effort_span(_value)) for _name, _value in zip(_arg_names, expr.args)]
+		expr.args = []
 	diagnostics = ctx.diagnostics
 	_tc_diag = ctx.tc_diag
 	type_expr = ctx.type_expr
@@ -5099,7 +5111,9 @@ def resolve_call_expr(
 			f"module_ids_by_name_has={('std.err' in module_ids_by_name)}"
 		)
 
-	def _propagate_arg_expected_types(intent: CallIntent, arg_types: list[TypeId | None]) -> None:
+	def _propagate_arg_expected_types(intent: CallIntent, arg_types: list[TypeId | None], *, keep_unknown: bool = False) -> None:
+		# An argument that is still untyped counts as having the expected type,
+		# unless `keep_unknown` asks to see it.
 		if not getattr(expr, "args", None):
 			return
 		expected_args = list(intent.arg_expected_types or [])
@@ -5122,7 +5136,7 @@ def resolve_call_expr(
 			if idx < len(arg_types):
 				arg_types[idx] = _type_user_arg(type_expr, arg, exp_ty)
 				arg.force_inferred_type = exp_ty
-				if arg_types[idx] is None or arg_types[idx] == ctx.unknown_ty:
+				if not keep_unknown and (arg_types[idx] is None or arg_types[idx] == ctx.unknown_ty):
 					arg_types[idx] = exp_ty
 			else:
 				ty = _type_user_arg(type_expr, arg, exp_ty)
@@ -6247,16 +6261,179 @@ def resolve_call_expr(
 	# branch at this position was UNREACHABLE and was deleted (P1.3); pinned
 	# by lang/tests/type_checker/test_lambda_callinfo_inference_boundary.py.
 
+	def _set_ctor_args(ctor_res: object) -> None:
+		"""Put the arguments of a resolved constructor in evaluation order.  The
+		names of named arguments are kept: the call may be typed again, against a
+		parameter, and has to find the same fields then."""
+		if expr.kwargs:
+			expr.ctor_arg_names = tuple(kw.name for kw in expr.kwargs)
+		expr.args = list(ctor_res.ctor_args)
+		expr.kwargs = []
+		expr.ctor_arg_field_indices = list(ctor_res.ctor_arg_field_indices)
+
+	def _retype_payloads(ctor_name: str, inst_params: list[TypeId], arg_types: list[TypeId | None], diag_base: int) -> bool:
+		"""Last typing of the arguments of a variant constructor, against their
+		fields; False when one still has no type.  Such a value (a capturing
+		lambda, a conditional expression with a lambda in one branch) has no
+		lowering, so it must not get past here unreported."""
+		intent.arg_expected_types = [inst_params[_i] for _i in expr.ctor_arg_field_indices]
+		_propagate_arg_expected_types(intent, arg_types, keep_unknown=True)
+		_sig = ctx.signatures_by_id.get(ctx.current_fn_id) if ctx.signatures_by_id is not None else None
+		if _sig is not None and not getattr(_sig, "is_instantiation", False) and (getattr(_sig, "type_params", None) or getattr(_sig, "impl_type_params", None)):
+			return True  # a generic body is checked again for each instance
+		for _arg, _arg_ty, _field_ty in zip(expr.args, arg_types, intent.arg_expected_types):
+			if _arg_ty is not None and _arg_ty != ctx.unknown_ty:
+				continue
+			if _field_ty == ctx.unknown_ty or ctx.type_table.has_typevar(_field_ty):
+				continue
+			_caused = ctx.expr_unknown_is_caused is not None and ctx.expr_unknown_is_caused(_arg)
+			if not _caused and not any(getattr(_d, "severity", "error") == "error" for _d in diagnostics[diag_base:]):
+				_have, _notes = "a value whose type cannot be determined", []
+				if isinstance(_arg, H.HLambda):
+					_have, _notes = "capturing lambda", ["a callback payload is written core.callbackN(|...| => ...)"]
+				elif isinstance(_arg, H.HTernary):
+					_have, _notes = "conditional expression without a common type", ["both branches must have the type of the payload"]
+				diagnostics.append(_tc_diag(message=f"variant '{ctor_name}' payload type mismatch (have {_have}, expected {ctx.type_table.get(_field_ty).name})", severity="error", span=_best_effort_span(_arg, expr), code="E_VARIANT_CTOR_ARG_TYPE", notes=_notes))
+			return False
+		return True
+
+	def _accept_variant_payloads(ctor_name: str, inst_params: list[TypeId], arg_types: list[TypeId | None]) -> bool:
+		"""Check the arguments of a resolved variant constructor, qualified or
+		not, against the instantiated fields; False when one was rejected."""
+		# `&T → T` coercion at ctor positional / kwarg slots
+		# (mirrors the 0.31.75 let-init / return / binop paths
+		# and the 0.31.68 call-arg path).  Without this, a
+		# `Node::Tagged(s)` where `s: &String` and the payload
+		# field is `String` was silently miscompiled: HIR→MIR
+		# lowered the ref as a raw `load %DriftString, ptr %s`
+		# with no `drift_string_retain`, the variant payload
+		# aliased the caller's String buffer, and each subsequent
+		# scope-exit release decremented the same refcount →
+		# heap corruption (`malloc(): unaligned tcache chunk`).
+		# The CallTarget metadata at this site carries
+		# `ctor_arg_field_indices`, so each positional arg maps
+		# unambiguously to its field type in `inst_params`.
+		for _idx, _arg in enumerate(expr.args):
+			if _idx >= len(expr.ctor_arg_field_indices):
+				break
+			_field_idx = expr.ctor_arg_field_indices[_idx]
+			if _field_idx < 0 or _field_idx >= len(inst_params):
+				continue
+			_field_ty = inst_params[_field_idx]
+			_arg_ty = arg_types[_idx] if _idx < len(arg_types) else None
+			if ctx.ref_to_value_coerce_applies(_arg_ty, _field_ty):
+				_rewritten = ctx.rewrite_ref_to_value(_arg, _field_ty)
+				if _rewritten is not None:
+					expr.args[_idx] = _rewritten
+					if _idx < len(arg_types):
+						arg_types[_idx] = _field_ty
+		# Strict post-instantiation validation of every variant payload
+		# against its INSTANTIATED field type.  `resolve_variant_ctor`
+		# only checks arity/field-shape and accepts whatever
+		# `instantiate_sig` unified; the `&T → T` rewrite above is the
+		# sole coercion applied here.  So any argument whose (rewritten)
+		# type is not the field type — but which the inferencer accepted
+		# loosely — must be rejected now, before `record_call_info`,
+		# rather than miscompiled downstream.  The motivating defect: a
+		# typed-catch binder `e` has canonical type `Error` (a read-only
+		# projection view over the in-flight error), but
+		# `Result<T,E>::Err(e)` expects the native struct `E`; the checker
+		# accepted the `Error → E` mismatch and LLVM's ConstructVariant
+		# pointer autoload masked it into a double `drift_string_release`
+		# (SIGSEGV on unwind).  Uses the SAME canonical equivalence helper
+		# as the struct constructor's per-field gate, without duplicating
+		# its callback-wrap / interface-boxing fallbacks (neither is
+		# reachable-and-recorded for variant payloads in v1): a concrete
+		# value requiring interface boxing is rejected until variant
+		# interface coercion is implemented with recorded HIR metadata,
+		# while an exact interface-typed value still matches by type and is
+		# accepted.
+		_tcb_ids = ctx.typed_catch_binder_ids
+		for _vidx, _varg in enumerate(expr.args):
+			if _vidx >= len(expr.ctor_arg_field_indices):
+				break
+			_vfield_idx = expr.ctor_arg_field_indices[_vidx]
+			if _vfield_idx < 0 or _vfield_idx >= len(inst_params):
+				continue
+			_vfield_ty = inst_params[_vfield_idx]
+			_varg_ty = arg_types[_vidx] if _vidx < len(arg_types) else None
+			if _varg_ty is None:
+				continue
+			if _varg_ty == ctx.unknown_ty or _vfield_ty == ctx.unknown_ty:
+				continue
+			if ctx.type_table.has_typevar(_varg_ty) or ctx.type_table.has_typevar(_vfield_ty):
+				continue
+			if _ctor_same_type(ctx.type_table, _varg_ty, _vfield_ty, current_module_name=current_module_name, default_package=default_package, module_packages=module_packages):
+				continue
+			# Narrow, explicit, unsafe-only raw-pointer -> reference coercion:
+			# a `Ptr<T>` may initialize a `&T` / `&mut T` payload slot ONLY
+			# when the canonical POINTEES are identical AND we are in an unsafe
+			# context (the `mem.ptr_*` intrinsics return raw pointers used to
+			# seed reference fields, e.g. `Optional<&T>::Some(mem.ptr_at_ref(
+			# ...))`).  Recorded as an explicit, audited coercion — NOT a
+			# Ptr/Ref type equivalence; both are `ptr` values so lowering
+			# needs no transform.  This rejects `&T -> &mut T` (have is REF,
+			# not RAW_PTR), `Ptr<A> -> &B` (pointees differ), and unrelated
+			# refs (fall through to the mismatch diagnostic below).
+			_have_def = ctx.type_table.get(_varg_ty)
+			_want_def = ctx.type_table.get(_vfield_ty)
+			if (
+				_have_def.kind is TypeKind.RAW_PTR
+				and _want_def.kind is TypeKind.REF
+				and _have_def.param_types
+				and _want_def.param_types
+				and ctx.unsafe_context
+				and ctx.record_ptr_to_ref_coercion is not None
+				and _ctor_canonical_identity(ctx.type_table, _have_def.param_types[0], _want_def.param_types[0], current_module_name=current_module_name, default_package=default_package, module_packages=module_packages)
+			):
+				ctx.record_ptr_to_ref_coercion(_varg, _vfield_ty)
+				continue
+			# Provenance-specialize ONLY when the argument is a whole-value
+			# use (no field projection) of a CURRENT-function typed-catch
+			# binder whose type is the `Error` projection view: such a
+			# binder can never be the native error struct, so the remedy is
+			# to reconstruct from its fields.  Any other mismatch gets the
+			# ordinary variant-payload diagnostic.
+			_binder_bid = _ctor_whole_binder_binding_id(_varg)
+			_is_catch_binder = (
+				_tcb_ids is not None
+				and _binder_bid is not None
+				and _binder_bid in _tcb_ids
+				and ctx.type_table.get(_varg_ty).kind is TypeKind.ERROR
+			)
+			if _is_catch_binder:
+				_binder_name = _varg.name if isinstance(_varg, H.HVar) else (_varg.subject.base.name if isinstance(_varg, H.HMove) and isinstance(_varg.subject, H.HPlaceExpr) else (_varg.base.name if isinstance(_varg, H.HPlaceExpr) else "e"))
+				diagnostics.append(_tc_diag(
+					message=(
+						f"a typed-catch binder cannot be used as a `{ctx.type_table.get(_vfield_ty).name}` value: "
+						f"the binder is a read-only view over the in-flight error, not the error struct itself "
+						f"— reconstruct it from its fields (e.g. `{ctor_name}(field = {_binder_name}.field)`)"
+					),
+					severity="error",
+					span=getattr(_varg, "loc", Span()),
+					code="E_TYPED_CATCH_BINDER_NOT_VALUE",
+				))
+			else:
+				diagnostics.append(_tc_diag(
+					message=(
+						f"variant '{ctor_name}' payload type mismatch "
+						f"(have {ctx.type_table.get(_varg_ty).name}, expected {ctx.type_table.get(_vfield_ty).name})"
+					),
+					severity="error",
+					span=getattr(_varg, "loc", Span()),
+					code="E_VARIANT_CTOR_ARG_TYPE",
+				))
+			return False
+		return True
+
 	if hasattr(H, "HQualifiedMember") and isinstance(expr.fn, getattr(H, "HQualifiedMember")):
 		qm = expr.fn
 		kw_pairs = getattr(expr, "kwargs", []) or []
 		arg_exprs = list(expr.args)
 		for arg in arg_exprs:
 			if isinstance(arg, (H.HCall, getattr(H, "HInvoke", ()))):
-				if isinstance(arg.fn, H.HQualifiedMember):
-					arg.defer_infer_diag = True
-				else:
-					arg.defer_infer_diag = False
+				# `f()(x)` is an HInvoke, which has a `callee` and no `fn`.
+				arg.defer_infer_diag = isinstance(arg, H.HCall) and isinstance(arg.fn, H.HQualifiedMember)
 			elif isinstance(arg, (H.HMapLiteral, H.HArrayLiteral)):
 				arg.defer_infer_diag = True
 		kw_value_types = [_type_user_arg(type_expr, kw.value) for kw in kw_pairs]
@@ -6286,6 +6463,7 @@ def resolve_call_expr(
 							if drift_debug.enabled("call_resolve") and getattr(qm, "member", None) in ("ReturnBusy", "Closed", "Cancelled", "Failed"):
 								print(f"[call_resolve] qmem {qm.member} csid={getattr(expr, 'callsite_id', None)} ctor_res preset via zero-field fastpath", file=_debug_stderr)
 							ctor_res = VariantCtorResolveResult(base_tid, [], [], [])
+		_payload_diag_base = len(diagnostics)
 		arg_types = [_type_user_arg(type_expr, a) for a in arg_exprs]
 		for idx, arg in enumerate(arg_exprs):
 			if isinstance(arg, H.HLambda):
@@ -6310,132 +6488,9 @@ def resolve_call_expr(
 		if ctor_res is not None:
 			inst_params = list(ctor_res.inst_params)
 			inst_return = ctor_res.inst_return
-			expr.args = list(ctor_res.ctor_args)
-			expr.kwargs = []
-			expr.ctor_arg_field_indices = list(ctor_res.ctor_arg_field_indices)
-			# `&T → T` coercion at ctor positional / kwarg slots
-			# (mirrors the 0.31.75 let-init / return / binop paths
-			# and the 0.31.68 call-arg path).  Without this, a
-			# `Node::Tagged(s)` where `s: &String` and the payload
-			# field is `String` was silently miscompiled: HIR→MIR
-			# lowered the ref as a raw `load %DriftString, ptr %s`
-			# with no `drift_string_retain`, the variant payload
-			# aliased the caller's String buffer, and each subsequent
-			# scope-exit release decremented the same refcount →
-			# heap corruption (`malloc(): unaligned tcache chunk`).
-			# The CallTarget metadata at this site carries
-			# `ctor_arg_field_indices`, so each positional arg maps
-			# unambiguously to its field type in `inst_params`.
-			for _idx, _arg in enumerate(expr.args):
-				if _idx >= len(expr.ctor_arg_field_indices):
-					break
-				_field_idx = expr.ctor_arg_field_indices[_idx]
-				if _field_idx < 0 or _field_idx >= len(inst_params):
-					continue
-				_field_ty = inst_params[_field_idx]
-				_arg_ty = arg_types[_idx] if _idx < len(arg_types) else None
-				if ctx.ref_to_value_coerce_applies(_arg_ty, _field_ty):
-					_rewritten = ctx.rewrite_ref_to_value(_arg, _field_ty)
-					if _rewritten is not None:
-						expr.args[_idx] = _rewritten
-						if _idx < len(arg_types):
-							arg_types[_idx] = _field_ty
-			# Strict post-instantiation validation of every variant payload
-			# against its INSTANTIATED field type.  `resolve_variant_ctor`
-			# only checks arity/field-shape and accepts whatever
-			# `instantiate_sig` unified; the `&T → T` rewrite above is the
-			# sole coercion applied here.  So any argument whose (rewritten)
-			# type is not the field type — but which the inferencer accepted
-			# loosely — must be rejected now, before `record_call_info`,
-			# rather than miscompiled downstream.  The motivating defect: a
-			# typed-catch binder `e` has canonical type `Error` (a read-only
-			# projection view over the in-flight error), but
-			# `Result<T,E>::Err(e)` expects the native struct `E`; the checker
-			# accepted the `Error → E` mismatch and LLVM's ConstructVariant
-			# pointer autoload masked it into a double `drift_string_release`
-			# (SIGSEGV on unwind).  Uses the SAME canonical equivalence helper
-			# as the struct constructor's per-field gate, without duplicating
-			# its callback-wrap / interface-boxing fallbacks (neither is
-			# reachable-and-recorded for variant payloads in v1): a concrete
-			# value requiring interface boxing is rejected until variant
-			# interface coercion is implemented with recorded HIR metadata,
-			# while an exact interface-typed value still matches by type and is
-			# accepted.
-			_tcb_ids = ctx.typed_catch_binder_ids
-			for _vidx, _varg in enumerate(expr.args):
-				if _vidx >= len(expr.ctor_arg_field_indices):
-					break
-				_vfield_idx = expr.ctor_arg_field_indices[_vidx]
-				if _vfield_idx < 0 or _vfield_idx >= len(inst_params):
-					continue
-				_vfield_ty = inst_params[_vfield_idx]
-				_varg_ty = arg_types[_vidx] if _vidx < len(arg_types) else None
-				if _varg_ty is None:
-					continue
-				if _varg_ty == ctx.unknown_ty or _vfield_ty == ctx.unknown_ty:
-					continue
-				if ctx.type_table.has_typevar(_varg_ty) or ctx.type_table.has_typevar(_vfield_ty):
-					continue
-				if _ctor_same_type(ctx.type_table, _varg_ty, _vfield_ty, current_module_name=current_module_name, default_package=default_package, module_packages=module_packages):
-					continue
-				# Narrow, explicit, unsafe-only raw-pointer -> reference coercion:
-				# a `Ptr<T>` may initialize a `&T` / `&mut T` payload slot ONLY
-				# when the canonical POINTEES are identical AND we are in an unsafe
-				# context (the `mem.ptr_*` intrinsics return raw pointers used to
-				# seed reference fields, e.g. `Optional<&T>::Some(mem.ptr_at_ref(
-				# ...))`).  Recorded as an explicit, audited coercion — NOT a
-				# Ptr/Ref type equivalence; both are `ptr` values so lowering
-				# needs no transform.  This rejects `&T -> &mut T` (have is REF,
-				# not RAW_PTR), `Ptr<A> -> &B` (pointees differ), and unrelated
-				# refs (fall through to the mismatch diagnostic below).
-				_have_def = ctx.type_table.get(_varg_ty)
-				_want_def = ctx.type_table.get(_vfield_ty)
-				if (
-					_have_def.kind is TypeKind.RAW_PTR
-					and _want_def.kind is TypeKind.REF
-					and _have_def.param_types
-					and _want_def.param_types
-					and ctx.unsafe_context
-					and ctx.record_ptr_to_ref_coercion is not None
-					and _ctor_canonical_identity(ctx.type_table, _have_def.param_types[0], _want_def.param_types[0], current_module_name=current_module_name, default_package=default_package, module_packages=module_packages)
-				):
-					ctx.record_ptr_to_ref_coercion(_varg, _vfield_ty)
-					continue
-				# Provenance-specialize ONLY when the argument is a whole-value
-				# use (no field projection) of a CURRENT-function typed-catch
-				# binder whose type is the `Error` projection view: such a
-				# binder can never be the native error struct, so the remedy is
-				# to reconstruct from its fields.  Any other mismatch gets the
-				# ordinary variant-payload diagnostic.
-				_binder_bid = _ctor_whole_binder_binding_id(_varg)
-				_is_catch_binder = (
-					_tcb_ids is not None
-					and _binder_bid is not None
-					and _binder_bid in _tcb_ids
-					and ctx.type_table.get(_varg_ty).kind is TypeKind.ERROR
-				)
-				if _is_catch_binder:
-					_binder_name = _varg.name if isinstance(_varg, H.HVar) else (_varg.subject.base.name if isinstance(_varg, H.HMove) and isinstance(_varg.subject, H.HPlaceExpr) else (_varg.base.name if isinstance(_varg, H.HPlaceExpr) else "e"))
-					diagnostics.append(_tc_diag(
-						message=(
-							f"a typed-catch binder cannot be used as a `{ctx.type_table.get(_vfield_ty).name}` value: "
-							f"the binder is a read-only view over the in-flight error, not the error struct itself "
-							f"— reconstruct it from its fields (e.g. `{qm.member}(field = {_binder_name}.field)`)"
-						),
-						severity="error",
-						span=getattr(_varg, "loc", Span()),
-						code="E_TYPED_CATCH_BINDER_NOT_VALUE",
-					))
-				else:
-					diagnostics.append(_tc_diag(
-						message=(
-							f"variant '{qm.member}' payload type mismatch "
-							f"(have {ctx.type_table.get(_varg_ty).name}, expected {ctx.type_table.get(_vfield_ty).name})"
-						),
-						severity="error",
-						span=getattr(_varg, "loc", Span()),
-						code="E_VARIANT_CTOR_ARG_TYPE",
-					))
+			_set_ctor_args(ctor_res)
+			if not _accept_variant_payloads(qm.member, inst_params, arg_types):
+				expr._defer_probe_hard_error = True  # diagnosed; a method call does not type it again
 				# Record the variant type so downstream sees a sane result type
 				# (the error diagnostic already aborts the compile); returning
 				# None here would cascade into unrelated free-fn / method
@@ -6470,8 +6525,9 @@ def resolve_call_expr(
 			# through this qmem branch.
 			setattr(expr, "_resolved_ctor_return", inst_return)
 			setattr(expr, "_resolved_ctor_info", (tuple(inst_params), inst_return, tuple(ctor_res.ctor_arg_field_indices), qm.member))
-			intent.arg_expected_types = _expected_arg_types_for_call(list(inst_params), len(arg_exprs))
-			_propagate_arg_expected_types(intent, arg_types)
+			if not _retype_payloads(qm.member, inst_params, arg_types, _payload_diag_base):
+				expr._defer_probe_hard_error = True
+				return record_expr(expr, inst_return)
 			record_call_info(expr, param_types=inst_params, return_type=inst_return, can_throw=False, target=CallTarget.constructor(ctor_res.inst_return, qm.member, ctor_arg_field_indices=tuple(ctor_res.ctor_arg_field_indices)))
 			return record_expr(expr, inst_return)
 		method_res = resolve_nonvariant_qualified_static_call(
@@ -6801,6 +6857,40 @@ def resolve_call_expr(
 		resolved_ctor_return = getattr(expr, "_resolved_ctor_return", None)
 		if resolved_ctor_return is not None:
 			return record_expr(expr, resolved_ctor_return)
+		def _names_contextual_ctor() -> bool:
+			# True when this call can only be an unqualified variant constructor
+			# (`Some(7)`), which has a type only under a variant expectation.
+			#
+			# PRECEDENCE: an arm-name match is not proof this call denotes
+			# that constructor.  An ORDINARY candidate — a visible struct or
+			# free function with this name — owns the call first (a user
+			# `fn Some(...)` or `struct Some` resolves normally, and an
+			# argument mismatch there gets ITS diagnostic, not this one).
+			# Only a call no ordinary candidate claims falls through here.
+			_fn_mod = getattr(expr.fn, "module_id", None)
+			_sb = ctx.type_table.get_struct_base(module_id=_fn_mod or current_module_name, name=expr.fn.name)
+			if _sb is None:
+				_sb = ctx.type_table.get_nominal(kind=TypeKind.STRUCT, module_id=_fn_mod or current_module_name, name=expr.fn.name)
+			if _sb is not None:
+				return False
+			elif getattr(ctx, "callable_registry", None) is not None:
+				# Same registry authority the real free-call resolver consults
+				# below — NO exception guard: `get_free_candidates` is a pure
+				# lookup with no expected failure mode, and swallowing a
+				# registry/visibility defect here would surface it as a false
+				# user-facing E-CTOR-EXPECTED-TYPE (semantic masking).
+				if ctx.callable_registry.get_free_candidates(
+					name=expr.fn.name,
+					visible_modules=_visible_modules_for_free_call(_fn_mod),
+					include_private_in=ctx.current_module if _fn_mod is None else None,
+				):
+					return False
+			for _base_id, schema in getattr(ctx.type_table, "variant_schemas", {}).items():
+				if getattr(schema, "module_id", None) not in (current_module_name, "lang.core", "std.core", "core"):
+					continue
+				if any(getattr(arm, "name", None) == expr.fn.name for arm in getattr(schema, "arms", []) or []):
+					return True
+			return False
 		if expected_type is None and getattr(expr, "defer_infer_diag", False):
 			# Argument-position deferral (LANGUAGE_BUG fix, 2026-07-23; review
 			# round 7: explicit-owner transaction).  The old early bail
@@ -6822,7 +6912,7 @@ def resolve_call_expr(
 			#                    expression types, coercions, instantiations,
 			#                    or allocator movement remain — then Unknown
 			#                    is recorded and the enclosing call retries
-			#                    with the parameter type exactly as pre-fix.
+			#                    or, when the failure was diagnosed, reports it.
 			#   HARD_ERROR     — errors regardless of expected type (incl.
 			#                    inference CONFLICTS): the live resolution
 			#                    with its REAL diagnostics is committed; the
@@ -6840,20 +6930,39 @@ def resolve_call_expr(
 			# fail-closed `_defer_probe_shape_safe` gate admits only subtree
 			# shapes whose typing writes exclusively through that owned
 			# state; anything else — lambdas, match/block expressions,
-			# statements, unknown future node kinds — takes the legacy
-			# silent deferral.  Pinned by
+			# statements, unknown future node kinds — is never probed and is
+			# resolved live (`_resolve_live`).  Pinned by
 			# test_nested_call_arg_defer_infer_regression.py and the
 			# invariant tooth test_defer_probe_state_transaction.py.
 			if getattr(expr, "_defer_probe_hard_error", False):
 				# Probed and diagnosed on an earlier pass; never re-emit.
 				return record_expr(expr, ctx.unknown_ty)
 			_begin_txn = getattr(ctx, "begin_state_txn", None)
+			def _resolve_live() -> TypeId:
+				# No speculation is possible here, so the call is resolved the
+				# way the same call is resolved as an argument of a free
+				# function: once, live, without an expected type.  Answering
+				# Unknown instead would rely on a retry that not every method
+				# call makes, and an Unknown call with a raw lambda argument
+				# has no lowering.
+				#
+				# An unqualified variant constructor is the exception: the
+				# parameter is what gives it its type, so it waits for it.
+				if _names_contextual_ctor():
+					return record_expr(expr, ctx.unknown_ty)
+				_live_base = len(ctx.diagnostics)
+				expr.defer_infer_diag = False
+				_live_result = resolve_call_expr(ctx, expr, None, record_expr=record_expr, record_call_info=record_call_info, record_invoke_call_info=record_invoke_call_info)
+				if any(getattr(d, "severity", "error") == "error" for d in ctx.diagnostics[_live_base:]):
+					expr._defer_probe_hard_error = True
+					expr.defer_infer_diag = True  # keep enclosing overload wildcard matching
+				return _live_result
 			if _begin_txn is None:
 				_DEFER_PROBE_STATS["legacy_no_txn"] += 1
 				return record_expr(expr, ctx.unknown_ty)
 			if not _defer_probe_shape_safe(expr):
 				_DEFER_PROBE_STATS["gated_shape"] += 1
-				return record_expr(expr, ctx.unknown_ty)
+				return _resolve_live()
 			_DEFER_PROBE_STATS["probes"] += 1
 			_txn = _begin_txn(expr)
 			_diag_base = len(ctx.diagnostics)
@@ -6864,13 +6973,12 @@ def resolve_call_expr(
 				# Pending-lambda transaction barrier: the candidate reached a
 				# mutating pending-lambda resolution.  The shared authority
 				# below rolls THIS probe back and decides nested/outermost;
-				# True → outermost, converted to the ordinary silent
-				# expected-type deferral (no diagnostic, no hard-error
-				# marker); False → propagate to the enclosing probe (or fail
-				# closed on an unsupported transaction object).
-				if _consume_pending_barrier(_txn):
-					return record_expr(expr, ctx.unknown_ty)
-				raise
+				# True → outermost: no transaction is open any more, so the
+				# call is resolved live; False → propagate to the enclosing
+				# probe (or fail closed on an unsupported transaction object).
+				if not _consume_pending_barrier(_txn):
+					raise
+				return _resolve_live()
 			except BaseException:
 				_DEFER_PROBE_STATS["rollbacks_exception"] += 1
 				_txn.rollback()
@@ -6894,6 +7002,11 @@ def resolve_call_expr(
 				return _probe_result
 			_DEFER_PROBE_STATS["rollbacks_needs_expected"] += 1
 			_txn.rollback()  # NEEDS_EXPECTED (or silent Unknown)
+			if _new_errors and not _names_contextual_ctor():
+				# A parameter type does not supply type arguments, for a method
+				# as for a free function: the method call reports this one.  (It
+				# does supply the variant type of an unqualified constructor.)
+				expr._defer_needs_expected = True
 			return record_expr(expr, ctx.unknown_ty)
 		if debug_call_resolve and expr.fn.name == "Next":
 			_debug_call_resolve(
@@ -7045,16 +7158,18 @@ def resolve_call_expr(
 					return record_expr(expr, ctx.unknown_ty)
 				diagnostics.append(_tc_diag(message="call target is not a function value", severity="error", span=getattr(expr, "loc", Span())))
 				return record_expr(expr, ctx.unknown_ty)
-		if expected_type is not None:
+		_prior_info = ctx.recorded_call_info(expr) if expected_type is not None and ctx.recorded_call_info is not None else None
+		_keeps_function = _prior_info is not None and _prior_info.target.kind is CallTargetKind.DIRECT and _prior_info.sig.user_ret_type == expected_type
+		if expected_type is not None and not _keeps_function:
 			ctor_res = resolve_unqualified_variant_ctor(_make_resolver_ctx(ctx, diagnostics=diagnostics, current_module_name=current_module_name, default_package=default_package, module_packages=module_packages, type_param_map=type_param_map, tc_diag=_tc_diag, fixed_width_allowed=_fixed_width_allowed, reject_zst_array=_reject_zst_array, pretty_type_name=_pretty_type_name, format_ctor_signature_list=_format_ctor_signature_list, instantiate_sig=_instantiate_sig, enforce_struct_requires=_enforce_struct_requires, ensure_field_visible=_ensure_field_visible, visible_modules_for_free_call=_visible_modules_for_free_call, module_ids_by_name=module_ids_by_name, visibility_provenance=visibility_provenance, infer=_infer, format_infer_failure=_format_infer_failure, lambda_can_throw=_lambda_can_throw), ctor_name=expr.fn.name, expected_type=expected_type, arg_exprs=list(expr.args), kw_pairs=kw_pairs, span=getattr(expr, "loc", None))
 			if ctor_res is not None:
-				expr.args = list(ctor_res.ctor_args)
-				expr.kwargs = []
-				expr.ctor_arg_field_indices = list(ctor_res.ctor_arg_field_indices)
+				_set_ctor_args(ctor_res)
 				arg_exprs = list(expr.args)
+				_payload_diag_base = len(diagnostics)
 				arg_types = [_type_user_arg(type_expr, a) for a in arg_exprs]
-				intent.arg_expected_types = _expected_arg_types_for_call(list(ctor_res.inst_params), len(arg_exprs))
-				_propagate_arg_expected_types(intent, arg_types)
+				if not _retype_payloads(expr.fn.name, list(ctor_res.inst_params), arg_types, _payload_diag_base) or not _accept_variant_payloads(expr.fn.name, list(ctor_res.inst_params), arg_types):
+					expr._defer_probe_hard_error = True  # diagnosed; a method call does not type it again
+					return record_expr(expr, ctor_res.inst_return)
 				record_call_info(expr, param_types=list(ctor_res.inst_params), return_type=ctor_res.inst_return, can_throw=False, target=CallTarget.constructor(ctor_res.inst_return, expr.fn.name, ctor_arg_field_indices=tuple(ctor_res.ctor_arg_field_indices)))
 				return record_expr(expr, ctor_res.inst_return)
 		if expected_type is None and getattr(expr.fn, "module_id", None):
@@ -7117,9 +7232,7 @@ def resolve_call_expr(
 						span=getattr(expr, "loc", None),
 					)
 					if ctor_res is not None:
-						expr.args = list(ctor_res.ctor_args)
-						expr.kwargs = []
-						expr.ctor_arg_field_indices = list(ctor_res.ctor_arg_field_indices)
+						_set_ctor_args(ctor_res)
 						record_call_info(
 							expr,
 							param_types=list(ctor_res.inst_params),
@@ -7141,39 +7254,9 @@ def resolve_call_expr(
 			# function 'Ok'".  std.core arms (Result's Ok/Err, Optional's
 			# Some/None) are recognized alongside current-module ones.
 			#
-			# PRECEDENCE: an arm-name match is not proof this call denotes
-			# that constructor.  An ORDINARY candidate — a visible struct or
-			# free function with this name — owns the call first (a user
-			# `fn Some(...)` or `struct Some` resolves normally, and an
-			# argument mismatch there gets ITS diagnostic, not this one).
-			# Only a call no ordinary candidate claims falls through here.
-			_ordinary_owner = False
-			_fn_mod = getattr(expr.fn, "module_id", None)
-			_sb = ctx.type_table.get_struct_base(module_id=_fn_mod or current_module_name, name=expr.fn.name)
-			if _sb is None:
-				_sb = ctx.type_table.get_nominal(kind=TypeKind.STRUCT, module_id=_fn_mod or current_module_name, name=expr.fn.name)
-			if _sb is not None:
-				_ordinary_owner = True
-			elif getattr(ctx, "callable_registry", None) is not None:
-				# Same registry authority the real free-call resolver consults
-				# below — NO exception guard: `get_free_candidates` is a pure
-				# lookup with no expected failure mode, and swallowing a
-				# registry/visibility defect here would surface it as a false
-				# user-facing E-CTOR-EXPECTED-TYPE (semantic masking).
-				if ctx.callable_registry.get_free_candidates(
-					name=expr.fn.name,
-					visible_modules=_visible_modules_for_free_call(_fn_mod),
-					include_private_in=ctx.current_module if _fn_mod is None else None,
-				):
-					_ordinary_owner = True
-			if not _ordinary_owner:
-				schema_map = getattr(ctx.type_table, "variant_schemas", {})
-				for _base_id, schema in getattr(schema_map, "items", lambda: [])():
-					if getattr(schema, "module_id", None) not in (current_module_name, "lang.core", "std.core", "core"):
-						continue
-					if any(getattr(arm, "name", None) == expr.fn.name for arm in getattr(schema, "arms", []) or []):
-						diagnostics.append(_tc_diag(message="E-CTOR-EXPECTED-TYPE: constructor calls require an expected variant type in v1", severity="error", span=getattr(expr, "loc", Span()), code="E-CTOR-EXPECTED-TYPE"))
-						return record_expr(expr, ctx.unknown_ty)
+			if _names_contextual_ctor():
+				diagnostics.append(_tc_diag(message="E-CTOR-EXPECTED-TYPE: constructor calls require an expected variant type in v1", severity="error", span=getattr(expr, "loc", Span()), code="E-CTOR-EXPECTED-TYPE"))
+				return record_expr(expr, ctx.unknown_ty)
 		struct_base = ctx.type_table.get_struct_base(module_id=expr.fn.module_id or current_module_name, name=expr.fn.name)
 		if struct_base is None:
 			struct_base = ctx.type_table.get_nominal(kind=TypeKind.STRUCT, module_id=expr.fn.module_id or current_module_name, name=expr.fn.name)
@@ -7200,9 +7283,7 @@ def resolve_call_expr(
 				# "no matching overload for function 'Holder'").
 				return record_expr(expr, ctx.unknown_ty)
 			if ctor_res is not None:
-				expr.args = list(ctor_res.ctor_args)
-				expr.kwargs = []
-				expr.ctor_arg_field_indices = list(ctor_res.ctor_arg_field_indices)
+				_set_ctor_args(ctor_res)
 				# `&T → T` coercion at struct ctor positional / kwarg
 				# slots — symmetric with the variant-ctor handling
 				# above (line ~5189).  Without this, `Holder(field =
@@ -7751,10 +7832,8 @@ def resolve_call_expr(
 				arg.expected_fn_inferred = True
 				arg_types.append(_type_user_arg(type_expr, arg, arg_expected_type))
 			elif isinstance(arg, (H.HCall, getattr(H, "HInvoke", ()))):
-				if isinstance(arg.fn, H.HQualifiedMember):
-					arg.defer_infer_diag = True
-				else:
-					arg.defer_infer_diag = False
+				# `f()(x)` is an HInvoke, which has a `callee` and no `fn`.
+				arg.defer_infer_diag = isinstance(arg, H.HCall) and isinstance(arg.fn, H.HQualifiedMember)
 				arg_types.append(_type_user_arg(type_expr, arg))
 			elif isinstance(arg, (H.HMapLiteral, H.HArrayLiteral)):
 				arg.defer_infer_diag = True

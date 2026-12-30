@@ -1339,6 +1339,73 @@ field, or a field that holds one, to a constructor through `self: &Config`
 `array_string_move_into_struct_field`, `variant_recursive_borrow_copy`).  They now copy
 it with `.dup()` or a small recursive function; what they expect is unchanged.
 
+### Compiler: a call that is an argument of a method call is typed as in a free call
+
+`vts.push(conc.spawn(| | nothrow => { return 7; }))` stopped the compiler with
+`NotImplementedError: No MIR lowering for expr HLambda`.  Binding the inner call
+to a variable first worked.  Two defects in the checker:
+
+- A call among the arguments of a method was put off, untyped, when it contained a
+  lambda, a `match`, a block or a variable bound to a lambda, on the assumption that
+  the method call would type it again against the parameter.  The built-in array
+  methods, interface methods and function values never did.  For the array methods
+  this ended in an internal error, for the others in `argument 1 type mismatch`.
+  Such a call is now typed at once, as it is among the arguments of a free function.
+- The last typing of the arguments of a method used the parameter types shifted by
+  one: the first argument was typed against the receiver.  So `h.add(f(| | => ..))`
+  and `xs.push(f(g))`, with `f` generic in its result, were rejected
+  (`conflicting constraints`), and `xs.push((| | nothrow => { return 4; })())`
+  reported that `Int` is not `Array`.
+
+An argument that does take its type from the parameter now gets it from its own
+parameter, in the array methods too:
+
+- An unqualified variant constructor (spec 10.3): `h.mix(1, Some(7))` with
+  `b: Optional<Int>` and `xs.push(Some(7))` were rejected with `E-CTOR-EXPECTED-TYPE`.
+- An empty literal: `xs.push([])` on an `Array<Array<Int> >`.  On an `Array<Int>` it
+  ended in an internal MIR contract failure and is now reported
+  (`cannot infer element type for array literal`, or the map literal message).
+
+The payload of an unqualified variant constructor is checked against its field like
+that of a qualified one.  A lambda or function given to a field of another type
+(`Some(| | captures(copy k) ..)` for `Optional<Int>` or `Optional<core.Callback0<Int> >`)
+ended in an internal error, for both spellings of the constructor; it is now reported
+(`variant 'Some' payload type mismatch`).  A callback payload is written
+`Some(core.callback0(| | ..))`.
+
+A payload that is a conditional expression with a lambda in one branch is reported too.
+
+A call of a computed function (`make()(6)`) as an argument of a function or of a qualified
+constructor stopped the compiler with an `AttributeError`; it is typed now.
+
+**Silent wrong result:** a constructor with named arguments that are not in field order
+got them in the wrong fields when its call was typed more than once: as an argument
+(`g(S(b = 7, a = 1))` passed `a = 7, b = 1`) and in the instance of a generic function.
+The names are kept now (`HCall.ctor_arg_names`).  Evaluation stays in source order.
+
+A function named like a constructor (`fn Some(x: Int) -> Optional<Int>`) stays the
+callee when its call is an argument and is typed again against the parameter.  Before,
+`take(Some(7))` built the variant instead of calling the function.
+
+Diagnostics about an array or map literal now carry its source position instead of
+`<unknown location>`.
+
+A parameter type does not supply the type arguments of a call, in a method call or in a
+free call.  That is unchanged for free functions and declared methods.  The built-in array
+methods did not check it.
+
+**Migration.**
+
+| Rejected | Write |
+|---|---|
+| `xs.push(empty())` for `fn empty<T>() -> Optional<T>` (it was an internal error) | `xs.push(empty<type Int>())` |
+| `xs.push(ident([]))` for `fn ident<T>(x: T) -> T` (it was accepted, with `T` taken from the array itself) | `xs.push(ident<type Array<Int> >([]))`, or bind the argument first |
+| `take(Some(7))` meaning the constructor, where a function `Some` with the same result type is visible (it was the constructor in a free call) | `take(Optional::Some(7))` |
+
+No runtime boundary changed, so `DRIFT_RT_ABI_VERSION` stays 23.
+
+Tests: `lang/tests/driver/test_nested_call_argument_of_method_call.py`.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`
