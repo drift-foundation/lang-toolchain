@@ -161,6 +161,7 @@ pub fn main() nothrow -> Int {
 	if main_sig.param_names and main_sig.param_type_ids:
 		param_types = {pname: pty for pname, pty in zip(main_sig.param_names, main_sig.param_type_ids)}
 	visible_mods = _visible_modules_for(main_sig.module, module_deps, module_ids)
+	type_table.set_copy_query(lambda _tid: None, allow_fallback=True)
 	tc = TypeChecker(type_table=type_table)
 	result = tc.check_function(
 		main_id,
