@@ -39,9 +39,36 @@ class _CaptureUsage:
 	mutated: bool = False
 	# The whole root is the scrutinee of a by-value `match`, which consumes a value that is not Copy.
 	matched: bool = False
-	# The body uses the place itself, not only through what a nested lambda captures.
-	direct: bool = False
+	# The position that the capture gets.  A plain read of a variable gives none: errors about the lambda as a whole, such as an
+	# escaping reference, are then reported at the lambda.
 	span: Span = Span()
+	# The position of the first use, whatever it is, for the errors of discovery itself.
+	first_use: Span = Span()
+
+	def add(self, other: "_CaptureUsage") -> None:
+		"""Count the uses of `other` as uses of this place too.  The positions stay those of the first use that has one."""
+		self.read = self.read or other.read
+		self.borrow_shared = self.borrow_shared or other.borrow_shared
+		self.borrow_mut = self.borrow_mut or other.borrow_mut
+		self.move = self.move or other.move
+		self.write = self.write or other.write
+		self.mutated = self.mutated or other.mutated
+		self.matched = self.matched or other.matched
+		if self.span == Span():
+			self.span = other.span
+		if self.first_use == Span():
+			self.first_use = other.first_use
+
+
+def _use_span(expr: H.HExpr) -> Span:
+	"""The position of a used place.  A field access has none of its own: it is reported where its root is."""
+	node: object = expr
+	while node is not None:
+		span = getattr(node, "loc", None)
+		if span is not None and span != Span():
+			return span
+		node = node.base if isinstance(node, H.HPlaceExpr) else getattr(node, "subject", None)
+	return Span()
 
 
 def resolve_projected_capture_type(key: "C.HCaptureKey", binding_types, type_table):
@@ -179,9 +206,10 @@ def _collect_uses(
 	def _add_usage(
 		root: H.BindingId | None,
 		fields: list[str],
-		span: Span,
+		first_use: Span,
 		root_name: str | None = None,
 		*,
+		span: Span = Span(),
 		read: bool = False,
 		borrow_shared: bool = False,
 		borrow_mut: bool = False,
@@ -189,28 +217,17 @@ def _collect_uses(
 		write: bool = False,
 		mutated: bool = False,
 		matched: bool = False,
-		nested: bool = False,
 	) -> None:
 		if root is None or root in lambda_local_ids:
 			return
 		if fields and captured_whole is not None and captured_whole(root):
 			fields = []
 		if int(root) not in used_root_spans:
-			used_root_spans[int(root)] = span
+			used_root_spans[int(root)] = first_use
 		if root_name is not None and root_name != "":
 			used_root_names.setdefault(int(root), set()).add(root_name)
 		key = C.HCaptureKey(root_local=root, proj=tuple(C.HCaptureProj(field=f) for f in fields))
-		entry = usage.setdefault(key, _CaptureUsage())
-		if entry.span == Span():
-			entry.span = span
-		entry.read = entry.read or read
-		entry.borrow_shared = entry.borrow_shared or borrow_shared
-		entry.borrow_mut = entry.borrow_mut or borrow_mut
-		entry.move = entry.move or move
-		entry.write = entry.write or write
-		entry.mutated = entry.mutated or mutated
-		entry.matched = entry.matched or matched
-		entry.direct = entry.direct or not nested
+		usage.setdefault(key, _CaptureUsage()).add(_CaptureUsage(read=read, borrow_shared=borrow_shared, borrow_mut=borrow_mut, move=move, write=write, mutated=mutated, matched=matched, span=span, first_use=first_use))
 
 	def _flatten_field_chain(expr: H.HExpr) -> tuple[H.BindingId | None, list[str], str | None] | None:
 		# HPlaceExpr (canonical place)
@@ -250,7 +267,7 @@ def _collect_uses(
 		mutates = usage_kind in ("write", "borrow_mut", "mutated")
 		if not duplicated and not isinstance(whole.projections[len(fields)], H.HPlaceDeref) and isinstance(place, H.HPlaceExpr):
 			return False
-		_add_usage(whole.base.binding_id, fields, getattr(place, "loc", Span()), root_name=whole.base.name, read=not mutates, mutated=mutates)
+		_add_usage(whole.base.binding_id, fields, _use_span(place), root_name=whole.base.name, span=getattr(place, "loc", Span()), read=not mutates, mutated=mutates)
 		for proj in whole.projections:
 			if isinstance(proj, H.HPlaceIndex):
 				_walk_expr(proj.index)
@@ -267,7 +284,7 @@ def _collect_uses(
 					_cap_diag(
 						message="lambda captures support field projections only in v0",
 						severity="error",
-						span=getattr(place, "loc", Span()),
+						span=_use_span(place),
 					)
 				)
 			if isinstance(place, H.HPlaceExpr):
@@ -283,8 +300,9 @@ def _collect_uses(
 			_add_usage(
 				root,
 				fields,
-				getattr(place, "loc", Span()),
+				_use_span(place),
 				root_name=root_name,
+				span=getattr(place, "loc", Span()),
 				read=usage_kind == "read",
 				borrow_shared=usage_kind == "borrow_shared",
 				borrow_mut=usage_kind == "borrow_mut",
@@ -304,17 +322,17 @@ def _collect_uses(
 		read here."""
 		if lam.explicit_captures is not None:
 			for cap in lam.explicit_captures:
-				_add_usage(cap.binding_id, [], cap.span, root_name=cap.name, read=cap.kind not in ("move", "ref_mut"), mutated=cap.kind == "ref_mut", move=cap.kind == "move", nested=True)
+				_add_usage(cap.binding_id, [], cap.span, root_name=cap.name, span=cap.span, read=cap.kind not in ("move", "ref_mut"), mutated=cap.kind == "ref_mut", move=cap.kind == "move")
 			return
 		nested = _collect_uses(lam, match_consumes=match_consumes, captured_whole=captured_whole)
-		for key, use in nested.usage.items():
+		for key, use in _merge_overlapping_uses(nested.usage).items():
 			kind = _implicit_capture_kind(key, use, capture_as_move=bool(getattr(lam, "capture_as_move", False)), match_consumes=match_consumes, captured_whole=captured_whole)
 			if kind is None:
 				continue
 			moves = kind is C.HCaptureKind.MOVE and not key.proj
 			mutates = kind is C.HCaptureKind.REF_MUT
 			for root_name in sorted(nested.root_names.get(int(key.root_local), ())) or [None]:
-				_add_usage(key.root_local, [p.field for p in key.proj], use.span, root_name=root_name, read=not moves and not mutates, move=moves, mutated=mutates, matched=use.matched, nested=True)
+				_add_usage(key.root_local, [p.field for p in key.proj], use.first_use, root_name=root_name, span=use.span, read=not moves and not mutates, move=moves, mutated=mutates, matched=use.matched)
 
 	def _walk_expr(e: H.HExpr) -> None:
 		if isinstance(e, H.HLambda):
@@ -340,18 +358,18 @@ def _collect_uses(
 		if isinstance(e, H.HMatchExpr):
 			scrutinee = e.scrutinee.base if isinstance(e.scrutinee, H.HPlaceExpr) and not e.scrutinee.projections else e.scrutinee
 			if isinstance(scrutinee, H.HVar):
-				_add_usage(scrutinee.binding_id, [], getattr(e.scrutinee, "loc", Span()), root_name=scrutinee.name, read=True, matched=True)
+				_add_usage(scrutinee.binding_id, [], _use_span(e.scrutinee), root_name=scrutinee.name, span=getattr(e.scrutinee, "loc", Span()), read=True, matched=True)
 		if isinstance(e, H.HField) and e.computed:
 			_walk_expr(e.subject)
 			return
 		if isinstance(e, H.HVar):
-			_add_usage(e.binding_id, [], getattr(e, "span", Span()), root_name=e.name, read=True, mutated=e.reborrowed_mut)
+			_add_usage(e.binding_id, [], _use_span(e), root_name=e.name, read=True, mutated=e.reborrowed_mut)
 			return
 		elif isinstance(e, (H.HPlaceExpr, H.HField)):
 			flattened = _flatten_field_chain(e)
 			if flattened is not None:
 				root, fields, root_name = flattened
-				_add_usage(root, fields, getattr(e, "loc", getattr(e, "span", Span())), root_name=root_name, read=True, mutated=isinstance(e, H.HField) and e.reborrowed_mut)
+				_add_usage(root, fields, _use_span(e), root_name=root_name, span=getattr(e, "loc", Span()), read=True, mutated=isinstance(e, H.HField) and e.reborrowed_mut)
 			elif isinstance(e, H.HPlaceExpr):
 				root = getattr(e.base, "binding_id", None)
 				if root is not None and root not in lambda_local_ids:
@@ -359,7 +377,7 @@ def _collect_uses(
 						_cap_diag(
 							message="lambda captures support field projections only in v0",
 							severity="error",
-							span=getattr(e, "loc", Span()),
+							span=_use_span(e),
 						)
 					)
 			else:
@@ -424,25 +442,18 @@ def _collect_uses(
 	return _LambdaUses(usage=usage, diagnostics=diags, root_spans=used_root_spans, root_names=used_root_names, local_names=lambda_local_names)
 
 
-def _covered_by_wider_capture(
-	key: C.HCaptureKey,
-	usage: dict[C.HCaptureKey, _CaptureUsage],
-	*,
-	capture_as_move: bool,
-	match_consumes: "Callable[[C.HCaptureKey], bool] | None",
-	captured_whole: "Callable[[H.BindingId], bool] | None",
-) -> bool:
-	"""True for a part of a place that only nested lambdas use while the lambda takes the wider place by move or `&mut`.
+def _merge_overlapping_uses(usage: dict[C.HCaptureKey, _CaptureUsage]) -> dict[C.HCaptureKey, _CaptureUsage]:
+	"""One entry per captured place: the uses of a part (`g.items`) count as uses of the widest place used around it (`g`).
 
-	The nested lambda then captures the part from that place, so the part needs no capture of its own."""
-	if usage[key].direct:
-		return False
-	for n in range(len(key.proj)):
-		wider = C.HCaptureKey(root_local=key.root_local, proj=key.proj[:n])
-		use = usage.get(wider)
-		if use is not None and _implicit_capture_kind(wider, use, capture_as_move=capture_as_move, match_consumes=match_consumes, captured_whole=captured_whole) in (C.HCaptureKind.MOVE, C.HCaptureKind.REF_MUT):
-			return True
-	return False
+	The lambda takes that place once, in the mode that all these uses need together.  With a capture for each of them,
+	`bump(p); return p.n;` would hold `&p.n` while it borrows `p` mutably, and `val q = d.n; eat(move d)` would borrow a part
+	of what it moves in.  The merge comes before the mode is chosen, for a nested lambda too: a boxed one takes `s` by move for
+	`s` alone, but by `&mut` for `s.n = 2; val q = s;`."""
+	merged: dict[C.HCaptureKey, _CaptureUsage] = {}
+	for key, use in usage.items():
+		widest = next(k for k in (C.HCaptureKey(root_local=key.root_local, proj=key.proj[:n]) for n in range(len(key.proj) + 1)) if k in usage)
+		merged.setdefault(widest, _CaptureUsage()).add(use)
+	return merged
 
 
 def discover_captures(
@@ -483,6 +494,7 @@ def discover_captures(
 	- Allowed capture roots: locals/params (BindingId)
 	- Allowed projections: field chain (no index/deref)
 	- What a nested lambda captures is a use here as well (`_collect_uses`).
+	- A place and its parts are one capture, of the widest place that is used (`_merge_overlapping_uses`).
 	- Captures are deduped and sorted deterministically.
 	"""
 	uses = _collect_uses(lambda_expr, match_consumes=match_consumes, captured_whole=captured_whole)
@@ -528,15 +540,7 @@ def discover_captures(
 			root = key.root_local
 			if root is None:
 				continue
-			entry = root_usage.setdefault(int(root), _CaptureUsage())
-			entry.read = entry.read or use.read
-			entry.borrow_shared = entry.borrow_shared or use.borrow_shared
-			entry.borrow_mut = entry.borrow_mut or use.borrow_mut
-			entry.move = entry.move or use.move
-			entry.write = entry.write or use.write
-			entry.mutated = entry.mutated or use.mutated
-			if entry.span == Span():
-				entry.span = use.span
+			root_usage.setdefault(int(root), _CaptureUsage()).add(use)
 		seen_names: set[str] = set()
 		explicit_roots: set[int] = set()
 		explicit_names: dict[int, str] = {}
@@ -625,25 +629,8 @@ def discover_captures(
 
 	captures: list[C.HCapture] = []
 	capture_as_move = bool(getattr(lambda_expr, "capture_as_move", False))
-	for key, use in usage.items():
-		if _covered_by_wider_capture(key, usage, capture_as_move=capture_as_move, match_consumes=match_consumes, captured_whole=captured_whole):
-			continue
-		if use.move and (use.borrow_shared or use.borrow_mut or use.write):
-			diags.append(
-				_cap_diag(
-					message="lambda capture mixes move and borrow/write uses",
-					severity="error",
-					span=use.span,
-				)
-			)
-		if use.borrow_shared and (use.borrow_mut or use.write):
-			diags.append(
-				_cap_diag(
-					message="lambda capture uses both shared and mutable access",
-					severity="error",
-					span=use.span,
-				)
-			)
+	for key, use in _merge_overlapping_uses(usage).items():
+		# Whether a borrow in the body is over when the place is changed or moved is for the borrow check of the body.
 		kind = _implicit_capture_kind(key, use, capture_as_move=capture_as_move, match_consumes=match_consumes, captured_whole=captured_whole)
 		if kind is None:
 			continue
@@ -683,44 +670,11 @@ def discover_captures(
 				_cap_diag(
 					message="lambda move captures of projections are not supported yet",
 					severity="error",
-					span=use.span,
+					span=use.first_use,
 				)
 			)
 			continue
 		captures.append(C.HCapture(kind=kind, key=key, span=use.span))
-
-	def _overlaps(a: C.HCaptureKey, b: C.HCaptureKey) -> bool:
-		if a.root_local != b.root_local:
-			return False
-		if len(a.proj) <= len(b.proj):
-			return a.proj == b.proj[: len(a.proj)]
-		return b.proj == a.proj[: len(b.proj)]
-
-	for i, cap_a in enumerate(captures):
-		for cap_b in captures[i + 1 :]:
-			if not _overlaps(cap_a.key, cap_b.key):
-				continue
-			if all(cap.kind is C.HCaptureKind.REF or (cap.kind is C.HCaptureKind.REF_MUT and not (usage[cap.key].borrow_mut or usage[cap.key].write)) for cap in (cap_a, cap_b)):
-				continue
-			diags.append(
-				_cap_diag(
-					message="overlapping lambda captures are not supported with mutable or move captures",
-					severity="error",
-					span=cap_a.span,
-				)
-			)
-
-	# What is left overlapping is borrowed: the lambda takes one borrow of the widest place, `&mut` when the body mutates any
-	# part of it.  With one capture per part, `bump(p); return p.n;` would hold `&p.n` while it borrows `p` mutably.
-	merged: list[C.HCapture] = []
-	for cap in captures:
-		parts = [c for c in captures if _overlaps(cap.key, c.key)]
-		if any(len(c.key.proj) < len(cap.key.proj) for c in parts):
-			continue
-		if cap.kind is C.HCaptureKind.REF and any(c.kind is C.HCaptureKind.REF_MUT for c in parts):
-			cap = C.HCapture(kind=C.HCaptureKind.REF_MUT, key=cap.key, span=cap.span)
-		merged.append(cap)
-	captures = merged
 
 	sorted_caps = C.sort_captures(captures)
 	lambda_expr.captures = sorted_caps

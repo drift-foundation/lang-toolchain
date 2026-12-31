@@ -1840,6 +1840,54 @@ No runtime boundary changed, so `DRIFT_RT_ABI_VERSION` stays 23.
 Tests: `lang/tests/driver/test_share_capture_escape.py`,
 `lang/tests/core/test_type_table_stores_ref.py`.
 
+### A lambda that uses a value and a part of it takes it once
+
+**LANGUAGE_BUG (valid program rejected).**  A lambda without a `captures(...)` list
+that changed a part of a value and also used the whole was rejected, without a file
+or a line:
+
+```drift
+(| | nothrow => { g.items = [1, 2]; return look(g); })()   // overlapping lambda captures are not supported with mutable or move captures
+(| | nothrow => { val q = d.n; return q + eat(move d); })()   // the same
+(| | nothrow => { c = 3; return get(c); })()               // lambda capture uses both shared and mutable access
+(| | nothrow => { val q = look(g); return q + eat(move g); })()   // lambda capture mixes move and borrow/write uses
+```
+
+Capture discovery made a capture for the part and another for the whole, and
+rejected a place that is borrowed and also changed or moved, whatever the order in
+the body.  The uses of a value and of its parts are now one capture, of the widest
+place that the body uses, in the mode that they need together (spec §22.2.1): by
+move if the body moves it, else `&mut` if the body changes any part of it, else
+`&`.  Whether the uses fit together is for the borrow check of the lambda body, with
+the rules and messages of a named function: `val r = &g; g.n = 3; return r.n;` is
+still an error (`cannot write to 'g' while it is borrowed`).  Parts that do not
+overlap (`g.items` and `g.n`, without a use of `g`) stay separate captures.
+
+A boxed lambda that reads a field and also uses the whole (`| | => a.n + a.m()`)
+compiles too.  `--emit-package`, which discovers captures before type checking too, accepts the
+same programs; it still refuses a lambda that captures only a field.
+
+A lambda around a boxed one that changes a part of a Copy value and reads the whole
+(`run(| | => { s.n = 2; val q = s; return q.n; })`) borrows the value like the boxed
+lambda does, and no longer moves it.
+
+**Positions.**  `lambda move captures of projections are not supported yet` and
+`value used in closure body is not listed in captures(...)` had no position when the use was
+a plain read.  They are reported at the use.
+
+Migration: none for programs; only rejected programs are affected.  A tool that
+matches the three messages above finds them no longer; a body that does break a rule
+gets the message of the borrow check.  This replaces the migration note on `lambda capture
+mixes move and borrow/write uses` in the section on nested bodies above.
+
+Tests: `lang/tests/driver/test_lambda_part_and_whole_captures.py` (compiled and run; move
+and borrow conflicts in the body and around it; a position; a package and its consumer),
+`lang/tests/stage1/test_lambda_capture_merge.py` (the capture for each pair of uses) and
+`lang/tests/memcheck/test_lambda_part_and_whole_captures.py` (the same program under Valgrind).
+In `lang/tests/stage1/test_lambda_capture_discovery.py` the case that expected the overlap message is
+now `test_capture_discovery_merges_overlapping_mutable_captures` and expects one `&mut` capture
+(approved by the owner).
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

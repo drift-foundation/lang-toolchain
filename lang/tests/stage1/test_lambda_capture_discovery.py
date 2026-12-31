@@ -63,7 +63,7 @@ def test_capture_discovery_infers_kinds() -> None:
 	assert res.diagnostics == []
 
 
-def test_capture_discovery_rejects_overlapping_mutable_captures() -> None:
+def test_capture_discovery_merges_overlapping_mutable_captures() -> None:
 	outer_s = H.HPlaceExpr(base=H.HVar(name="s", binding_id=5), projections=[])
 	outer_s_field = H.HPlaceExpr(
 		base=H.HVar(name="s", binding_id=5),
@@ -77,7 +77,8 @@ def test_capture_discovery_rejects_overlapping_mutable_captures() -> None:
 	)
 	lam = H.HLambda(params=[], body_expr=None, body_block=block)
 	res = discover_captures(lam)
-	assert any("overlapping lambda captures" in d.message for d in res.diagnostics)
+	assert res.diagnostics == []
+	assert [(cap.kind, cap.key.proj) for cap in res.captures] == [(C.HCaptureKind.REF_MUT, ())]
 
 
 def test_capture_discovery_explicit_list_missing_capture_rejected() -> None:

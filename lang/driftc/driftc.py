@@ -12384,8 +12384,8 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 	# Copy-downgraded-COPY alike — regardless of capture_as_move timing).
 	#
 	# What THIS early call's diagnostics previously caught — capture-name
-	# collisions, "value used but not captured" errors, overlapping
-	# captures, an explicit non-projected `move` misuse — were silently
+	# collisions, "value used but not captured" errors,
+	# an explicit non-projected `move` misuse — were silently
 	# discarded entirely in package-emit mode (a latent, unrelated bug: the
 	# return value was never used). Surfacing them as a hard failure here
 	# is still a real, independent fix, just not the fix for the
