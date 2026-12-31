@@ -116,14 +116,14 @@ module errs;
 
 export { LocalErr, code_of, mk };
 
-pub error LocalErr { kind: String, code: Int }
+pub struct LocalErr { kind: String, code: Int, tags: Array<Int> }
 
 pub fn code_of(e: LocalErr) nothrow -> Int {
 	return e.code;
 }
 
 pub fn mk() nothrow -> core.Result<Int, LocalErr> {
-	return core.Result::Err(LocalErr(kind = "errno", code = 2));
+	return core.Result::Err(LocalErr(kind = "errno", code = 2, tags = [7]));
 }
 
 import std.core as core;
@@ -283,7 +283,9 @@ def test_arm_body_bare_noncopy_call_arg_rejected(tmp_path: Path) -> None:
 	by-value call arg inside a match-arm BODY must get the standard
 	`cannot copy ... (use move ...)` rejection.  Pre-fix the boundary
 	walk skipped arm bodies and the second call read a zeroed binder
-	(probe: both predicates returned false — "took NEITHER")."""
+	(probe: both predicates returned false — "took NEITHER").  The payload
+	holds an Array so that it is not ConstShare: a ConstShare binder would be
+	accepted and duplicated with const_share() (spec §4.3)."""
 	errs = tmp_path / "errs.drift"
 	errs.write_text(_ARM_BODY_ERRS_MODULE)
 	res, out = _compile(tmp_path, _ARM_BODY_BARE_NONCOPY_CALL, extra_sources=[errs])

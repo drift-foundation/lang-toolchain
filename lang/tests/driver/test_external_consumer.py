@@ -2223,7 +2223,7 @@ pub fn main() nothrow -> Int {
 """, label="chained")
 
 
-# ── K28 guard: std.core types other than Result/Optional stay hidden ──
+# ── A pub method of a std.core type is visible without importing std.core (§7.0.1) ──
 
 
 _ACME_CELL_SOURCE = """\
@@ -2269,17 +2269,13 @@ def _build_signed_cell_pkg(tmp_path: Path, keys: _DeployKeys) -> Path:
 	return pkg_path
 
 
-def test_ext_std_core_non_prelude_still_hidden(
+def test_ext_std_core_pub_method_visible_without_import(
 	tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-	"""K28 guard: the narrow prelude exemption covers ONLY std.core.Result.
-	Inherent methods on other std.core types (here, std.core.Cell.get)
-	must still require an explicit `import std.core` in the consumer to
-	be visible.
-
-	If this test ever fails, the prelude exemption has been broadened
-	beyond Result and the visibility surface needs review — see
-	_PRELUDE_STD_CORE_TYPE_NAMES in lang/driftc/checker/call_resolver.py.
+	"""A `pub` method is accessible outside its module, subject to the
+	visibility of its type (spec §7.0.1); calling it needs no import of
+	that module.  Here the consumer calls std.core.Cell.get on a Cell
+	returned by a package without importing std.core.
 	"""
 	monkeypatch.setenv("HOME", str(tmp_path / "home"))
 
@@ -2304,8 +2300,7 @@ def test_ext_std_core_non_prelude_still_hidden(
 	consumer = tmp_path / "consumer"
 	main_src = consumer / "main.drift"
 	# Consumer does NOT import std.core; calls Cell.get on the
-	# package-returned Cell value.  Must fail visibility (Cell is not in
-	# the K28 narrow exemption).
+	# package-returned Cell value.
 	_write_file(main_src, """\
 module main;
 
@@ -2334,13 +2329,8 @@ pub fn main() nothrow -> Int {
 	payload = json.loads(captured.out) if captured.out.strip() else {}
 	diags = payload.get("diagnostics", [])
 	messages = " ".join(d.get("message", "") for d in diags)
-	assert rc != 0, (
-		"K28 guard: Cell.get must NOT be visible without `import std.core`; "
-		"the narrow exemption covers only Result"
-	)
-	assert "exists but is not visible here" in messages, (
-		f"K28 guard: expected visibility diagnostic for Cell.get; got: {messages}"
-	)
+	assert rc == 0, f"Cell.get must be visible without `import std.core` (§7.0.1); got: {messages}"
+	assert "not visible here" not in messages, messages
 
 
 # ── Slice 5: cross-package Diagnostic-impl projectability ──────────
