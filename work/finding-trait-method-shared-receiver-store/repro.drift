@@ -1,0 +1,16 @@
+module main;
+import std.core as core;
+struct Handle { pub tag: Int }
+trait Put { fn put(self: &Self, h: &Handle) nothrow -> Void; }
+struct Keeper { pub c: core.Cell<Optional<&Handle>> }
+implement Put for Keeper { pub fn put(self: &Keeper, h: &Handle) nothrow -> Void { self.c.set(Optional::Some(h)); } }
+fn clobber(n: Int) nothrow -> Int { val h = Handle(tag = n); val p = &h; return p.tag; }
+fn feed<T>(s: &T, h: &Handle) nothrow -> Void require T is Put { Put::put(s, h); }
+fn hold(s: &Keeper) nothrow -> Int { val h = Handle(tag = 42); feed<type Keeper>(s, h); return 0; }
+fn opt(o: Optional<&Handle>) nothrow -> Int { match o { Some(p) => { return p.tag; }, None => { return 1; } } }
+pub fn main() nothrow -> Int {
+	val k = Keeper(c = core.cell<type Optional<&Handle>>(Optional::None<type &Handle>()));
+	val z = hold(k);
+	val c = clobber(5);
+	return opt(k.c.get());
+}

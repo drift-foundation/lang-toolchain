@@ -134,7 +134,7 @@ from lang.driftc.stage1.call_info import CallInfo, CallSig, CallTarget, CallTarg
 from lang.driftc.call_contract import intrinsic_call_issues
 from lang.driftc.stage1.lambda_validate import validate_lambdas_non_retaining
 from lang.driftc.stage1.non_retaining_analysis import analyze_non_retaining_params
-from lang.driftc.stage1.ref_origins import analyze_ref_origins, origin_summaries_problem
+from lang.driftc.stage1.ref_origins import TOOLCHAIN_PACKAGES, analyze_ref_origins, origin_summaries_problem, package_functions_to_check_again
 from lang.driftc.stage2 import HIRToMIR, make_builder, mir_nodes as M
 from lang.driftc.stage2.mir_lowering_error import MirLoweringError
 from lang.driftc.stage2.ownership_normalization import normalize_ownership_mir
@@ -2652,7 +2652,8 @@ def _collect_external_trait_and_impl_metadata(
 							ptype = decode_type_expr(param.get("type"))
 							params.append(parser_ast.Param(name=pname, type_expr=ptype))
 						ret_type = decode_type_expr(method.get("return_type"))
-						if ret_type is None:
+						# A method that always throws (`fn throw_self(self: Self) throws;`) declares no return type.
+						if ret_type is None and not bool(method.get("declared_terminal_throws", False)):
 							continue
 						methods.append(
 							parser_ast.TraitMethodSig(
@@ -13243,7 +13244,7 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 	# (which runs post-MIR re-checks).
 	_events.phase_start("typecheck_funcs")
 	_typecheck_sigs = signatures_by_id_all if signatures_by_id_all else signatures_by_id
-	for fn_id, hir_block in list(normalized_hirs_by_id.items()):
+	def _check_function_body(checker: TypeChecker, fn_id: FunctionId, hir_block: H.HBlock):
 		# Build param type map from signatures when available.
 		param_types: dict[str, "TypeId"] = {}
 		param_mutable: dict[str, bool] | None = None
@@ -13266,7 +13267,7 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 		for mod_name, chain in provenance_by_name.items():
 			visibility_by_id[module_ids.setdefault(mod_name, len(module_ids))] = chain
 		direct_imports = set(module_deps.get(fn_module_name, set())) if isinstance(module_deps, dict) else None
-		result = type_checker.check_function(
+		return checker.check_function(
 			fn_id,
 			hir_block,
 			param_types=param_types,
@@ -13290,8 +13291,28 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 			signatures_by_id=signatures_by_id_all,
 			function_keys_by_fn_id=pass1_function_keys,
 		)
+	for fn_id, hir_block in list(normalized_hirs_by_id.items()):
+		result = _check_function_body(type_checker, fn_id, hir_block)
 		type_diags.extend(result.diagnostics)
 		typed_fns[fn_id] = result.typed_fn
+	# An interface method called in a function of a package may reach an implementation the package was built without. The
+	# summaries the package carries for its generic functions do not know it, so the origin analysis gets their typed
+	# bodies instead, with a checker of its own: nothing else of this compilation sees these bodies (they are type-checked per instance later).
+	_checked_again: dict[FunctionId, object | None] = {}
+	if external_template_keys_by_fn_id and not type_diags:
+		_template_bodies: dict[FunctionId, H.HBlock] = {_t_fn_id: external_template_hirs_by_key[_t_key] for _t_fn_id, _t_key in external_template_keys_by_fn_id.items() if _t_key in external_template_hirs_by_key and _t_fn_id not in typed_fns and not getattr(signatures_by_id_all.get(_t_fn_id), "is_intrinsic", False)}
+		_other_bodies: dict[FunctionId, H.HBlock] = {_o_fn_id: _o_body for _o_fn_id, _o_body in normalized_hirs_by_id.items() if _o_fn_id in _pkg_hir_loaded or (getattr(type_table, "module_packages", None) or {}).get(_o_fn_id.module) in TOOLCHAIN_PACKAGES}
+		_again = package_functions_to_check_again(_template_bodies, _other_bodies, signatures_by_id_all, type_table)
+		if _again:
+			from lang.driftc.stage1.node_ids import iter_hir_walk
+			_template_checker = TypeChecker(type_table=semantic_world.type_table, allow_unsafe=bool(getattr(args, "allow_unsafe", False)), unsafe_trusted_modules=unsafe_trusted_modules, pkg_unsafe_modules=_pkg_unsafe_modules, semantic_world=semantic_world, source_modules=_source_mods_main)
+			for fn_id in _again:
+				result = _check_function_body(_template_checker, fn_id, normalize_hir(copy.deepcopy(_template_bodies[fn_id])))
+				for _node in iter_hir_walk(result.typed_fn.body):
+					# A closure holds what it captured; the package carries only the written captures of a lambda.
+					if isinstance(_node, H.HLambda) and not _node.captures:
+						discover_captures(_node, match_consumes=match_consumes_capture(result.typed_fn.binding_types, type_table), captured_whole=roots_captured_whole(result.typed_fn.binding_types, type_table))
+				_checked_again[fn_id] = None if any(d.severity == "error" for d in result.diagnostics) else result.typed_fn
 	_events.phase_end("typecheck_funcs")
 	# (boundary markers already cleared pre-type-check above)
 	if _pkg_hir_loaded and drift_debug.enabled("pkg_hir"):
@@ -13354,7 +13375,7 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 	# One origin analysis checks the return and store rules of every function: a value that holds a reference may not be
 	# returned or stored past what the reference points at (`stage1/ref_origins.py`). It covers the lambda bodies too. It
 	# runs after the capture checks above, which name an escaping callback more precisely.
-	origin_diags = analyze_ref_origins(typed_fns, signatures_by_id_all, type_table=type_table, function_keys_by_fn_id=pass1_function_keys, external_summaries=_pkg_origin_summaries, package_functions=external_template_keys_by_fn_id, summaries_out=_origin_summaries_out)
+	origin_diags = analyze_ref_origins(typed_fns, signatures_by_id_all, type_table=type_table, function_keys_by_fn_id=pass1_function_keys, external_summaries=_pkg_origin_summaries, package_functions=external_template_keys_by_fn_id, checked_again=_checked_again, summaries_out=_origin_summaries_out)
 	if origin_diags:
 		_assert_all_phased(origin_diags, context="typecheck")
 		if args.json:

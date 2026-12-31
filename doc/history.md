@@ -2010,6 +2010,61 @@ rejected when the instance is compiled, in the function's body.  A check-only ru
 
 Pinned by `lang/tests/driver/test_package_struct_requires.py`.
 
+### An interface implementation of the program is seen by the generic functions of a package
+
+**LANGUAGE_BUG: a reference kept by an implementation the package did not know was not reported (use after free).**
+A package carries what a call of its generic functions does to references.  That was
+computed when the package was built, with the interface implementations written by then:
+
+```drift
+// package acme.lib; the only implementation of Sink here keeps nothing
+pub fn feed<T>(s: &mut Sink, h: &Handle, x: T) nothrow -> T { s.put(h); return move x; }
+
+// the program
+implement lib.Sink for Keeper { pub fn put(self: &mut Keeper, h: &lib.Handle) nothrow -> Void { self.h = h; } .. }
+fn hold(s: &mut lib.Sink) nothrow -> Int { val h = lib.Handle(tag = 42); return lib.feed<type Int>(s, h, 0); }
+```
+
+`hold` compiled, and `s.tag()` after it read the dead frame.  It is now rejected at the
+call: `cannot store a reference to 'h' through parameter 's': 'h' does not outlive the call`.
+
+- When any function of a package, generic or not, calls a method with the name of a method
+  that an interface implementation outside that package has (in the program or in another
+  package), the compiler type-checks the generic functions of the packages again and
+  computes what they do to references with every implementation of the program.  A generic
+  function that reaches the method through another function is covered, whether that
+  function is generic or not, also across packages.
+- When the package function gives a local of its own to the method and the new
+  implementation keeps it, the error is in the body of the package function, and the
+  message ends with `(in a function of package 'acme.lib', with the interface
+  implementations of this program)`.  As for a function that is not generic, it is
+  reported whether or not the program calls the function.
+- If the body of a package function cannot be type-checked in the program that uses it, a
+  call of it is an error (`the program implements an interface that a package calls, and
+  the body of the called package function '..' cannot be checked with that implementation`).
+- **A call of an interface method named `call`** was judged as the call of a callback, in
+  any program: `s.call(h)` with an implementation that keeps `h` was accepted.  It is
+  now judged by the implementations, as for every other method name.
+- A trait method that always throws (`fn throw_self(self: Self) throws;`) was dropped when
+  the trait was read from a package, so a generic function that calls it on a type
+  variable did not type-check against the package.  It is read now.
+
+A program that implements no interface whose method names a package calls compiles as before.
+Otherwise the second check costs time: about 1.5 s for all generic functions of the stdlib
+package (measured on one machine).
+
+**Not covered.** A trait method called on a type variable (`require T is Put`) is still
+judged by its parameter types.  An implementation that keeps its argument through a `&self`
+receiver (in a `core.Cell`) is not seen when the stdlib is used as a package, nor by a
+check-only run; a full build with the stdlib from source reports it.
+
+**Migration.** Code that is now rejected kept a reference past its referent; let the
+implementation keep an owned value, or pass it something that lives as long as the
+interface value does.  The package format is unchanged, so neither `PAYLOAD_VERSION` nor
+`DRIFT_RT_ABI_VERSION` changes, and packages need no rebuild.
+
+Tests: `lang/tests/driver/test_package_interface_implementations.py`.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

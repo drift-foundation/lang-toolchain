@@ -68,6 +68,20 @@ the package to be rebuilt. A call of a generic function of a package that
 the list has no entry for is an error too (`MSG_PACKAGE_NO_SUMMARY`). There is
 no second way to read a package.
 
+A summary read from a package knows the interface implementations its own
+build had. The program that uses the package may have more: its own, or those
+of another package. When any function of a package, generic or not, calls a
+method that such an implementation has, the driver type-checks the generic
+functions of the packages again (`package_functions_to_check_again`) and hands
+their bodies to the analysis like those of the program (`checked_again`): the
+summaries are computed anew, with every implementation of the program. (The
+functions that are not generic are type-checked in every program that uses the
+package.) All generic functions are checked, not only the callers of the
+method: one that calls a function that calls the method has a summary that
+depends on it too. When a body
+cannot be checked here, its summary is not used, and a call of the function is
+an error (`MSG_PACKAGE_NOT_CHECKED`).
+
 A lambda body is checked where it is written, as a function of its own: its
 parameters are the parameters, its returns are held against its own result
 type, and the variables of the enclosing function that it uses outlive it.
@@ -161,8 +175,7 @@ analysis neither accepts what it did not follow nor goes on without end.
 
 Not followed, and accepted: a callee that cannot be looked into is taken to
 call a closure it is handed with what it was handed, not with a local of its
-own; a summary read from a package was computed with the interface
-implementations of the package's own build; storage that two handles share
+own; storage that two handles share
 (a clone of an `Arc` that a callee made and handed out some other way than
 as its result for that argument, the two halves of a channel) is not known
 to be one storage, so a store through one handle is not seen through the
@@ -170,7 +183,7 @@ other.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Iterable, Mapping
 
 from lang.driftc.core.diagnostics import Diagnostic
@@ -180,6 +193,7 @@ from lang.driftc.core.types_core import ContainsRef, TypeId, TypeKind, TypeTable
 from lang.driftc.stage1 import hir_nodes as H
 from lang.driftc.stage1.call_info import CallTargetKind, IntrinsicKind
 from lang.driftc.stage1.closures import HCaptureKind
+from lang.driftc.stage1.node_ids import iter_hir_walk
 
 Atom = tuple
 
@@ -245,6 +259,9 @@ MSG_RETAIN_UNTRACED = "value passed to retaining parameter '{target}' may hold a
 MSG_STORE_NO_PLACE = "internal compiler error: the escape analysis cannot name the place this assignment writes; the program is not accepted (MVP escape rule)"
 MSG_SCOPE_UNKNOWN = "internal compiler error: the escape analysis does not know how long {what} lives; the program is not accepted (MVP escape rule)"
 MSG_PACKAGE_NO_SUMMARY = "the package of the called function '{name}' carries no origin summary for it; rebuild the package with this compiler (MVP escape rule)"
+MSG_PACKAGE_NOT_CHECKED = "the program implements an interface that a package calls, and the body of the called package function '{name}' cannot be checked with that implementation; the program is not accepted (MVP escape rule)"
+# Appended to a violation found in the body of a package function that is checked again.
+MSG_IN_PACKAGE_SUFFIX = " (in a function of package '{package}', with the interface implementations of this program)"
 MSG_CALL_RETURNS_LOCAL = "call result holds a reference to a local of the called function, which does not outlive the call (MVP escape rule)"
 MSG_CALL_GENERIC_KEEPS = "the called generic function keeps a reference to a local of its own longer than that local when a type argument holds a reference, as one does at this call (MVP escape rule)"
 MSG_CALL_TOO_DEEP = "this call applies callables inside callables more than {limit} levels deep; the compiler cannot follow references through it (MVP escape rule)"
@@ -426,6 +443,7 @@ class RefOriginAnalysis:
 		lenient: bool = False,
 		external_summaries: Mapping[FunctionId, object] | None = None,
 		package_functions: Iterable[FunctionId] = (),
+		checked_again: Mapping[FunctionId, object | None] | None = None,
 	) -> None:
 		self.type_table = type_table
 		# The program already has type errors. Its typed bodies may be incomplete, so a form the analysis cannot
@@ -463,6 +481,12 @@ class RefOriginAnalysis:
 		# The generic functions of the loaded packages. Each must have a summary: a call of one that has none is an error
 		# (`_FnPass._summary_of`), never judged by its parameter types alone.
 		self.package_functions: frozenset[FunctionId] = frozenset(package_functions)
+		# Generic functions of packages whose bodies are analysed here, because the implementations the package was built
+		# with are not all there are (`package_functions_to_check_again`). What the package said about them is not used.
+		# None: the body could not be checked; a call of the function is an error.
+		self.checked_again: Mapping[FunctionId, object | None] = checked_again or {}
+		for fn_id in self.checked_again:
+			self.summaries.pop(fn_id, None)
 
 	# ── summaries in a package ───────────────────────────────────────────
 
@@ -646,7 +670,8 @@ class RefOriginAnalysis:
 		return family
 
 	def dispatch_targets(self, ty: TypeId | None, method_name: str) -> list[FunctionId] | None:
-		"""The analysed implementations a call of an interface method may reach. None when they cannot all be looked into.
+		"""The analysed implementations a call of an interface method may reach: empty when none is written, None when they
+		cannot all be looked into (also when `ty` is not an interface).
 
 		The program is whole: every type that implements the interface is declared in it. An implementation is matched
 		by the name of the interface it is written for; a name the block did not qualify matches every interface of
@@ -674,7 +699,7 @@ class RefOriginAnalysis:
 			if target is None:
 				return None
 			targets.append(target)
-		return targets or None
+		return targets
 
 	def pointee(self, ty: TypeId | None) -> TypeId | None:
 		if ty is None:
@@ -778,7 +803,7 @@ class RefOriginAnalysis:
 	def analyze_program(self, typed_fns: Mapping[FunctionId, object]) -> list[Diagnostic]:
 		"""Compute the summaries of all functions to a fixed point, then check every function."""
 		passes: dict[FunctionId, _FnPass] = {}
-		for fn_id, typed_fn in typed_fns.items():
+		for fn_id, typed_fn in [*typed_fns.items(), *((f, t) for f, t in self.checked_again.items() if t is not None and f not in typed_fns)]:
 			if getattr(typed_fn, "body", None) is None or self.declared_summary(fn_id) is not None or self._is_bodiless(fn_id):
 				continue
 			try:
@@ -823,6 +848,9 @@ class RefOriginAnalysis:
 				if not self.lenient:
 					raise
 				continue
+			if fn_id in self.checked_again and fn_id not in typed_fns:
+				package = _package_of_module(self.type_table, fn_id.module)
+				p.diagnostics = [replace(d, message=d.message + MSG_IN_PACKAGE_SUFFIX.format(package=package), code=None) for d in p.diagnostics]
 			diagnostics.extend(p.diagnostics)
 		self._analysed = list(passes)
 		return diagnostics
@@ -1935,6 +1963,9 @@ class _FnPass:
 		indirect = kind is CallTargetKind.INDIRECT
 		# How an interface method takes its receiver; None for every other call.
 		self_mode: str | None = None
+		# The implementations that a call of an interface method named `call` may reach.
+		call_targets: list[FunctionId] | None = []
+		call_self_mode: str | None = None
 		if isinstance(expr, H.HMethodCall) and expr.method_name == "call" and summary is None and kind in (CallTargetKind.INDIRECT, CallTargetKind.TRAIT, None):
 			# `f.call(args)` on a closure or a callback: the receiver is the callee value, not a parameter.
 			indirect = True
@@ -1942,6 +1973,10 @@ class _FnPass:
 			slots = {i - 1: e for i, e in slots.items() if i > 0}
 			if len(sig_params) == len(slots) + 1:
 				sig_params = sig_params[1:]
+			# `call` may also be a method of an interface with written implementations: the call may do what they do.
+			call_self_mode = self.an.interface_self_mode(self.expr_types.get(expr.receiver.node_id), "call")
+			if call_self_mode is not None:
+				call_targets = self.an.dispatch_targets(self.expr_types.get(expr.receiver.node_id), "call")
 		elif indirect and isinstance(expr, H.HMethodCall):
 			recv_ty = self.expr_types.get(expr.receiver.node_id)
 			self_mode = self.an.interface_self_mode(recv_ty, expr.method_name)
@@ -1951,9 +1986,7 @@ class _FnPass:
 			targets = self.an.dispatch_targets(recv_ty, expr.method_name) if self_mode is not None else None
 			if targets:
 				# The call reaches one of the implementations: it may do what any of them does.
-				self.callees.update(targets)
-				found = [self._summary_of(t, _first_span(expr)) or _EMPTY_SUMMARY for t in targets]
-				summary = OriginSummary(ret=frozenset().union(*(f.ret for f in found)), stores=frozenset().union(*(f.stores for f in found)), retained=frozenset().union(*(f.retained for f in found)))
+				summary = self._dispatch_summary(targets, _first_span(expr))
 				indirect = False
 		callee_value: set = self._eval(callee_expr) if callee_expr is not None else set()
 		n = (max(slots) + 1) if slots else 0
@@ -2002,6 +2035,19 @@ class _FnPass:
 			mut_pos = {i for i, ty in enumerate(arg_types) if self._takes_mut(ty)}
 			result = set(callee_value) | self._reach(callee_value)
 			result |= self._call_through(callee_value, args, span, mut_pos=mut_pos)
+			if call_targets is None or call_targets:
+				receiver_ty = self.expr_types.get(callee_expr.node_id)
+				receiver = callee_value
+				if receiver_ty is None or self.tt.get(receiver_ty).kind is not TypeKind.REF:
+					place = self._place(callee_expr)
+					receiver = set(place[0]) if place is not None else self._temp(callee_expr, callee_value)
+				if call_targets is None:
+					# An implementation that cannot be looked into: judged by the parameter types, as for other method names.
+					dispatched = self._conservative_summary([receiver_ty, *arg_types], (0,) if call_self_mode == "mut" else (), (0,) if call_self_mode == "shared" else ())
+				else:
+					dispatched = self._dispatch_summary(call_targets, span)
+				self._apply_retaining(None, dispatched, [receiver, *args], span)
+				result |= self._apply_summary(dispatched, [receiver, *args], span)
 			return self._call_result(expr, result, span)
 		if indirect:
 			# A method behind an interface whose implementations cannot all be looked into.
@@ -2011,6 +2057,12 @@ class _FnPass:
 			summary = self._conservative_summary(arg_types, force_mut, never_mut)
 		self._apply_retaining(callee_id if callee_id is not None else symbol, summary, args, span)
 		return self._call_result(expr, self._apply_summary(summary, args, span, cond=self._type_args_hold(expr, callee_id, info)), span)
+
+	def _dispatch_summary(self, targets: list[FunctionId], span: Span | None) -> OriginSummary:
+		"""A call of an interface method reaches one of these implementations: it may do what any of them does."""
+		self.callees.update(targets)
+		found = [self._summary_of(t, span) or _EMPTY_SUMMARY for t in targets]
+		return OriginSummary(ret=frozenset().union(*(f.ret for f in found)), stores=frozenset().union(*(f.stores for f in found)), retained=frozenset().union(*(f.retained for f in found)))
 
 	def _takes_mut(self, ty: TypeId | None) -> bool:
 		"""A parameter type through which the callee can store a reference: `&mut` to something that can hold one."""
@@ -2261,9 +2313,12 @@ class _FnPass:
 
 	def _summary_of(self, callee_id: FunctionId, span: Span | None) -> OriginSummary | None:
 		"""The summary of a called function; None when it has none. A generic function of a package without one is an
-		error: its body is not here, and the package that analysed it must say what a call does."""
+		error: its body is not here, and the package that analysed it must say what a call does. So is one whose body had
+		to be checked again here and could not be."""
 		summary = self.an.summaries.get(callee_id)
-		if summary is None and callee_id in self.an.package_functions and self.report and not self.an.lenient:
+		if summary is None and callee_id in self.an.checked_again and self.report and not self.an.lenient:
+			self._diag(MSG_PACKAGE_NOT_CHECKED.format(name=callee_id.name), span)
+		elif summary is None and callee_id in self.an.package_functions and self.report and not self.an.lenient:
 			self._diag(MSG_PACKAGE_NO_SUMMARY.format(name=callee_id.name), span)
 		return summary
 
@@ -2495,6 +2550,55 @@ class _FnPass:
 				self._retain(args[idx], span, names[idx] if idx < len(names) else "?")
 
 
+def _package_of_module(type_table: TypeTable, module: str | None) -> str | None:
+	return (getattr(type_table, "module_packages", None) or {}).get(module)
+
+
+# Packages of the toolchain: they use no other package.
+TOOLCHAIN_PACKAGES = ("std", "lang.core")
+
+
+def _called_method_names(body: H.HBlock) -> set[str]:
+	"""The names of all methods a body calls, by itself or in a lambda (`x.name(..)`, `Type::name(..)`)."""
+	names: set[str] = set()
+	for node in iter_hir_walk(body):
+		if isinstance(node, H.HMethodCall):
+			names.add(node.method_name)
+		elif isinstance(node, H.HQualifiedMember):
+			names.add(node.member)
+	return names
+
+
+def package_functions_to_check_again(generic_bodies: Mapping[FunctionId, H.HBlock], other_bodies: Mapping[FunctionId, H.HBlock], signatures_by_id: Mapping[FunctionId, object], type_table: TypeTable) -> list[FunctionId]:
+	"""The generic functions of the loaded packages whose summaries may miss an interface implementation of this program.
+
+	`generic_bodies`: the untyped bodies of the generic functions of the packages. `other_bodies`: the bodies of every
+	other function a generic function of a package may reach: those of the packages that are not generic, and the
+	stdlib's when it is compiled from source. They have summaries of their own here, but a generic function that calls
+	one still has the summary its package computed. A package saw the implementations written in it. An implementation written anywhere else (in the program, in another package) may be new to it. If a function of a
+	package calls a method with the name of a method of such an implementation, the summaries of that package, and of
+	every package that may use it, are not to be relied on. Only names are compared: the bodies are not typed yet, so a
+	method of another type with that name counts too, which costs time and nothing else.
+	"""
+	interfaces = {schema.name for schema in type_table.interface_bases.values()}
+	implementers: dict[str, set[str | None]] = {}
+	for fn_id, sig in signatures_by_id.items():
+		method = getattr(sig, "method_name", None)
+		if method and getattr(sig, "impl_trait_name", None) in interfaces and not getattr(sig, "is_wrapper", False):
+			implementers.setdefault(method, set()).add(_package_of_module(type_table, fn_id.module))
+	if not implementers:
+		return []
+	affected: set[str | None] = set()
+	for fn_id, body in [*generic_bodies.items(), *other_bodies.items()]:
+		package = _package_of_module(type_table, fn_id.module)
+		if package not in affected and any(implementers.get(name, set()) - {package} for name in _called_method_names(body)):
+			affected.add(package)
+	if not affected:
+		return []
+	in_toolchain = any(package in TOOLCHAIN_PACKAGES for package in affected)
+	return [fn_id for fn_id in generic_bodies if in_toolchain or _package_of_module(type_table, fn_id.module) not in TOOLCHAIN_PACKAGES]
+
+
 def _atom_obj_problem(obj: object) -> str | None:
 	if not isinstance(obj, list) or len(obj) != 2 or not isinstance(obj[0], str):
 		return "an atom that is not a [kind, value] pair"
@@ -2543,19 +2647,21 @@ def analyze_ref_origins(
 	lenient: bool = False,
 	external_summaries: Mapping[FunctionId, object] | None = None,
 	package_functions: Iterable[FunctionId] = (),
+	checked_again: Mapping[FunctionId, object | None] | None = None,
 	summaries_out: dict[FunctionId, dict] | None = None,
 ) -> list[Diagnostic]:
 	"""Run the origin analysis over all typed function bodies, lambda bodies included, and return the violations.
 
 	`lenient`: the program already has type errors; see `RefOriginAnalysis`. `external_summaries`: what the loaded
 	packages say about their functions, for those whose body is not in `typed_fns`. `package_functions`: the generic
-	functions of the loaded packages; a call of one that has no summary is an error. `summaries_out` receives the
-	summaries of the functions analysed here, in the form a package carries them."""
-	analysis = RefOriginAnalysis(type_table=type_table, signatures_by_id=signatures_by_id, function_keys_by_fn_id=function_keys_by_fn_id, lenient=lenient, external_summaries=external_summaries, package_functions=package_functions)
+	functions of the loaded packages; a call of one that has no summary is an error. `checked_again`: the typed bodies of
+	those that had to be type-checked here (`package_functions_to_check_again`), None for one that could not be.
+	`summaries_out` receives the summaries of the functions analysed here, in the form a package carries them."""
+	analysis = RefOriginAnalysis(type_table=type_table, signatures_by_id=signatures_by_id, function_keys_by_fn_id=function_keys_by_fn_id, lenient=lenient, external_summaries=external_summaries, package_functions=package_functions, checked_again=checked_again)
 	diagnostics = analysis.analyze_program(typed_fns)
 	if summaries_out is not None:
 		summaries_out.update(analysis.export_summaries())
 	return diagnostics
 
 
-__all__ = ["OriginSummary", "RefOriginAnalysis", "analyze_ref_origins"]
+__all__ = ["TOOLCHAIN_PACKAGES", "OriginSummary", "RefOriginAnalysis", "analyze_ref_origins", "package_functions_to_check_again"]
