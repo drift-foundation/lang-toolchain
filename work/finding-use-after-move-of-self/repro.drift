@@ -1,0 +1,5 @@
+module main;
+struct D { pub n: Int, pub s: String }
+fn eat(d: D) nothrow -> Int { return d.n; }
+implement D { pub fn twice(self: D) nothrow -> Int { val a = eat(move self); return a * 10 + self.s.byte_length(); } }
+pub fn main() nothrow -> Int { val d = D(n = 4, s = "aa" + "bb"); return (move d).twice(); }

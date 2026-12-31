@@ -12,8 +12,9 @@ Scope:
 - Adds explicit borrow handling (& / &mut) with shared-vs-mut conflicts.
 - Loan lifetimes: a reference held by a binding keeps its loans until the last
   use of the binding (liveness); temporary borrows end with their call,
-  condition or expression statement. Other forms (a reference inside a value)
-  are function-wide or not tracked.
+  condition or expression statement. A boxed callback (`core.callbackN`) that is
+  bound by `val` holds the loans of its lambda as a reference does. Other forms
+  (a reference inside a value) are function-wide or not tracked.
 - A block nested in an expression (match arm, `try` expression arm, unsafe
   expression) is checked as a flow of its own (`_run_flow`) whose exits join the
   state of the enclosing block.
@@ -579,48 +580,53 @@ class BorrowChecker:
 				return True
 		return False
 
-	def _boxed_error_captures(self, expr: H.HExpr) -> List[Tuple[C.HCapture, Place, Span]]:
-		"""The captures through which a call that boxes a lambda (`core.callback0(| | => e.n)`) points at a caught error.
+	def _boxed_borrows(self, expr: H.HExpr) -> List[Tuple[C.HCapture, Place, Span]]:
+		"""The captures through which a call that boxes a lambda (`core.callback0(| | => d.s.byte_length())`) points at a value.
 
-		That is a borrowed capture of the error, and any capture of a reference to it (`val p = &e;`): by borrow or by value, the
-		box reads the error through it.  Other values that a boxed lambda points at are not tracked here.
+		That is a borrowed capture (`&d.s`, or `&mut c` for a lambda that writes `c`), and any capture of a reference
+		(`val p = &d;`): by borrow or by value, the box reads `d` through it.  A captured value that holds a reference inside it
+		(`Optional::Some(&d)` in a struct) has no loan that the box could take over.
 		"""
 		if not isinstance(expr, H.HCall) or self.binding_types is None:
 			return []
 		found: List[Tuple[C.HCapture, Place, Span]] = []
-		is_error = roots_captured_whole(self.binding_types, self.type_table)
 		for lam in [*expr.args, *(kw.value for kw in expr.kwargs)]:
 			if not isinstance(lam, H.HLambda) or not getattr(lam, "capture_as_move", False):
 				continue
 			for cap in lam.captures:
-				if not is_error(cap.key.root_local) or (cap.kind is not C.HCaptureKind.REF and not self._is_ref_binding_id(int(cap.key.root_local))):
+				if cap.kind not in (C.HCaptureKind.REF, C.HCaptureKind.REF_MUT) and not self._is_ref_binding_id(int(cap.key.root_local)):
 					continue
 				place = self._place_from_capture_key(cap.key)
 				if place is not None:
 					found.append((cap, place, cap.span if cap.span.line is not None else self._best_effort_expr_span(lam)))
 		return found
 
-	def _boxed_error_loans(self, state: _FlowState, expr: H.HExpr) -> Set[Loan]:
-		"""The loans that the box made by `expr` needs up to its last use: on what it borrows, and on the errors behind that.
+	def _boxed_loans(self, state: _FlowState, expr: H.HExpr) -> Set[Loan]:
+		"""The loans that the box made by `expr` needs up to its last use: on what it borrows, and on what is behind that.
 
-		Without them the error could be moved, or sent on by `rethrow`, while the box holds its address.  With `val p = &e;` the
-		box may be used after the last use of `p` itself, so it takes over the loan of `p` on `e`.
+		Without them the value could be moved or written (a caught error also sent on by `rethrow`) while the box holds its
+		address.  With `val p = &d;` the box may be used after the last use of `p` itself, so it takes over the loan of `p` on
+		`d`.  What it only borrows `&` it cannot write through.
 		"""
 		loans: Set[Loan] = set()
-		for cap, place, span in self._boxed_error_captures(expr):
-			if cap.kind is C.HCaptureKind.REF:
-				loans.add(Loan(place=place, kind=LoanKind.SHARED, origin_span=span))
-			loans |= self._loans_through_ref(state, place, is_mut=False)
+		for cap, place, span in self._boxed_borrows(expr):
+			if cap.kind in (C.HCaptureKind.REF, C.HCaptureKind.REF_MUT) and self._state_for(state, place) is PlaceState.VALID:
+				loans.add(Loan(place=place, kind=LoanKind.MUT if cap.kind is C.HCaptureKind.REF_MUT else LoanKind.SHARED, origin_span=span))
+			loans |= self._loans_through_ref(state, place, is_mut=cap.kind is not C.HCaptureKind.REF)
 		return loans
+
+	def _boxes_caught_error(self, expr: H.HExpr) -> bool:
+		"""True if `expr` boxes a lambda that points at a caught error."""
+		return any(roots_captured_whole(self.binding_types, self.type_table)(cap.key.root_local) for cap, _place, _span in self._boxed_borrows(expr))
 
 	def _boxes_only_error_borrows(self, expr: H.HExpr, lam: H.HLambda) -> bool:
 		"""True if `expr` boxes `lam` with any number of parameters, and all that `lam` borrows are caught errors.
 
-		Such a box is transparent, like those of `_CALLBACK_WRAPPER_NAMES`: `_boxed_error_loans` guards what it borrows, and
+		Such a box is transparent, like those of `_CALLBACK_WRAPPER_NAMES`: `_boxed_loans` guards what it borrows, and
 		`validate_lambdas_non_retaining` (for an explicit `&e`, `_check_boxed_error_escape`) where it goes.  A wrapper of three or
-		more parameters whose lambda borrows anything else is still an escape, because no loan guards that.
+		more parameters whose lambda borrows anything else is still reported as an escape, also where it stays local.
 		"""
-		return bool(self._boxed_error_captures(expr)) and not self._has_ref_valued_capture(lam) and all(
+		return self._boxes_caught_error(expr) and not self._has_ref_valued_capture(lam) and all(
 			cap.kind not in (C.HCaptureKind.REF, C.HCaptureKind.REF_MUT) or roots_captured_whole(self.binding_types, self.type_table)(cap.key.root_local) for cap in lam.captures
 		)
 
@@ -630,7 +636,7 @@ class BorrowChecker:
 		The compiler makes such a box for a lambda passed to a callback parameter, with any number of parameters and also for a
 		method.  Implicit captures are checked by `validate_lambdas_non_retaining`, which leaves explicit borrows to this pass.
 		"""
-		if not self._boxed_error_captures(arg):
+		if not self._boxes_caught_error(arg):
 			return
 		lam = next(a for a in arg.args if isinstance(a, H.HLambda))
 		if lam.explicit_captures is None:
@@ -641,7 +647,7 @@ class BorrowChecker:
 			return
 		required = self._effective_escape_level(fn_id, sig, param_index) if param_index is not None else EscapeLevel.THREAD
 		from_unannotated = self._is_unannotated_param(fn_id, sig, param_index) if param_index is not None else True
-		self._check_lambda_escape_level(lam, state, required, span, from_unannotated=from_unannotated)
+		self._check_lambda_escape_level(lam, state, required, span, from_unannotated=from_unannotated, boxed=True)
 
 	def _captured_loan_binding_ids(self, lam: H.HLambda) -> set:
 		"""Return the set of ref_binding_ids for REF/REF_MUT captures in lam."""
@@ -803,8 +809,9 @@ class BorrowChecker:
 				return False
 		return True
 
-	def _check_lambda_escape_level(self, lam: H.HLambda, state: _FlowState, required: EscapeLevel, span: Span, from_unannotated: bool = False) -> None:
-		"""Validate that lam can satisfy required escape level; emit diagnostic if not."""
+	def _check_lambda_escape_level(self, lam: H.HLambda, state: _FlowState, required: EscapeLevel, span: Span, from_unannotated: bool = False, boxed: bool = False) -> None:
+		"""Validate that lam can satisfy required escape level; emit diagnostic if not.  Else take its loans, unless it is
+		`boxed` by the argument itself: visiting the box checks its borrows, and the call holds what the box carries."""
 		lambda_level = self._lambda_escape_level(lam, state)
 		if lambda_level < required:
 			if (required == EscapeLevel.SCOPED and lambda_level == EscapeLevel.LOCAL
@@ -813,12 +820,13 @@ class BorrowChecker:
 				# SCOPED level: run scope-escape check before emitting an error.
 				# If the captured places are provably alive across the scope call, accept.
 				if self._check_lambda_scope_escape(lam, state, self._current_stmt_index, self._current_block_stmts, span):
-					self._add_lambda_capture_loans(state, lam)
+					if not boxed:
+						self._add_lambda_capture_loans(state, lam)
 					return
 				# _check_lambda_scope_escape already emitted E_ESCAPE_SCOPE
 				return
 			self._report_escape_violation(lam, state, required, lambda_level, span, from_unannotated=from_unannotated)
-		elif required <= EscapeLevel.LOCAL:
+		elif required <= EscapeLevel.LOCAL and not boxed:
 			self._add_lambda_capture_loans(state, lam)
 
 	def _report_lambda_escape_if_borrowed(self, lam: H.HLambda, *, span: Span) -> None:
@@ -1486,6 +1494,42 @@ class BorrowChecker:
 			state.loans = {ln for ln in state.loans if ln.ref_binding_id != place.base.local_id}
 			self._bind_loans(state, place.base.local_id, loans)
 
+	def _reference_to_place(self, place: Place) -> Optional[Place]:
+		"""The last reference that is dereferenced to reach `place`, also implicitly (`p.n`); None if there is none."""
+		ref: Optional[Place] = None
+		ty = self.fn_types.get(place.base)
+		for i, proj in enumerate(place.projections):
+			td = self.type_table.get(ty) if ty is not None else None
+			is_ref = td is not None and td.kind is TypeKind.REF
+			if is_ref or isinstance(proj, DerefProj):
+				ref = Place(place.base, place.projections[:i])
+			if is_ref and not isinstance(proj, DerefProj):
+				ty = td.param_types[0] if td.param_types else None
+			ty = self._project_type(ty, proj) if ty is not None else None
+		return ref
+
+	def _reject_write_through_moved_ref(self, state: _FlowState, place: Place, span: Span) -> bool:
+		"""
+		Report an assignment that reaches `place` through a reference that was moved.  True when reported.
+
+		`*p = v` does not read `*p`, but it does read `p`.  A boxed lambda that uses `p: &mut T` takes it by move.
+		"""
+		ref = self._reference_to_place(place)
+		if ref is None or self._state_for(state, ref) is not PlaceState.MOVED:
+			return False
+		self._diagnostic(f"use after move of '{user_facing_binding_name(place.base.name)}'", span, code="E_USE_AFTER_MOVE")
+		return True
+
+	def _set_written(self, state: _FlowState, place: Place) -> None:
+		"""
+		`place` holds a value after a write to it.
+
+		Behind a reference that is so for as long as the reference is valid.  No entry is made for it: that would hide a later
+		move of the reference.
+		"""
+		if place in state.place_states or self._reference_to_place(place) is None:
+			self._set_state(state, place, PlaceState.VALID)
+
 	def _reject_write_while_borrowed(self, state: _FlowState, place: Place, span: Span | None = None) -> bool:
 		"""
 		Enforce the MVP "freeze while borrowed" rule.
@@ -1593,8 +1637,8 @@ class BorrowChecker:
 			parts = [*expr.args, *(kw.value for kw in expr.kwargs)]
 		if parts:
 			return {ln for part in parts for ln in self._carried_loans(state, part)}
-		if self._boxed_error_captures(expr):
-			return self._boxed_error_loans(state, expr)
+		if self._boxed_borrows(expr):
+			return self._boxed_loans(state, expr)
 		if isinstance(expr, H.HCall) and expr.origin == "for_iter":
 			return {replace(ln, inside=True, by_iterator=True) for ln in self._iterated_loans(state, expr.args[0])}
 		if isinstance(expr, H.HCall) and expr.origin == "for_next":
@@ -2444,8 +2488,8 @@ class BorrowChecker:
 				if not self._reject_write_while_borrowed(state, b_place, getattr(b_place_expr, "loc", Span())):
 					return
 				# swap preserves initialized state when it succeeds.
-				self._set_state(state, a_place, PlaceState.VALID)
-				self._set_state(state, b_place, PlaceState.VALID)
+				self._set_written(state, a_place)
+				self._set_written(state, b_place)
 				a_loans, b_loans = self._carried_loans(state, a_place_expr), self._carried_loans(state, b_place_expr)
 				self._rebind_place_loans(state, a_place, b_loans)
 				self._rebind_place_loans(state, b_place, a_loans)
@@ -2469,7 +2513,7 @@ class BorrowChecker:
 					state.loans = state.loans - held
 					if not self._reject_write_while_borrowed(state, place, getattr(place_base, "loc", Span())):
 						return
-					self._set_state(state, place, PlaceState.VALID)
+					self._set_written(state, place)
 					self._result_loans[id(expr)] = self._carried_loans(state, place_base)
 					self._rebind_place_loans(state, place, self._carried_loans(state, new_expr))
 					return
@@ -2489,9 +2533,11 @@ class BorrowChecker:
 				return
 
 			pre_loans = set(state.loans)
-			for cap, place, cap_span in self._boxed_error_captures(expr):
-				if cap.kind is C.HCaptureKind.REF:
-					self._borrow_place(state, place, LoanKind.SHARED, temporary=True, span=cap_span)
+			if self._boxed_borrows(expr):
+				# The loans of the call end with it; the value of the call carries its own (`_boxed_loans`).
+				for lam in [*expr.args, *(kw.value for kw in expr.kwargs)]:
+					if isinstance(lam, H.HLambda):
+						self._add_lambda_capture_loans(state, lam)
 			resolution = self.call_resolutions.get(expr.node_id) if self.call_resolutions is not None else None
 			call_info = self._call_info_for_expr(expr)
 			callee_is_value = True
@@ -2551,7 +2597,7 @@ class BorrowChecker:
 						pi = self._param_index_for_call(sig, arg_index=idx)
 						required = self._effective_escape_level(_call_fn_id, sig, pi) if pi is not None else EscapeLevel.THREAD
 						from_unannotated = self._is_unannotated_param(_call_fn_id, sig, pi) if pi is not None else True
-						self._check_lambda_escape_level(inner_lam, state, required, getattr(inner_lam, "loc", getattr(expr, "loc", Span())), from_unannotated=from_unannotated)
+						self._check_lambda_escape_level(inner_lam, state, required, getattr(inner_lam, "loc", getattr(expr, "loc", Span())), from_unannotated=from_unannotated, boxed=True)
 				else:
 					self._check_boxed_error_escape(state, arg, sig, _call_fn_id, self._param_index_for_call(sig, arg_index=idx) if sig is not None else None, getattr(expr, "loc", Span()))
 				self._visit_call_arg_with_param(
@@ -2577,7 +2623,7 @@ class BorrowChecker:
 						pi = kw_index
 						required = self._effective_escape_level(_call_fn_id, sig, pi) if pi is not None else EscapeLevel.THREAD
 						from_unannotated = self._is_unannotated_param(_call_fn_id, sig, pi) if pi is not None else True
-						self._check_lambda_escape_level(inner_lam, state, required, getattr(inner_lam, "loc", getattr(expr, "loc", Span())), from_unannotated=from_unannotated)
+						self._check_lambda_escape_level(inner_lam, state, required, getattr(inner_lam, "loc", getattr(expr, "loc", Span())), from_unannotated=from_unannotated, boxed=True)
 				self._visit_call_arg_with_param(
 					state,
 					arg_expr=kw.value,
@@ -3222,8 +3268,8 @@ class BorrowChecker:
 							tgt_span = Span.from_loc(tgt_span)
 						if tgt_span.line is None and self._current_stmt_span is not None and self._current_stmt_span.line is not None:
 							tgt_span = self._current_stmt_span
-						if self._reject_write_while_borrowed(state, tgt_place, tgt_span):
-							self._set_state(state, tgt_place, PlaceState.VALID)
+						if not self._reject_write_through_moved_ref(state, tgt_place, tgt_span) and self._reject_write_while_borrowed(state, tgt_place, tgt_span):
+							self._set_written(state, tgt_place)
 					else:
 						tgt_span = getattr(stmt.target, "loc", None)
 						if not isinstance(tgt_span, Span):
@@ -3248,7 +3294,7 @@ class BorrowChecker:
 					self._consume_place_use(state, tgt, tgt_span)
 					# Write the new value.
 					if self._reject_write_while_borrowed(state, tgt, tgt_span):
-						self._set_state(state, tgt, PlaceState.VALID)
+						self._set_written(state, tgt)
 				elif isinstance(stmt, H.HReturn):
 					if stmt.value is not None:
 						if isinstance(stmt.value, H.HLambda):
@@ -3326,8 +3372,8 @@ class BorrowChecker:
 		self._caught_errors_by_block = {}
 		self._collect_caught_errors(block)
 		self._synthetic_ref_binding_ids.clear()
-		# A callback that borrows a caught error holds that borrow as a reference does, up to its last use.
-		self._synthetic_ref_binding_ids.update(int(stmt.binding_id) for stmt in iter_hir_walk(block) if isinstance(stmt, H.HLet) and stmt.binding_id is not None and self._boxed_error_captures(stmt.value))
+		# A callback holds what its lambda borrows borrowed as a reference does, up to its last use.
+		self._synthetic_ref_binding_ids.update(int(stmt.binding_id) for stmt in iter_hir_walk(block) if isinstance(stmt, H.HLet) and stmt.binding_id is not None and self._boxed_borrows(stmt.value))
 		self._result_loans.clear()
 		self._capture_diagnostics.clear()
 		self._next_block_id = 0

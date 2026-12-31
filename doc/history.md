@@ -2065,6 +2065,66 @@ interface value does.  The package format is unchanged, so neither `PAYLOAD_VERS
 
 Tests: `lang/tests/driver/test_package_interface_implementations.py`.
 
+### A local callback keeps what it borrows borrowed
+
+**LANGUAGE_BUG (use after move from safe code).**  A boxed lambda without a `captures(...)`
+list borrows the value it calls a method on, passes to a `&T` parameter, or writes
+(§22.2.1).  Such a callback cannot leave the function, but nothing kept the value alive or
+unchanged while the callback was still to be called:
+
+```drift
+val d = mk(4);
+val cb = core.callback0(| | nothrow => d.s.byte_length());
+val a = eat(move d);
+return a * 10 + cb.call();
+```
+
+This compiled and aborted in `cb.call()` (`String tombstone observed`).  It is
+`cannot move 'd' while borrowed` now.  A binding that holds a callback is treated like one
+that holds a reference: from where the callback is made to its last use, what the lambda
+borrows is borrowed.
+
+- **Shared borrow** (the lambda only looks): the value cannot be moved, written
+  (`cannot write to 'c' while it is borrowed`) or borrowed `&mut` (`xs.push(..)`:
+  `cannot take mutable borrow while borrow active on 'xs'`).  Reading it, and a second
+  callback that only looks, are fine.
+- **Exclusive borrow** (the lambda writes): the value cannot be read, borrowed or captured
+  by a second callback either (`cannot read 'c' while it is mutably borrowed`).
+- **Made after the move**: `cannot borrow from moved or uninitialized 'd'`, as for the same
+  lambda passed straight to a function.
+- **Captured references**: with `val p = &d;`, a callback that uses `p` keeps `d` borrowed
+  after the last use of `p` itself.
+- **Writes through a `&mut` reference that the callback took.**  A boxed lambda that uses
+  `p: &mut T` as a whole (`*p`, `peek(p)`) moves `p` into the callback.  A plain assignment
+  through `p` after that (`*p = 3`, `p.n = 3`, `p[0] = 3`) compiled to a store through a null
+  pointer, also after the callback's last use and after `run(| | => *p)`.  It is
+  `use after move of 'p'` now, as reading `*p` and `*p += 3` were.  Those two were accepted
+  as well when `*p` had been assigned before the callback took `p`; no longer.
+- **In one call**: `run_with(| | => d.s.byte_length(), eat(move d))` is rejected too, for
+  functions, methods and `core.callback1(..).call(..)`.
+
+The rules for where a callback may go are unchanged.
+
+**Migration.**  Call the callback for the last time before the move or the write, in a
+statement of its own (`val k = cb.call(); return k + eat(move d);`: a borrow lasts to the end
+of the statement, as for a reference), or make the callback after it.  To let the callback
+outlive the value, give it its own: `captures(move d)`, `captures(copy x)` or
+`captures(share a)`.  Write through a `&mut` reference before a callback takes it, or bind
+the reference again.  A callback that is never called keeps its borrows to the end of its
+scope, as an unused reference does; a name that starts with `_` does not.
+No `.drift` file in the tree needed a change.
+
+**Not covered.**  A captured struct or array that holds a reference (`captures(move w)` with
+an `Optional<&D>` field in `w`) takes no loan, as such a value takes none outside a lambda
+either.  `core.callback3` to `callback6` still reject a lambda that borrows anything but a
+caught error.
+
+No runtime boundary or package format changed, so `DRIFT_RT_ABI_VERSION` stays 23.
+
+Tests: `lang/tests/driver/test_local_callback_borrow_loans.py` (rejected uses; valid ones
+compiled and run) and the Valgrind lane over the same program,
+`lang/tests/memcheck/test_local_callback_borrow_loans.py`.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`
