@@ -1,4 +1,0 @@
-module main;
-import std.core as core;
-fn one() nothrow -> Int { return 0; }
-pub fn main() nothrow -> Int { val f = one; val cb = core.callback0(f); return cb.call(); }

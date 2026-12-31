@@ -1,6 +1,0 @@
-module main;
-import std.core as core;
-pub struct Tag { pub text: String }
-fn mk(s: String) nothrow -> Tag { return Tag(text = s + "-heap"); }
-fn same(t: &Tag) nothrow -> &Tag { return t; }
-pub fn main() nothrow -> Int { val g = match 1 { default => { same(mk("a")) } }; return g.text.byte_length() - 6; }

@@ -1,4 +1,0 @@
-module main;
-import std.console as console;
-import lib as lib;
-pub fn main() nothrow -> Int { console.println(f"{lib.twice(3)}"); return 0; }

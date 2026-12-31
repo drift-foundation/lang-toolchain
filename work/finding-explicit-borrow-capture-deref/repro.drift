@@ -1,7 +1,0 @@
-module main;
-
-// Expected: exit 3.  Observed: "deref requires a reference value".
-pub fn main() nothrow -> Int {
-	val x = 3;
-	return (| | captures(&x) nothrow => { return *x; })();
-}

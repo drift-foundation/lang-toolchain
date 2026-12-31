@@ -1,6 +1,0 @@
-module main;
-pub fn main() nothrow -> Int {
-	var rows: Array<Array<Int>> = [];
-	rows.push([0, 1, 2]);
-	return rows[0][1] - 1;
-}

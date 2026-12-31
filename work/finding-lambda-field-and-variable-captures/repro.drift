@@ -1,9 +1,0 @@
-module main;
-import std.core as core;
-struct B { pub n: Int, pub s: String }
-fn run(f: core.Callback0<Int>) nothrow -> Int { return f.call(); }
-pub fn main() nothrow -> Int {
-	val a = B(n = 3, s = "a");
-	val b = 5;
-	return run(| | => a.n + b) - 8;
-}

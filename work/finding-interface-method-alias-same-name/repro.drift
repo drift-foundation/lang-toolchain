@@ -1,8 +1,0 @@
-// Expected: compiles and exits 42. Observed: no matching method 'call' for receiver __local__::main.Callback0<Int>
-module main;
-import std.core as core;
-pub struct Callback0<T> { pub v: T }
-pub interface Mk { fn mk(self: &Self) nothrow -> core.Callback0<Int> }
-pub struct W { pub t: Int }
-implement Mk for W { pub fn mk(self: &W) nothrow -> core.Callback0<Int> { return core.callback0(| | nothrow => { return 42; }); } }
-pub fn main() nothrow -> Int { val w = W(t = 1); val b: Mk = w; val cb = b.mk(); return cb.call(); }

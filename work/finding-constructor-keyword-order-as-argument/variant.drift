@@ -1,8 +1,0 @@
-// A variant constructor with named fields out of declaration order. Exits 0 when accepted.
-module main;
-pub struct Res { pub n: Int }
-pub variant V { Full(res: Res, n: Int), Empty }
-pub variant W { Full(s: String, n: Int), Empty }
-fn f(r: Res) nothrow -> Int { val q = V::Full(n = 1, res = move r); return 1; }
-fn g(s: String) nothrow -> Int { val q = W::Full(n = 1, s = s); return 1; }
-pub fn main() nothrow -> Int { return f(Res(n = 3)) + g("a") - 2; }

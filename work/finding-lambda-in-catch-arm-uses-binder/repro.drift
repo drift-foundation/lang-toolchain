@@ -1,9 +1,0 @@
-module main;
-
-pub error Odd { n: Int }
-
-// Expected: exit 6.  Observed: "unknown name 'e'".
-pub fn main() nothrow -> Int {
-	try { throw Odd(n = 6); } catch Odd(e) { return (| | nothrow => { return e.n; })(); } catch { }
-	return 0;
-}

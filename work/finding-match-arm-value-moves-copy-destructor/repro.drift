@@ -1,7 +1,0 @@
-module main;
-import std.core as core;
-import std.console as console;
-pub struct Token { pub n: Int }
-implement core.Copy for Token {}
-implement core.Destructible for Token { pub fn destroy(self: Token) nothrow -> Void { console.println("destroy"); } }
-pub fn main() nothrow -> Int { val o = Token(n = 3); val g = match 1 { default => { o } }; return g.n - o.n; }

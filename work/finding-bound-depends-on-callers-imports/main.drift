@@ -1,3 +1,0 @@
-module main;
-import lib;
-pub fn main() nothrow -> Int { val n = 1; return lib.need<type Int>(n); }

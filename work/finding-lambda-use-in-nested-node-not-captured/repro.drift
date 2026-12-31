@@ -1,8 +1,0 @@
-module main;
-
-// Expected: exit 0.  Observed: "unknown name 'y'".
-pub fn main() nothrow -> Int {
-	val y = 3;
-	val g = (| | nothrow => { val s = f"{y}"; return s.byte_length(); })();
-	return g - 1;
-}

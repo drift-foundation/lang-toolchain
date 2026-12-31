@@ -1,3 +1,0 @@
-# Progress
-
-Open, not started.

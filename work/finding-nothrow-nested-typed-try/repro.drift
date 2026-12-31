@@ -1,5 +1,0 @@
-module main;
-error Boom { n: Int }
-error Other { n: Int }
-fn f(b: Bool) throws -> Int { if b { throw Boom(n = 1); } return 0; }
-pub fn main() nothrow -> Int { try { try { f(true); } catch Other(e) { return 1; } } catch { return 2; } return 0; }

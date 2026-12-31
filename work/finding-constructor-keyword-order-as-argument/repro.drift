@@ -1,5 +1,0 @@
-module main;
-struct P { pub a: Int, pub b: Int }
-fn g(p: P) nothrow -> Int { return p.a * 10 + p.b; }
-fn swapped() nothrow -> Int { return g(P(b = 1, a = 3)); }
-pub fn main() nothrow -> Int { return swapped() == 31 ? 0 : 1; }

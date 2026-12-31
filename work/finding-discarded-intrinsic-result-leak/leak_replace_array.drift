@@ -1,8 +1,0 @@
-module main;
-import std.mem as mem;
-pub fn main() nothrow -> Int {
-	var a: Array<Int> = [1, 2];
-	mem.replace(a, [3, 4]);
-	if a.len != 2 { return 1; }
-	return 0;
-}
