@@ -2400,6 +2400,42 @@ have it.  Functions, trait methods and fields of structs that are not generic ne
 Tests: `lang/tests/driver/test_interface_method_alias_types.py` (compiled and run, also with
 the interface from a package; also the rejected signatures).
 
+### `std.runtime.ScopeGuard` borrows its stack and cannot outlive it
+
+**LANGUAGE_BUG (memory safety).**  `ScopedStack.push` is a safe call, but the
+`ScopeGuard<T>` it returned kept a raw pointer to the stack.  The compiler does
+not treat a raw pointer as a borrow, so a guard could be returned, stored,
+captured or handed out of a block past its stack, and its destructor then popped
+a stack that no longer existed (a guard kept in the thread registry crashed with
+signal 11).
+
+`ScopeGuard<T>` now holds a `&mut ScopedStack<T>`.  The existing rules for values
+that hold a reference apply to it, with no new syntax and no change to the
+compiler: every such escape is a compile error, for example
+`cannot store a reference to 'st' in 'o': 'st' does not live as long as 'o'`.
+
+The guard has new methods, so a scope can use the stack through its guard:
+`push` (a nested scope), `peek`, `peek_mut` and `depth`.
+
+**Not covered.**  A reference inside a struct still takes no loan, and a guard is
+now such a struct.  Moving the stack away while a guard is alive is accepted, and
+so is a reference taken with `st.peek()` or `g.peek()` inside a scope and read
+after the guard has popped the entry.  Using the stack directly while a guard is
+alive (`st.push(..)`, `st.depth()`) also still compiles.
+
+**Migration.**  Code that keeps the guard within the life of its stack needs no
+change, including a function that takes `&mut ScopedStack<T>` and returns the
+guard, and a stack kept in a registry.  Code that is now rejected used the guard
+after its stack: declare the stack in the scope that keeps the guard or in one
+around it, or pass it in as `&mut ScopedStack<T>`.  In new code prefer the
+guard's own methods to the stack's while the guard is alive (`g.push(v)`,
+`g.depth()`): the direct calls conflict with the guard's borrow and will be
+rejected when references in structs take loans.  No in-tree caller changed.
+`DRIFT_RT_ABI_VERSION` stays 23.
+
+Tests: `lang/tests/driver/test_scope_guard_borrows_stack.py` and the e2e case
+`scope_guard_nested_push`.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

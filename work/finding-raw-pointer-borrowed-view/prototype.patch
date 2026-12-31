@@ -1,0 +1,188 @@
+--- base/lang/driftc/core/types_core.py
++++ proto/lang/driftc/core/types_core.py
+@@ -136,6 +136,7 @@
+ 	name: str
+ 	type_expr: GenericTypeExpr
+ 	is_pub: bool = False
++	is_borrowed: bool = False
+ 
+ 
+ @dataclass(frozen=True)
+@@ -965,6 +966,7 @@
+ 		field_names = [f.name for f in fields]
+ 		if len(field_names) != len(td.field_names) or field_names != list(td.field_names):
+ 			raise ValueError("define_struct_schema_fields field names mismatch")
++		self._contains_ref_cache.clear()
+ 		self.struct_bases[struct_id] = StructSchema(
+ 			module_id=schema.module_id,
+ 			name=schema.name,
+@@ -2570,6 +2572,11 @@
+ 		status = self.copy_status(ty)
+ 		return bool(status)
+ 
++	def borrowed_fields(self, ty: TypeId) -> frozenset:
++		"""Names of the raw-pointer fields of struct `ty` that are declared `@borrowed`."""
++		schema = self.get_struct_schema(ty)
++		return frozenset(f.name for f in schema.fields if f.is_borrowed) if schema is not None else frozenset()
++
+ 	def contains_ref(self, ty: TypeId) -> ContainsRef:
+ 		"""
+ 		Can a value of type `ty` hold a reference (`&T` / `&mut T`) anywhere inside it?
+@@ -2648,6 +2655,9 @@
+ 				continue
+ 			if kind is TypeKind.STRUCT:
+ 				struct_inst = self.struct_instances.get(tid)
++				if self.borrowed_fields(tid):
++					found = True
++					break
+ 				if struct_inst is not None:
+ 					stack.extend(struct_inst.field_types)
+ 					stack.extend(struct_inst.type_args)
+--- base/lang/driftc/packages/provisional_dmir_v0.py
++++ proto/lang/driftc/packages/provisional_dmir_v0.py
+@@ -887,6 +887,7 @@
+ 						"name": f.name,
+ 						"type_expr": _encode_generic_type_expr(f.type_expr),
+ 						"is_pub": bool(getattr(f, "is_pub", False)),
++						"is_borrowed": bool(f.is_borrowed),
+ 					}
+ 					for f in schema.fields
+ 				],
+--- base/lang/driftc/packages/type_table_link_v0.py
++++ proto/lang/driftc/packages/type_table_link_v0.py
+@@ -279,6 +279,7 @@
+ 						name=fname,
+ 						type_expr=_decode_generic_type_expr(fty),
+ 						is_pub=is_pub,
++						is_borrowed=bool(fobj["is_borrowed"]),
+ 					)
+ 				)
+ 			type_params: list[str] = []
+--- base/lang/driftc/parser/__init__.py
++++ proto/lang/driftc/parser/__init__.py
+@@ -4474,6 +4474,7 @@
+ 							_f.type_expr, type_params=list(getattr(_s, "type_params", []) or [])
+ 						),
+ 						is_pub=bool(getattr(_f, "is_pub", False)),
++					is_borrowed=bool(getattr(_f, "is_borrowed", False)),
+ 					)
+ 					for _f in getattr(_s, "fields", []) or []
+ 				]
+@@ -6218,6 +6219,7 @@
+ 						name=f.name,
+ 						type_expr=_generic_type_expr_from_parser(f.type_expr, type_params=type_params),
+ 						is_pub=bool(getattr(f, "is_pub", False)),
++					is_borrowed=bool(getattr(f, "is_borrowed", False)),
+ 					)
+ 				)
+ 			if type_params:
+--- base/lang/driftc/parser/ast.py
++++ proto/lang/driftc/parser/ast.py
+@@ -9,6 +9,7 @@
+     name: str
+     type_expr: "TypeExpr"
+     is_pub: bool = False
++    is_borrowed: bool = False
+ 
+ 
+ @dataclass
+--- base/lang/driftc/parser/grammar.lark
++++ proto/lang/driftc/parser/grammar.lark
+@@ -45,6 +45,7 @@
+ TOMBSTONE.2: /@tombstone\b/
+ TEST_BUILD_ONLY.2: /@test_build_only\b/
+ INTRINSIC.2: /@intrinsic\b/
++BORROWED.2: /@borrowed\b/
+ MATCH.2: /match\b/
+ DEFAULT.2: /default\b/
+ # Note: `>>=` must be recognized before `>>` (longest match).
+@@ -393,7 +394,7 @@
+ struct_body: tuple_struct | block_struct
+ tuple_struct: "(" struct_field_list? ")"
+ struct_field_list: struct_field (COMMA struct_field)*
+-struct_field: PUB? NAME COLON type_expr
++struct_field: borrowed_marker? PUB? NAME COLON type_expr
+ block_struct: "{" TERMINATOR* (block_field TERMINATOR*)* "}"
+ block_field: struct_field [COMMA]
+ 
+@@ -422,6 +423,7 @@
+ tombstone_marker: TOMBSTONE
+ test_build_only_marker: TEST_BUILD_ONLY
+ intrinsic_marker: INTRINSIC
++borrowed_marker: BORROWED
+ variant_fields: "(" [variant_field_list] ")"
+ variant_field_list: variant_field (COMMA variant_field)*
+ variant_field: NAME COLON type_expr
+--- base/lang/driftc/parser/parser.py
++++ proto/lang/driftc/parser/parser.py
+@@ -2890,7 +2890,7 @@
+     name_token = next(child for child in tree.children if isinstance(child, Token) and child.type == "NAME")
+     type_node = next(child for child in tree.children if isinstance(child, Tree) and _name(child) == "type_expr")
+     is_pub = any(isinstance(child, Token) and child.type == "PUB" for child in tree.children)
+-    return StructField(name=name_token.value, type_expr=_build_type_expr(type_node), is_pub=is_pub)
++    return StructField(name=name_token.value, type_expr=_build_type_expr(type_node), is_pub=is_pub, is_borrowed=any(isinstance(c, Tree) and _name(c) == "borrowed_marker" for c in tree.children))
+ 
+ 
+ def _build_import_stmt(tree: Tree) -> ImportStmt:
+--- base/lang/driftc/stage1/ref_origins.py
++++ proto/lang/driftc/stage1/ref_origins.py
+@@ -1146,6 +1146,24 @@
+ 				out.add(a)
+ 		return out, saw_raw
+ 
++	def _writes_borrowed_field(self, target: object) -> bool:
++		if isinstance(target, H.HPlaceExpr) and target.projections and isinstance(target.projections[-1], H.HPlaceField):
++			cur = self._place(H.HPlaceExpr(base=target.base, projections=target.projections[:-1])) if len(target.projections) > 1 else self._place(target.base)
++			name = target.projections[-1].name
++		elif isinstance(target, H.HField):
++			cur, name = self._place(target.subject), target.name
++		else:
++			return False
++		if cur is None:
++			return False
++		ty = self._auto_deref(*cur)[1]
++		return ty is not None and name in self.tt.borrowed_fields(ty)
++
++	@staticmethod
++	def _as_borrow(atoms: Iterable[Atom]) -> set:
++		"""A raw pointer put in a `@borrowed` field: what it aliases, the struct borrows."""
++		return {("L", a[1]) if a[0] == "H" else _A(a[1]) if a[0] == "HA" else a for a in atoms}
++
+ 	@staticmethod
+ 	def _through_raw(atoms: Iterable[Atom]) -> set:
+ 		out: set = set()
+@@ -1500,6 +1518,8 @@
+ 		elif isinstance(stmt, H.HAssign):
+ 			origin = self._eval(stmt.value)
+ 			place = self._place(stmt.target)
++			if self._writes_borrowed_field(stmt.target):
++				origin = self._as_borrow(origin)
+ 			span = _first_span(stmt, stmt.target, getattr(stmt.target, "base", None), stmt.value)
+ 			if place is None:
+ 				# Not a place the analysis can name: what is written there cannot be checked.
+@@ -1986,8 +2006,12 @@
+ 		span = _first_span(expr, getattr(expr, "receiver", None), getattr(expr, "fn", None), *arg_exprs)
+ 		if kind is CallTargetKind.CONSTRUCTOR:
+ 			result: set = set()
+-			for origin in args:
+-				result |= origin
++			borrowed = self.tt.borrowed_fields(self.expr_types.get(expr.node_id)) if self.expr_types.get(expr.node_id) is not None else frozenset()
++			names = self.an.struct_fields(self.expr_types[expr.node_id])[0] if borrowed else []
++			kw_names = {id(kw.value): kw.name for kw in kw_exprs}
++			for idx, origin in enumerate(args):
++				name = kw_names.get(id(slots.get(idx))) or (names[idx] if idx < len(names) else None)
++				result |= self._as_borrow(origin) if name in borrowed else origin
+ 			return result
+ 		if isinstance(callee_expr, H.HLambda) and callee_expr.node_id is not None:
+ 			# A lambda called where it is written: its own summary says what the call does.
+--- base/stdlib/std/runtime/runtime.drift
++++ proto/stdlib/std/runtime/runtime.drift
+@@ -78,7 +78,7 @@
+ ///
+ /// **See also:** `ScopedStack`, `ScopedStack.push`.
+ pub struct ScopeGuard<T> {
+-	stack_ptr: mem.Ptr<ScopedStack<T>>,
++	@borrowed stack_ptr: mem.Ptr<ScopedStack<T>>,
+ 	active: Bool
+ }
+ 

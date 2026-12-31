@@ -1,0 +1,4 @@
+{
+  "description": "a nested scope is pushed through the guard of the outer scope; every heap String is dropped once, also after a direct pop",
+  "exit_code": 0
+}

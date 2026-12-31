@@ -1,0 +1,73 @@
+module main;
+
+import std.runtime as rt;
+
+fn _inner(g: &mut rt.ScopeGuard<String>) nothrow -> Int {
+	var g2 = g.push("in" + "ner");
+	if g2.depth() != 2 {
+		return 1;
+	}
+	val g3 = g2.push("inner" + "most");
+	match g3.peek() {
+		Some(v) => {
+			if v.len != 9 {
+				return 2;
+			}
+		},
+		None => { return 3; }
+	}
+	return 0;
+}
+
+fn _outer(st: &mut rt.ScopedStack<String>) nothrow -> Int {
+	var g = st.push("out" + "er");
+	val rc = _inner(g);
+	if rc != 0 {
+		return rc;
+	}
+	if g.depth() != 1 {
+		return 4;
+	}
+	match g.peek_mut() {
+		Some(v) => { *v = "re" + "placed"; },
+		None => { return 5; }
+	}
+	match g.peek() {
+		Some(v2) => {
+			if v2.len != 8 {
+				return 6;
+			}
+		},
+		None => { return 7; }
+	}
+	return 0;
+}
+
+fn _drained(st: &mut rt.ScopedStack<String>) nothrow -> Int {
+	val g = st.push("a" + "b");
+	match st.pop() {
+		Some(v) => {
+			if v.len != 2 {
+				return 8;
+			}
+		},
+		None => { return 9; }
+	}
+	return 0;
+}
+
+pub fn main() nothrow -> Int {
+	var st = rt.scoped_stack<type String>();
+	val rc = _outer(st);
+	if rc != 0 {
+		return rc;
+	}
+	if not st.is_empty() {
+		return 10;
+	}
+	val rc2 = _drained(st);
+	if rc2 != 0 {
+		return rc2;
+	}
+	return st.depth();
+}

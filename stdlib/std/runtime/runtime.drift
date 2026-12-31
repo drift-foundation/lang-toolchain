@@ -72,14 +72,16 @@ pub struct ScopedStack<T> {
 /// RAII guard returned by `ScopedStack.push`.
 ///
 /// On drop, pops the corresponding entry from the underlying stack.
-/// The guard holds a raw pointer back to the stack; the stack must
-/// outlive every outstanding guard.  Mark the guard inactive only
-/// via destruction — there is no explicit "release" method.
+/// The guard is an exclusive borrow of the stack: it holds a
+/// `&mut ScopedStack<T>`, so the compiler rejects a guard that is
+/// returned, stored or captured past its stack.  While the guard
+/// lives, use the stack through it (`push`, `peek`, `peek_mut`,
+/// `depth`).  There is no explicit "release" method; dropping the
+/// guard pops the entry.
 ///
-/// **See also:** `ScopedStack`, `ScopedStack.push`.
+/// **See also:** `ScopedStack`, `ScopedStack.push`, `ScopeGuard.push`.
 pub struct ScopeGuard<T> {
-	stack_ptr: mem.Ptr<ScopedStack<T>>,
-	active: Bool
+	stack: &mut ScopedStack<T>
 }
 
 /// Thrown by strict registry-lookup helpers (`expect<T>`,
@@ -146,13 +148,14 @@ implement<T> ScopedStack<T> {
 	/// must be dropped in LIFO order; otherwise pops will not match
 	/// the originally-pushed values.
 	///
-	/// **See also:** `ScopedStack.pop`, `ScopeGuard`.
+	/// The guard borrows the stack.  Use `ScopeGuard.push` for a
+	/// nested scope and the guard's `peek` / `depth` to read the
+	/// stack while the guard lives.
+	///
+	/// **See also:** `ScopedStack.pop`, `ScopeGuard`, `ScopeGuard.push`.
 	pub fn push(self: &mut ScopedStack<T>, value: T) nothrow -> ScopeGuard<T> {
 		self.items.push(move value);
-		unsafe {
-			val p = mem.ptr_from_ref_mut<type ScopedStack<T>>(self);
-			return ScopeGuard<type T>(stack_ptr = p, active = true);
-		}
+		return ScopeGuard<type T>(stack = self);
 	}
 
 	/// Pops the top value from the stack and returns it, or `None`
@@ -196,25 +199,41 @@ implement<T> ScopedStack<T> {
 	}
 }
 
+implement<T> ScopeGuard<T> {
+	/// Pushes `value` onto the guarded stack and returns the guard of
+	/// the nested scope.  Drop the nested guard before this one, or the
+	/// entries are popped in the wrong order.
+	///
+	/// **See also:** `ScopedStack.push`.
+	pub fn push(self: &mut ScopeGuard<T>, value: T) nothrow -> ScopeGuard<T> {
+		return self.stack.push(move value);
+	}
+
+	/// Returns a shared reference to the top value of the guarded
+	/// stack, or `None` if it was drained with `ScopedStack.pop`.
+	pub fn peek(self: &ScopeGuard<T>) nothrow -> Optional<&T> {
+		return self.stack.peek();
+	}
+
+	/// Returns a mutable reference to the top value of the guarded
+	/// stack, or `None` if it was drained with `ScopedStack.pop`.
+	pub fn peek_mut(self: &mut ScopeGuard<T>) nothrow -> Optional<&mut T> {
+		return self.stack.peek_mut();
+	}
+
+	/// Returns the current depth of the guarded stack.
+	pub fn depth(self: &ScopeGuard<T>) nothrow -> Int {
+		return self.stack.depth();
+	}
+}
+
 implement<T> core.Destructible for ScopeGuard<T> {
-	pub fn destroy(var self: ScopeGuard<T>) nothrow -> Void {
-		if not self.active {
-			return;
-		}
-		self.active = false;
-		unsafe {
-			if mem.ptr_is_null<type ScopedStack<T>>(self.stack_ptr) {
-				return;
-			}
-			val p = cast<mem.Ptr<Byte> >(self.stack_ptr);
-			var raw = mem.rawbuffer_from_parts<type ScopedStack<T>>(p, 1);
-			val st = mem.ptr_at_mut<type ScopedStack<T>>(raw, 0);
-			match st.pop() {
-				Some(v) => {
-					core.drop_value<type T>(move v);
-				},
-				None => {
-				}
+	pub fn destroy(self: ScopeGuard<T>) nothrow -> Void {
+		match self.stack.pop() {
+			Some(v) => {
+				core.drop_value<type T>(move v);
+			},
+			None => {
 			}
 		}
 		return;
