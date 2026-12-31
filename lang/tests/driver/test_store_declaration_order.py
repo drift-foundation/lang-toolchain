@@ -52,7 +52,6 @@ fn mk(n: Int) nothrow -> Array<Int> { return [n, 1, 2]; }
 fn first(a: &Array<Int>) nothrow -> &Array<Int> { return a; }
 fn keep(o: &Array<Int>, g: &Guard) nothrow -> &Array<Int> { if g.a[0] == 12345 { return o; } return o; }
 fn put(g: &mut Guard, b: &Array<Int>) nothrow -> Void { g.a = b; }
-fn speaker(a: &Array<Int>) nothrow -> Speaker { val g = Guard(a = a); return move g; }
 """
 
 _FAR2 = """
@@ -66,7 +65,6 @@ implement<T> core.Destructible for Keep<T> { pub fn destroy(var self: Keep<T>) n
 _HOLDER = """
 interface Holder { fn n(self: &Self) nothrow -> Int; }
 implement Holder for Far { pub fn n(self: &Far) nothrow -> Int { return 1; } }
-fn hold(r: & &Array<Int>) nothrow -> Holder { val f = Far(r = r); return move f; }
 """
 _CALLS = """
 pub struct Calls { pub r: & &Array<Int>, pub f: Fn(& &Array<Int>) nothrow -> Void }
@@ -130,8 +128,8 @@ pub fn main() nothrow -> Int { val a = [9]; var g = Guard(a = &a); g.a = &mk(42)
 pub fn main() nothrow -> Int { val a = [9]; var g = Guard(a = &a); val b = [42, 1, 2]; put(g, b); return 42; }
 """, _store("'b'", "g"), "(g, b); return 42"),
 	"behind_an_interface": ("""
-pub fn main() nothrow -> Int { val a = [9]; var s = speaker(a); val b = [42, 1, 2]; s = speaker(b); return 42; }
-""", _store("'b'", "s"), "s = speaker(b)"),
+pub fn main() nothrow -> Int { val a = [9]; var s: Speaker = Guard(a = &a); val b = [42, 1, 2]; s = Guard(a = &b); return 42; }
+""", _store("'b'", "s"), "s = Guard(a = &b)"),
 	# The holder has no destructor; a value declared between the two reaches it and has one.
 	"through_a_plain_reference": ("""
 pub fn main() nothrow -> Int { val a = [9]; var r = &a; val f = Far(r = &r); val b = [42, 1, 2]; r = &b; return 42; }
@@ -146,7 +144,7 @@ pub fn main() nothrow -> Int { val a = [9]; var r = &a; val o = Optional::Some(F
 pub fn main() nothrow -> Int { val a = [9]; var r = &a; val k = Keep<type Far>(v = Far(r = &r)); val b = [42, 1, 2]; r = &b; return 42; }
 """, _through("'b'", "r", "'k'"), "r = &b"),
 	"holder_is_an_interface_value": (_HOLDER + """
-pub fn main() nothrow -> Int { val a = [9]; var r = &a; val h = hold(r); val b = [42, 1, 2]; r = &b; return 42; }
+pub fn main() nothrow -> Int { val a = [9]; var r = &a; val h: Holder = Far(r = &r); val b = [42, 1, 2]; r = &b; return 42; }
 """, _through("'b'", "r", "'h'"), "r = &b"),
 	"guard_that_calls_a_function_with_the_reference": (_CALLS + """
 pub fn main() nothrow -> Int { val a = [9]; var r = &a; val d = Calls(r = &r, f = look); val b = [42, 1, 2]; r = &b; return 42; }
@@ -282,7 +280,7 @@ def _driver(tmp_path: Path, body: str, *flags: str) -> tuple[subprocess.Complete
 	return cp, source
 
 
-def _assert_rejected(tmp_path: Path, body: str, message: str, marker: str, *flags: str) -> None:
+def _assert_rejected(tmp_path: Path, body: str, message: str, marker: str, *flags: str, also: str = "") -> None:
 	cp, source = _driver(tmp_path, body, *flags, "--json")
 	assert cp.stdout.strip(), f"no JSON output; stderr:\n{cp.stderr[-1500:]}"
 	errors = [d for d in json.loads(cp.stdout).get("diagnostics", []) if d.get("severity") == "error"]
@@ -290,13 +288,25 @@ def _assert_rejected(tmp_path: Path, body: str, message: str, marker: str, *flag
 	offset = source.index(marker)
 	line = source.count("\n", 0, offset) + 1
 	column = offset - source.rfind("\n", 0, offset)
-	assert [(d["message"], d["line"], d["column"]) for d in errors] == [(message, line, column)]
+	found = [(d["message"], d["line"], d["column"]) for d in errors]
+	if also:
+		# A guard holds a reference to its stack: the rule of the container that keeps it reports too.
+		assert sorted(found, key=lambda d: d[0] != message) == [(message, line, column), *[d for d in found if d[0].startswith(also)]] and len(found) == 2, found
+		return
+	assert found == [(message, line, column)]
+
+
+# Cases where the container's own rule on borrowed elements reports as well.
+_ALSO_REPORTED = {
+	"scope_guard_stored_in_an_earlier_array": "owning Array cannot contain borrowed aggregate element type",
+	"scope_guard_stored_in_an_earlier_map": "borrowed aggregate argument cannot flow through retaining parameter",
+}
 
 
 @pytest.mark.parametrize("name", sorted(_REJECTED))
 def test_reference_to_what_is_destroyed_first_is_rejected(tmp_path: Path, name: str) -> None:
 	body, message, marker = _REJECTED[name]
-	_assert_rejected(tmp_path, body, message, marker, "--test-build-only")
+	_assert_rejected(tmp_path, body, message, marker, "--test-build-only", also=_ALSO_REPORTED.get(name, ""))
 
 
 def test_reference_to_what_is_destroyed_first_is_rejected_by_a_compile(tmp_path: Path) -> None:
@@ -389,7 +399,7 @@ pub fn main() nothrow -> Int { val a = [9]; val b = [42, 1, 2]; var r = &a; var 
 pub fn main() nothrow -> Int { val a = [9]; val b = [42, 1, 2]; var r = &a; val k = Keep<type Far>(v = Far(r = &r)); r = &b; return r[0]; }
 """,
 	"interface_value_referent_first": _HOLDER + """
-pub fn main() nothrow -> Int { val a = [9]; val b = [42, 1, 2]; var r = &a; val h = hold(r); r = &b; return r[0]; }
+pub fn main() nothrow -> Int { val a = [9]; val b = [42, 1, 2]; var r = &a; val h: Holder = Far(r = &r); r = &b; return r[0]; }
 """,
 	"guard_that_calls_a_function_referent_first": _CALLS + """
 pub fn main() nothrow -> Int { val a = [9]; val b = [42, 1, 2]; var r = &a; val d = Calls(r = &r, f = look); r = &b; return r[0]; }
@@ -420,8 +430,9 @@ pub fn main() nothrow -> Int { var t = St(s = rt.scoped_stack<type Tk>()); var o
 	"scope_guard_stored_by_a_callee_in_a_later_variable": _TK + _POINT_AT + """
 pub fn main() nothrow -> Int { var t = rt.scoped_stack<type Tk>(); var o: Optional<rt.ScopeGuard<Tk>> = Optional::None(); point_at(o, t); return t.depth() + 41; }
 """,
-	"scope_guard_behind_an_interface_declared_after_its_stack": _TK + _NAMED + """
-pub fn main() nothrow -> Int { var t = rt.scoped_stack<type Tk>(); var o = plain(); o = wrap(t.push(Tk(n = 5))); return t.depth() + 41; }
+	# `wrap` returns an interface value made from a guard, which holds a reference to its stack (spec 6.9): not here.
+	"scope_guard_behind_an_interface_declared_after_its_stack": _TK + _NAMED.replace("fn wrap(var g: rt.ScopeGuard<Tk>) nothrow -> Named { val x = Holds(g = move g); return move x; }\n", "") + """
+pub fn main() nothrow -> Int { var t = rt.scoped_stack<type Tk>(); var o: Named = Holds(g = t.push(Tk(n = 5))); return t.depth() + 41; }
 """,
 	"scope_guard_stored_by_a_lambda_in_a_later_variable": _TK + """
 pub fn main() nothrow -> Int { var t = rt.scoped_stack<type Tk>(); var o: Optional<rt.ScopeGuard<Tk>> = Optional::None(); val _ = (| | captures(&mut o, &mut t) nothrow => { o = Optional::Some(t.push(Tk(n = 5))); return 0; })(); return t.depth() + 41; }

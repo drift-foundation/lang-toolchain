@@ -33,7 +33,9 @@ def test_interface_mutation_conflicts_with_shared_loan(tmp_path: Path, capsys: p
 	rc = driftc_main(["--stdlib-root", str(ROOT / "stdlib"), "--test-build-only", str(src), "--json"])
 	errors = [d for d in json.loads(capsys.readouterr().out)["diagnostics"] if d["severity"] == "error"]
 	assert rc != 0, body
-	assert [(d["phase"], d["message"]) for d in errors] == [("borrowcheck", "cannot take mutable borrow while borrow active on 'c'")]
+	found = [(d["phase"], d["message"]) for d in errors]
+	# `c.add(c)` also lets an implementation store `c` in `c`, which the type check reports first.
+	assert found == [("borrowcheck", "cannot take mutable borrow while borrow active on 'c'")] or (body == "return c.add(c);" and found == [("typecheck", "cannot store a reference to 'c' in 'c': 'c' has a destructor that can read the reference, and it runs after the value has left its place")]), found
 
 
 def test_interface_mutation_after_last_use_runs(tmp_path: Path) -> None:

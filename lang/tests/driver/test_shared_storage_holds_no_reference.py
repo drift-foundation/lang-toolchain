@@ -104,7 +104,7 @@ _REJECTED: dict[str, tuple[str, str, str]] = {
 pub fn main() nothrow -> Int {
 	var halves = conc.channel<type Optional<&Array<Int>>>();
 	var rx = halves.take_receiver();
-	{ val tx = halves.take_sender(); val b = [42, 1, 2]; val _ = tx.send(Optional::Some(&b)); }
+	{ val b = [42, 1, 2]; val tx = halves.take_sender(); val _ = tx.send(Optional::Some(&b)); }
 	val _c = clobber(7);
 	match rx.recv() { Ok(o) => { return head(o); }, Err(_) => { return 1; } }
 }
@@ -202,8 +202,8 @@ pub fn main() nothrow -> Int {
 	var halves = conc.channel<type Src>();
 	var rx = halves.take_receiver();
 	{
-		val tx = halves.take_sender();
 		val b = [42, 1, 2];
+		val tx = halves.take_sender();
 		val s: Src = Slot(v = Optional::Some(&b));
 		val _ = tx.send(move s);
 	}
