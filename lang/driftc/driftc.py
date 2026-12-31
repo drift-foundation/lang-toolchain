@@ -13555,6 +13555,7 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 				module_name=module_name,
 				signatures=signatures_by_id_all,
 				visible_modules=visible_modules,
+				visible_modules_by_module=visible_module_names_by_name,
 			)
 			trait_diags.extend(res.diagnostics)
 	if trait_diags:

@@ -344,6 +344,8 @@ class TypeTable:
 		# Package identity for module-scoped type keys.
 		self.package_id: str | None = None
 		self.module_packages: dict[str, str] = {}
+		# Names of the types each module exports; a module that is missing is one nothing is known about.
+		self.exported_types_by_module: dict[str, frozenset[str]] = {}
 		# Modules compiled from source in the current compilation unit.
 		# Used by codegen to distinguish same-unit cross-package calls
 		# (no ABI boundary) from true cross-package calls (ABI boundary).

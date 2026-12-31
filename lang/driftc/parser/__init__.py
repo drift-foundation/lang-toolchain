@@ -3487,6 +3487,16 @@ def parse_drift_workspace_to_hir(
 			},
 		}
 
+	# Method visibility needs to know which types are private to their module.
+	exported_types_by_module: dict[str, frozenset[str]] = {}
+	for exports_by_module in (external_module_exports or {}, module_exports):
+		for mid, exp in exports_by_module.items():
+			if mid == "lang.core":
+				continue
+			type_kinds = exp.get("types") if isinstance(exp, dict) else None
+			if isinstance(type_kinds, dict):
+				exported_types_by_module[mid] = frozenset(n for names in type_kinds.values() for n in names)
+
 	# Resolve imports and build a dependency graph.
 	#
 	# MVP rule: import bindings are module-scoped (one file per module). Module
@@ -5422,6 +5432,7 @@ def parse_drift_workspace_to_hir(
 		for block in module.func_hirs.values():
 			assign_callsite_ids(block, start=0)
 
+	shared_type_table.exported_types_by_module = exported_types_by_module
 	shared_type_table.set_source_manager(source_manager)
 	_set_active_source_manager(prev_source_manager)
 	return modules, shared_type_table, exc_catalog, module_exports, deps, diagnostics

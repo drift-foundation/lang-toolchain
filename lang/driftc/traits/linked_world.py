@@ -1,7 +1,7 @@
 # vim: set noexpandtab: -*- indent-tabs-mode: t -*-
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Iterable, Mapping, Sequence
 
 from lang.driftc.core.diagnostics import Diagnostic
@@ -57,10 +57,29 @@ class LinkedWorld:
 
 	trait_worlds: Mapping[str, TraitWorld]
 	global_world: TraitWorld
+	_impl_worlds: dict[tuple[frozenset[str], int], TraitWorld] = field(default_factory=dict, compare=False, repr=False)
 
 	def visible_world(self, module_names: Iterable[str]) -> TraitWorld:
 		names = set(module_names)
 		return merge_trait_worlds(world for name, world in self.trait_worlds.items() if name in names)
+
+	def impl_world(self, module_names: Iterable[str]) -> TraitWorld:
+		"""The world in which a module that sees `module_names` asks whether a type implements a trait.
+
+		An impl in the module of the trait or of the target type comes with that trait or type and always counts,
+		whatever is imported.  An impl in any other module counts only when that module is in `module_names`.
+		"""
+		names = frozenset(module_names)
+		# ConstShare synthesis adds impls after linking, so the number of impls is part of the key.
+		key = (names, len(self.global_world.impls))
+		world = self._impl_worlds.get(key)
+		if world is None:
+			world = merge_trait_worlds(
+				module_world if name in names else replace(module_world, impls=[impl for impl in module_world.impls if name in (impl.trait.module, impl.target.module)])
+				for name, module_world in self.trait_worlds.items()
+			)
+			self._impl_worlds[key] = world
+		return world
 
 
 @dataclass(frozen=True)

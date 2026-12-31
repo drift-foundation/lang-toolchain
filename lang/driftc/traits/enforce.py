@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Set, Tuple
 
 from lang.driftc.core.diagnostics import Diagnostic
 from lang.driftc.core.span import Span
@@ -209,7 +209,7 @@ def enforce_struct_requires(
 		module_packages=require_env.module_packages,
 	)
 	base_visible = set(visible_modules) if visible_modules is not None else None
-	world = linked_world.global_world if base_visible is None else linked_world.visible_world(base_visible)
+	world = linked_world.global_world if base_visible is None else linked_world.impl_world(base_visible)
 	for ty in used_types:
 		ty_norm = normalize_type_key(
 			ty,
@@ -244,6 +244,7 @@ def enforce_fn_requires(
 	module_name: str,
 	signatures: Dict[FunctionId, object],
 	visible_modules: Iterable[str] | None = None,
+	visible_modules_by_module: Mapping[str, Iterable[str]] | None = None,
 ) -> TraitEnforceResult:
 	diags: List[Diagnostic] = []
 	exprs: List[H.HExpr] = []
@@ -283,7 +284,7 @@ def enforce_fn_requires(
 	seen: Set[Tuple[FunctionId, Tuple[TypeKey, ...], Tuple[TypeKey, ...]]] = set()
 	symbol_to_id = {function_symbol(fid): fid for fid in signatures.keys()}
 	base_visible = set(visible_modules) if visible_modules is not None else None
-	world = linked_world.global_world if base_visible is None else linked_world.visible_world(base_visible)
+	world = linked_world.global_world if base_visible is None else linked_world.impl_world(base_visible)
 
 	def _infer_type_args_from_call(sig: object, arg_type_ids: List[object]) -> Dict[TypeParamId, object] | None:
 		type_params = list(getattr(sig, "type_params", []) or [])
@@ -369,19 +370,9 @@ def enforce_fn_requires(
 		req = require_env.requires_by_fn.get(fn_id)
 		if req is None:
 			continue
-		if base_visible is not None:
-			trait_mods: Set[str] = set()
-			for atom in _extract_conjunctive_facts(req):
-				trait_key = trait_key_from_expr(
-					atom.trait,
-					default_module=module_name,
-					default_package=require_env.default_package,
-					module_packages=require_env.module_packages,
-				)
-				if trait_key.module:
-					trait_mods.add(trait_key.module)
-			if trait_mods:
-				world = linked_world.visible_world(base_visible | trait_mods)
+		if base_visible is not None and visible_modules_by_module is not None:
+			# What the module that declares the bound sees counts as well.
+			world = linked_world.impl_world(base_visible | set(visible_modules_by_module.get(callee_mod, ())))
 		env = Env(
 			assumed_true=set(assumed_true),
 			default_module=callee_mod,
@@ -548,7 +539,7 @@ def enforce_fn_requires(
 					code="E_REQUIREMENT_NOT_SATISFIED",
 					severity="error",
 					span=getattr(expr, "loc", Span()),
-					notes=[f"requirement_expr={_trait_expr_label(req, require_env, default_module=module_name)}"],
+					notes=[f"requirement_expr={_trait_expr_label(req, require_env, default_module=callee_mod)}"],
 				)
 			)
 	return TraitEnforceResult(diags)

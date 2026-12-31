@@ -562,55 +562,64 @@ def _candidate_visible(cand: CallableDecl, *, visible_modules_set: set, current_
 	return (cand.module_id in visible_modules_set and cand.visibility.is_public) or (current_module_id is not None and cand.module_id == current_module_id)
 
 
-# Prelude visibility for pub methods on builtin/prelude types.
+def _member_method_visible(cand: CallableDecl, *, current_module_id: int | None) -> bool:
+	"""Whether an inherent or interface method may be called from this module (spec 7.0.1).
+
+	A `pub` method is accessible outside its module, whatever the caller imports.  A private method is accessible only in
+	its own module.  Whether the type itself is visible is a separate question (`_enclosing_type_private_to`).
+	"""
+	return cand.visibility.is_public or (current_module_id is not None and cand.module_id == current_module_id)
+
+
+def _enclosing_type_private_to(target_type_id: TypeId | None, type_table: object, *, current_module_name: str | None) -> tuple[str, str] | None:
+	"""(type name, module) when a method's enclosing type is not exported by its module and the caller is another module (spec 7.0.1).
+
+	A caller can hold a value of such a type without naming it, e.g. as the result of a `pub` method.
+	"""
+	if target_type_id is None:
+		return None
+	td = type_table.get(target_type_id)
+	while td.kind is TypeKind.REF and td.param_types:
+		td = type_table.get(td.param_types[0])
+	if td.kind not in (TypeKind.STRUCT, TypeKind.VARIANT, TypeKind.INTERFACE) or td.module_id is None or td.module_id == current_module_name:
+		return None
+	exported = type_table.exported_types_by_module.get(td.module_id)
+	if exported is None or td.name in exported:
+		return None
+	return td.name, td.module_id
+
+
+def _private_type_note(private_type: tuple[str, str]) -> str:
+	return f"type '{private_type[0]}' is private to module '{private_type[1]}'"
+
+
+def _trait_method_visible(cand: CallableDecl, trait_key: object | None, type_table: object, *, visible_modules_set: set, current_module_id: int | None) -> bool:
+	"""Whether the module of a trait impl method is visible to the caller; whether the trait is in scope is a separate question (spec 5.6.1).
+
+	An impl in the module of the trait or of the target type comes with that trait or type, which the caller already has.
+	Any other module must be visible to the caller.
+	"""
+	if _candidate_visible(cand, visible_modules_set=visible_modules_set, current_module_id=current_module_id) or _is_prelude_type_method(cand, type_table):
+		return True
+	impl_module = getattr(cand.fn_id, "module", None)
+	if impl_module is None or not cand.visibility.is_public:
+		return False
+	if getattr(trait_key, "module", None) == impl_module:
+		return True
+	return cand.impl_target_type_id is not None and type_table.get(cand.impl_target_type_id).module_id == impl_module
+
+
+# Prelude visibility for pub trait methods on builtin/prelude types.
+# (Inherent and interface methods need no exemption: `_member_method_visible`.)
 #
 # Builtin types (String, Int, Array, Optional, …) are always available without
-# import.  Their core methods — defined in known stdlib modules — must also be
-# visible without an explicit import.  The predicate gates on BOTH the target
-# type (module_id in {None, "lang.core"}) AND the defining module (must be a
-# known stdlib implementation module).  This prevents user-defined
-# `implement String { … }` blocks from gaining unintended cross-module
-# visibility.
-#
-# Narrow std.core exemption (K28): `Result` is a conceptually-prelude
-# variant — values of `Result<T, E>` appear in every consumer that calls
-# a fallible package function — but it lives under module_id "std.core"
-# rather than the lang.core/builtin scope.  Without an exemption,
-# calling inherent methods on a package-returned `Result` requires the
-# consumer to `import std.core` redundantly.  We allow-list *only*
-# `Result` by name; do **not** broaden this to "all of std.core" —
-# that would globally expose every std.core type's methods (e.g.
-# `Cell.get`, `DiagnosticEntry`, `DefaultHasher`) to every consumer
-# regardless of import scope.
-#
-# Note: `Optional` is NOT in this set because the parser seeds it under
-# `module_id = "lang.core"` (see `ensure_optional_base` in
-# lang/driftc/parser/__init__.py), so it already passes the
-# `td.module_id in _PRELUDE_TYPE_MODULES` check above.  Add it here only
-# if a real `std.core.Optional` receiver path emerges.
-#
-# See issues/k28-result-method-visibility-package-boundary/description.md
-# and the regressions in lang/tests/driver/test_external_consumer.py
-# (test_ext_cross_package_or_throw, test_ext_std_core_non_prelude_still_hidden).
+# import.  The trait methods implemented for them in known stdlib modules must
+# also be visible without an explicit import.  The predicate gates on BOTH the
+# target type (module_id in {None, "lang.core"}) AND the defining module (must
+# be a known stdlib implementation module), so a user-defined trait impl for a
+# builtin type stays visible only where its module is.
 _PRELUDE_TYPE_MODULES: frozenset[str | None] = frozenset({None, "lang.core"})
 _PRELUDE_METHOD_SOURCE_MODULES: frozenset[str] = frozenset({"std.core", "std.iter", "std.containers", "lang.core"})
-# LANGUAGE_BUG follow-up (2026-05-06): `pub error` catch arms expose
-# `e.params` (ErrorParamsView), `e.params.get(k)` (JsonCursor), and
-# `e.context` (ErrorContextView) without the user explicitly naming
-# `std.core`.  Method dispatch on those types must therefore resolve
-# without `import std.core` in scope, otherwise the canonical fluent
-# chain `e.params.get("k").as_int()` types as Unknown when used in a
-# match scrutinee (the Optional<Int> result is lost; "match arms
-# must produce the same type" cascades).  Pinned by
-# `test_params_cursor_chained_match_resolves` in
-# `lang/tests/driver/test_exception_envelope_pub_error.py`.
-_PRELUDE_STD_CORE_TYPE_NAMES: frozenset[str] = frozenset({
-	"Result",
-	"ErrorParamsView",
-	"ErrorContextView",
-	"JsonCursor",
-})
-
 def _is_prelude_type_method(cand: CallableDecl, type_table: object) -> bool:
 	if cand.impl_target_type_id is None or not cand.visibility.is_public:
 		return False
@@ -624,11 +633,7 @@ def _is_prelude_type_method(cand: CallableDecl, type_table: object) -> bool:
 		td = type_table.get(cand.impl_target_type_id)
 	except (KeyError, IndexError):
 		return False
-	if td.module_id in _PRELUDE_TYPE_MODULES:
-		return True
-	if td.module_id == "std.core" and getattr(td, "name", None) in _PRELUDE_STD_CORE_TYPE_NAMES:
-		return True
-	return False
+	return td.module_id in _PRELUDE_TYPE_MODULES
 
 
 @dataclass(frozen=True)
@@ -652,14 +657,96 @@ class _StructCtorErrored:
 	dispatch and emitted a diagnostic; caller MUST short-circuit instead
 	of falling through to free-fn / kwargs resolution. Distinct from
 	`None`, which other historical return paths use to mean
-	`could-not-resolve`. Currently only the Patch B REJECTED branch (the
-	canonical borrowed-capture rejection) returns this; pre-existing
-	None-returning error paths are left alone for now to keep the
-	behavior change scope tight."""
+	`could-not-resolve`."""
 	pass
 
 
 _STRUCT_CTOR_ERRORED: object = _StructCtorErrored()
+
+
+def _has_caused_unknown_arg(ctx: object, arg_exprs: list[object], arg_types: list[TypeId | None]) -> bool:
+	"""Whether an argument is Unknown because of an error already reported for it.
+
+	A call that fails to resolve with such an argument would only report the same error again.  Without the predicate
+	the answer is no (diagnose).
+	"""
+	return any(_is_caused_unknown(ctx, arg, ty) for arg, ty in zip(arg_exprs, arg_types))
+
+
+def _is_caused_unknown(ctx: object, arg: object, ty: TypeId | None) -> bool:
+	caused = getattr(ctx, "expr_unknown_is_caused", None)
+	return caused is not None and ty == ctx.unknown_ty and caused(arg)
+
+
+def _assume_caused_args_match(ctx: object, arg_exprs: list[object], arg_types: list[TypeId], param_types: list[TypeId]) -> list[TypeId] | None:
+	"""The argument types with every explained Unknown replaced by its parameter's type; None when there is none.
+
+	A call that matches with these types fails only because of the errors already reported for those arguments.  Any
+	other reason (another argument, the number of arguments, explicit type arguments) is an error of its own.
+	"""
+	if len(arg_types) != len(param_types) or not _has_caused_unknown_arg(ctx, arg_exprs, arg_types):
+		return None
+	return [param if _is_caused_unknown(ctx, arg, ty) else ty for arg, ty, param in zip(arg_exprs, arg_types, param_types)]
+
+
+def _mentions_type_param(type_table: object, ty: TypeId, param_id: TypeParamId, _seen: set[TypeId] | None = None) -> bool:
+	seen = _seen if _seen is not None else set()
+	if ty in seen:
+		return False
+	seen.add(ty)
+	td = type_table.get(ty)
+	if td.kind is TypeKind.TYPEVAR:
+		return td.type_param_id == param_id
+	children = list(td.param_types or [])
+	for inst in (type_table.get_struct_instance(ty), type_table.get_variant_instance(ty), type_table.get_interface_instance(ty)):
+		if inst is not None:
+			children.extend(inst.type_args)
+	return any(_mentions_type_param(type_table, child, param_id, seen) for child in children)
+
+
+def _infer_failure_beyond_caused_args(ctx: object, inst_res: InferResult, arg_exprs: list[object], arg_types: list[TypeId]) -> InferResult | None:
+	"""What still keeps the type arguments from being inferred when arguments with an already reported error are left out.
+
+	None when nothing does: inference then succeeds, or lacks only type parameters that those arguments would supply.
+	"""
+	context = inst_res.context
+	if context is None or len(context.param_types) != len(context.arg_types) or not _has_caused_unknown_arg(ctx, arg_exprs, arg_types):
+		return inst_res
+	# An Unknown parameter accepts an Unknown argument and constrains nothing.
+	retry = ctx.infer(replace(context, param_types=[ctx.unknown_ty if arg == ctx.unknown_ty else param for param, arg in zip(context.param_types, context.arg_types)]))
+	if retry.error is None:
+		return None
+	left_out = [param for param, arg in zip(context.param_types, context.arg_types) if arg == ctx.unknown_ty]
+	if retry.error.kind is InferErrorKind.CANNOT_INFER and all(any(_mentions_type_param(ctx.type_table, ty, missing) for ty in left_out) for missing in retry.error.missing_params):
+		return None
+	return retry
+
+
+def _unmet_beyond_caused_args(ctx: object, req: parser_ast.TraitExpr, *, world: object, env: TraitEnv, subst: dict[object, object], sig: FnSignature | None, arg_exprs: list[object], arg_types: list[TypeId]) -> parser_ast.TraitExpr | None:
+	"""The part of an unmet requirement that is not about the Unknown type of an argument with an already reported error; None when there is no such part."""
+	if not _has_caused_unknown_arg(ctx, arg_exprs, arg_types):
+		return req
+	unknown_key = ctx.normalize_type_key(type_key_from_typeid(ctx.type_table, ctx.unknown_ty))
+	# Inference leaves a type parameter that only such an argument would supply without a type.
+	params = list(getattr(sig, "param_type_ids", None) or [])[-len(arg_types):]
+	left_out = [param for param, ty in zip(params, arg_types) if ty == ctx.unknown_ty]
+	unbound = {key for tp in getattr(sig, "type_params", None) or [] if any(_mentions_type_param(ctx.type_table, param, tp.id) for param in left_out) for key in (tp.id, tp.name)}
+	def _about_unknown(expr: parser_ast.TraitExpr) -> bool:
+		subjects: set[object] = set()
+		ctx.collect_trait_subjects(expr, subjects)
+		return any(subst.get(subject, unknown_key if subject in unbound else None) == unknown_key for subject in subjects)
+	if not _about_unknown(req):
+		return req
+	for atom in ctx.extract_conjunctive_facts(req):
+		if not _about_unknown(atom) and prove_expr(world, env, subst, atom).status is not ProofStatus.PROVED:
+			return atom
+	return None
+
+
+def _mark_unknown_cause(ctx: object, expr: object, category: str) -> None:
+	mark = getattr(ctx, "mark_node_unknown_cause", None)
+	if mark is not None:
+		mark(getattr(expr, "node_id", None), category)
 
 
 @dataclass(frozen=True)
@@ -773,6 +860,7 @@ class MethodResolverContext:
 	binding_unknown_cause: Callable[[int | None], bool] | None = None
 	mark_node_unknown_cause: Callable[[int | None, str], None] | None = None
 	expr_unknown_is_caused: Callable[[object], bool] | None = None
+	infer: Callable[..., InferResult] | None = None
 
 
 @dataclass(frozen=True)
@@ -832,6 +920,8 @@ class ResolverContext:
 	type_expr: Callable[..., TypeId] | None = None
 	alloc_callsite_id: Callable[[], int] | None = None
 	alloc_node_id: Callable[[object], None] | None = None
+	# See the same field on CallResolverContext.
+	expr_unknown_is_caused: Callable[[object], bool] | None = None
 
 
 @dataclass(frozen=True)
@@ -983,14 +1073,14 @@ def _require_preseed_type_params(ctx: CallResolverContext) -> dict:
 
 def _make_resolver_ctx(ctx: CallResolverContext, **overrides) -> ResolverContext:
 	preseed_type_params = _require_preseed_type_params(ctx)
-	base = dict(type_table=ctx.type_table, diagnostics=ctx.diagnostics, current_module_name=ctx.current_module_name, default_package=ctx.default_package, module_packages=ctx.module_packages, type_param_map=ctx.type_param_map, preseed_type_params=preseed_type_params, signatures_by_id=ctx.signatures_by_id, int_ty=ctx.int_ty, uint_ty=ctx.uint_ty, uint64_ty=ctx.uint64_ty, byte_ty=ctx.byte_ty, bool_ty=ctx.bool_ty, float_ty=ctx.float_ty, string_ty=ctx.string_ty, void_ty=ctx.void_ty, error_ty=ctx.error_ty, unknown_ty=ctx.unknown_ty, tc_diag=ctx.tc_diag, fixed_width_allowed=ctx.fixed_width_allowed, reject_zst_array=ctx.reject_zst_array, pretty_type_name=ctx.pretty_type_name, format_ctor_signature_list=ctx.format_ctor_signature_list, instantiate_sig=ctx.instantiate_sig, enforce_struct_requires=ctx.enforce_struct_requires, ensure_field_visible=ctx.ensure_field_visible, visible_modules_for_free_call=ctx.visible_modules_for_free_call, struct_base_and_args=ctx.struct_base_and_args, receiver_compat=ctx.receiver_compat, args_match_params=ctx.args_match_params, coerce_args_for_params=ctx.coerce_args_for_params, can_ref_to_value_coerce=ctx.can_ref_to_value_coerce, ref_to_value_coerce_applies=ctx.ref_to_value_coerce_applies, rewrite_ref_to_value=ctx.rewrite_ref_to_value, find_thunk_spec_by_id=ctx.find_thunk_spec_by_id, fnptr_consts_by_node_id=ctx.fnptr_consts_by_node_id, self_mode_from_sig=ctx.self_mode_from_sig, match_impl_type_args=ctx.match_impl_type_args, module_ids_by_name=ctx.module_ids_by_name, visibility_provenance=ctx.visibility_provenance, infer=ctx.infer, format_infer_failure=ctx.format_infer_failure, lambda_can_throw=ctx.lambda_can_throw, record_iface_coercion=ctx.record_iface_coercion, record_ptr_to_ref_coercion=ctx.record_ptr_to_ref_coercion, iface_assignable=ctx.iface_assignable, allow_unsafe=ctx.allow_unsafe, unsafe_context=ctx.unsafe_context, allow_unsafe_without_block=ctx.allow_unsafe_without_block, allow_rawbuffer=ctx.allow_rawbuffer, type_expr=ctx.type_expr, alloc_callsite_id=ctx.alloc_callsite_id, alloc_node_id=ctx.alloc_node_id)
+	base = dict(type_table=ctx.type_table, diagnostics=ctx.diagnostics, current_module_name=ctx.current_module_name, default_package=ctx.default_package, module_packages=ctx.module_packages, type_param_map=ctx.type_param_map, preseed_type_params=preseed_type_params, signatures_by_id=ctx.signatures_by_id, int_ty=ctx.int_ty, uint_ty=ctx.uint_ty, uint64_ty=ctx.uint64_ty, byte_ty=ctx.byte_ty, bool_ty=ctx.bool_ty, float_ty=ctx.float_ty, string_ty=ctx.string_ty, void_ty=ctx.void_ty, error_ty=ctx.error_ty, unknown_ty=ctx.unknown_ty, tc_diag=ctx.tc_diag, fixed_width_allowed=ctx.fixed_width_allowed, reject_zst_array=ctx.reject_zst_array, pretty_type_name=ctx.pretty_type_name, format_ctor_signature_list=ctx.format_ctor_signature_list, instantiate_sig=ctx.instantiate_sig, enforce_struct_requires=ctx.enforce_struct_requires, ensure_field_visible=ctx.ensure_field_visible, visible_modules_for_free_call=ctx.visible_modules_for_free_call, struct_base_and_args=ctx.struct_base_and_args, receiver_compat=ctx.receiver_compat, args_match_params=ctx.args_match_params, coerce_args_for_params=ctx.coerce_args_for_params, can_ref_to_value_coerce=ctx.can_ref_to_value_coerce, ref_to_value_coerce_applies=ctx.ref_to_value_coerce_applies, rewrite_ref_to_value=ctx.rewrite_ref_to_value, find_thunk_spec_by_id=ctx.find_thunk_spec_by_id, fnptr_consts_by_node_id=ctx.fnptr_consts_by_node_id, self_mode_from_sig=ctx.self_mode_from_sig, match_impl_type_args=ctx.match_impl_type_args, module_ids_by_name=ctx.module_ids_by_name, visibility_provenance=ctx.visibility_provenance, infer=ctx.infer, format_infer_failure=ctx.format_infer_failure, lambda_can_throw=ctx.lambda_can_throw, record_iface_coercion=ctx.record_iface_coercion, record_ptr_to_ref_coercion=ctx.record_ptr_to_ref_coercion, iface_assignable=ctx.iface_assignable, allow_unsafe=ctx.allow_unsafe, unsafe_context=ctx.unsafe_context, allow_unsafe_without_block=ctx.allow_unsafe_without_block, allow_rawbuffer=ctx.allow_rawbuffer, type_expr=ctx.type_expr, alloc_callsite_id=ctx.alloc_callsite_id, alloc_node_id=ctx.alloc_node_id, expr_unknown_is_caused=ctx.expr_unknown_is_caused)
 	base.update(overrides)
 	return ResolverContext(**base)
 
 
 def _make_method_ctx(ctx: CallResolverContext, *, diagnostics: list, traits_in_scope: Callable[[], list[TraitKey]], trait_key: TraitKey | None, required_trait_key: TraitKey | None = None) -> MethodResolverContext:
 	preseed_type_params = _require_preseed_type_params(ctx)
-	return MethodResolverContext(type_table=ctx.type_table, diagnostics=diagnostics, current_module_name=ctx.current_module_name, current_module=ctx.current_module, default_package=ctx.default_package, module_packages=ctx.module_packages, type_param_map=ctx.type_param_map, preseed_type_params=preseed_type_params, type_param_names=ctx.type_param_names, current_fn_id=ctx.current_fn_id, int_ty=ctx.int_ty, uint_ty=ctx.uint_ty, byte_ty=ctx.byte_ty, bool_ty=ctx.bool_ty, float_ty=ctx.float_ty, string_ty=ctx.string_ty, void_ty=ctx.void_ty, error_ty=ctx.error_ty, unknown_ty=ctx.unknown_ty, signatures_by_id=ctx.signatures_by_id, callable_registry=ctx.callable_registry, trait_index=ctx.trait_index, trait_impl_index=ctx.trait_impl_index, impl_index=ctx.impl_index, visible_modules=ctx.visible_modules, visible_trait_world=ctx.visible_trait_world, global_trait_world=ctx.global_trait_world, trait_scope_by_module=ctx.trait_scope_by_module, require_env_local=ctx.require_env_local, fn_require_assumed=ctx.fn_require_assumed, traits_in_scope=traits_in_scope, trait_key_for_id=ctx.trait_key_for_id, tc_diag=ctx.tc_diag, type_expr=ctx.type_expr, optional_variant_type=ctx.optional_variant_type, unwrap_ref_type=ctx.unwrap_ref_type, struct_base_and_args=ctx.struct_base_and_args, receiver_place=ctx.receiver_place, receiver_can_mut_borrow=ctx.receiver_can_mut_borrow, receiver_compat=ctx.receiver_compat, receiver_preference=ctx.receiver_preference, args_match_params=ctx.args_match_params, coerce_args_for_params=ctx.coerce_args_for_params, can_ref_to_value_coerce=ctx.can_ref_to_value_coerce, ref_to_value_coerce_applies=ctx.ref_to_value_coerce_applies, rewrite_ref_to_value=ctx.rewrite_ref_to_value, find_thunk_spec_by_id=ctx.find_thunk_spec_by_id, fnptr_consts_by_node_id=ctx.fnptr_consts_by_node_id, infer_receiver_arg_type=ctx.infer_receiver_arg_type, instantiate_sig_with_subst=ctx.instantiate_sig_with_subst, apply_autoborrow_args=ctx.apply_autoborrow_args, label_typeid=ctx.label_typeid, trait_label=ctx.trait_label, require_for_fn=ctx.require_for_fn, extract_conjunctive_facts=ctx.extract_conjunctive_facts, subject_name=ctx.subject_name, normalize_type_key=ctx.normalize_type_key, collect_trait_subjects=ctx.collect_trait_subjects, require_failure=ctx.require_failure, format_failure_message=ctx.format_failure_message, failure_code=ctx.failure_code, pick_best_failure=ctx.pick_best_failure, requirement_notes=ctx.requirement_notes, param_scope_map=ctx.param_scope_map, candidate_key_for_decl=ctx.candidate_key_for_decl, visibility_note=ctx.visibility_note, intrinsic_method_fn_id=ctx.intrinsic_method_fn_id, instantiate_sig=ctx.instantiate_sig, self_mode_from_sig=ctx.self_mode_from_sig, match_impl_type_args=ctx.match_impl_type_args, format_infer_failure=ctx.format_infer_failure, visibility_provenance=ctx.visibility_provenance, module_ids_by_name=ctx.module_ids_by_name, record_instantiation=ctx.record_instantiation, alloc_callsite_id=ctx.alloc_callsite_id, alloc_node_id=ctx.alloc_node_id, binding_unknown_cause=getattr(ctx, "binding_unknown_cause", None), mark_node_unknown_cause=getattr(ctx, "mark_node_unknown_cause", None), expr_unknown_is_caused=getattr(ctx, "expr_unknown_is_caused", None), required_trait_key=required_trait_key)
+	return MethodResolverContext(type_table=ctx.type_table, infer=ctx.infer, diagnostics=diagnostics, current_module_name=ctx.current_module_name, current_module=ctx.current_module, default_package=ctx.default_package, module_packages=ctx.module_packages, type_param_map=ctx.type_param_map, preseed_type_params=preseed_type_params, type_param_names=ctx.type_param_names, current_fn_id=ctx.current_fn_id, int_ty=ctx.int_ty, uint_ty=ctx.uint_ty, byte_ty=ctx.byte_ty, bool_ty=ctx.bool_ty, float_ty=ctx.float_ty, string_ty=ctx.string_ty, void_ty=ctx.void_ty, error_ty=ctx.error_ty, unknown_ty=ctx.unknown_ty, signatures_by_id=ctx.signatures_by_id, callable_registry=ctx.callable_registry, trait_index=ctx.trait_index, trait_impl_index=ctx.trait_impl_index, impl_index=ctx.impl_index, visible_modules=ctx.visible_modules, visible_trait_world=ctx.visible_trait_world, global_trait_world=ctx.global_trait_world, trait_scope_by_module=ctx.trait_scope_by_module, require_env_local=ctx.require_env_local, fn_require_assumed=ctx.fn_require_assumed, traits_in_scope=traits_in_scope, trait_key_for_id=ctx.trait_key_for_id, tc_diag=ctx.tc_diag, type_expr=ctx.type_expr, optional_variant_type=ctx.optional_variant_type, unwrap_ref_type=ctx.unwrap_ref_type, struct_base_and_args=ctx.struct_base_and_args, receiver_place=ctx.receiver_place, receiver_can_mut_borrow=ctx.receiver_can_mut_borrow, receiver_compat=ctx.receiver_compat, receiver_preference=ctx.receiver_preference, args_match_params=ctx.args_match_params, coerce_args_for_params=ctx.coerce_args_for_params, can_ref_to_value_coerce=ctx.can_ref_to_value_coerce, ref_to_value_coerce_applies=ctx.ref_to_value_coerce_applies, rewrite_ref_to_value=ctx.rewrite_ref_to_value, find_thunk_spec_by_id=ctx.find_thunk_spec_by_id, fnptr_consts_by_node_id=ctx.fnptr_consts_by_node_id, infer_receiver_arg_type=ctx.infer_receiver_arg_type, instantiate_sig_with_subst=ctx.instantiate_sig_with_subst, apply_autoborrow_args=ctx.apply_autoborrow_args, label_typeid=ctx.label_typeid, trait_label=ctx.trait_label, require_for_fn=ctx.require_for_fn, extract_conjunctive_facts=ctx.extract_conjunctive_facts, subject_name=ctx.subject_name, normalize_type_key=ctx.normalize_type_key, collect_trait_subjects=ctx.collect_trait_subjects, require_failure=ctx.require_failure, format_failure_message=ctx.format_failure_message, failure_code=ctx.failure_code, pick_best_failure=ctx.pick_best_failure, requirement_notes=ctx.requirement_notes, param_scope_map=ctx.param_scope_map, candidate_key_for_decl=ctx.candidate_key_for_decl, visibility_note=ctx.visibility_note, intrinsic_method_fn_id=ctx.intrinsic_method_fn_id, instantiate_sig=ctx.instantiate_sig, self_mode_from_sig=ctx.self_mode_from_sig, match_impl_type_args=ctx.match_impl_type_args, format_infer_failure=ctx.format_infer_failure, visibility_provenance=ctx.visibility_provenance, module_ids_by_name=ctx.module_ids_by_name, record_instantiation=ctx.record_instantiation, alloc_callsite_id=ctx.alloc_callsite_id, alloc_node_id=ctx.alloc_node_id, binding_unknown_cause=getattr(ctx, "binding_unknown_cause", None), mark_node_unknown_cause=getattr(ctx, "mark_node_unknown_cause", None), expr_unknown_is_caused=getattr(ctx, "expr_unknown_is_caused", None), required_trait_key=required_trait_key)
 
 
 def declared_ref_formal(
@@ -1716,6 +1806,9 @@ def resolve_variant_ctor(
 		)
 		return None
 	if inst_res.error:
+		inst_res = _infer_failure_beyond_caused_args(ctx, inst_res, arg_exprs or [kw.value for kw in kw_pairs], arg_types)
+		if inst_res is None:
+			return None
 		msg, notes = ctx.format_infer_failure(inst_res.context, inst_res)
 		ctx.diagnostics.append(
 			ctx.tc_diag(
@@ -1935,7 +2028,7 @@ def resolve_struct_ctor(
 	schema = ctx.type_table.get_struct_schema(base_id)
 	if schema is None:
 		ctx.diagnostics.append(ctx.tc_diag(message=f"internal: missing schema for struct '{struct_name}'", severity="error", span=span))
-		return None
+		return _STRUCT_CTOR_ERRORED
 	if expected_type is not None:
 		exp_inst = ctx.type_table.get_struct_instance(expected_type)
 		if exp_inst is not None and exp_inst.base_id == base_id:
@@ -1976,15 +2069,18 @@ def resolve_struct_ctor(
 		inst_res = ctx.instantiate_sig(sig=ctor_sig, arg_types=arg_types, expected_type=expected_type, explicit_type_args=type_arg_ids, allow_infer=allow_infer, diag_span=call_type_args_span or span, call_kind="ctor", call_name=struct_name)
 		if inst_res.error and inst_res.error.kind is InferErrorKind.TYPEARG_COUNT:
 			ctx.diagnostics.append(ctx.tc_diag(message=(f"type argument count mismatch for struct '{struct_name}': expected {len(schema.type_params)}, got {len(type_arg_ids or [])}"), severity="error", span=call_type_args_span or span))
-			return None
+			return _STRUCT_CTOR_ERRORED
 		if inst_res.error and inst_res.error.kind is InferErrorKind.NO_TYPEPARAMS:
 			ctx.diagnostics.append(ctx.tc_diag(message=f"struct '{struct_name}' does not accept type arguments", severity="error", span=call_type_args_span or span))
-			return None
+			return _STRUCT_CTOR_ERRORED
 		if inst_res.error:
+			inst_res = _infer_failure_beyond_caused_args(ctx, inst_res, arg_exprs or [kw.value for kw in kw_pairs], arg_types)
+			if inst_res is None:
+				return _STRUCT_CTOR_ERRORED
 			msg, notes = ctx.format_infer_failure(inst_res.context, inst_res)
 			field_notes = [f"field '{n}'" for n in field_names]
 			ctx.diagnostics.append(ctx.tc_diag(message=f"cannot infer type arguments for struct '{struct_name}'", severity="error", span=call_type_args_span or span, notes=[msg] + list(notes) + field_notes, code=_infer_failure_code(inst_res)))
-			return None
+			return _STRUCT_CTOR_ERRORED
 		if inst_res.inst_params is None or inst_res.inst_return is None:
 			return None
 		field_types = list(inst_res.inst_params)
@@ -2004,7 +2100,7 @@ def resolve_struct_ctor(
 	_struct_pre_codes = {i.code for i in _struct_pre}
 	if "E_CTOR_MIXED_ARGS" in _struct_pre_codes:
 		ctx.diagnostics.append(ctx.tc_diag(message=f"cannot mix positional and named arguments for struct '{struct_name}'", severity="error", span=span))
-		return None
+		return _STRUCT_CTOR_ERRORED
 	ctor_arg_field_indices: list[int] = []
 	ctor_args: list[object] = []
 	if arg_exprs:
@@ -2015,6 +2111,8 @@ def resolve_struct_ctor(
 		ctor_args = list(arg_exprs)
 		for idx, (have, want) in enumerate(zip(arg_types, field_types)):
 			if ctx.type_table.has_typevar(have) or ctx.type_table.has_typevar(want):
+				continue
+			if _has_caused_unknown_arg(ctx, [arg_exprs[idx]], [have]):
 				continue
 			if not _same_type(have, want):
 				# Patch B Site 2: bare lambda / fn-ref to a concrete `Callback*` /
@@ -2055,7 +2153,7 @@ def resolve_struct_ctor(
 							ctx.record_iface_coercion(arg_exprs[idx], want)
 						continue
 				ctx.diagnostics.append(ctx.tc_diag(message=(f"struct '{struct_name}' field '{field_names[idx]}' type mismatch (have {ctx.type_table.get(have).name}, expected {ctx.type_table.get(want).name})"), severity="error", span=getattr(arg_exprs[idx], "loc", Span())))
-				return None
+				return _STRUCT_CTOR_ERRORED
 	else:
 		_kw_by_name = {kw.name: kw for kw in kw_pairs}
 		for issue in _struct_pre:
@@ -2063,23 +2161,25 @@ def resolve_struct_ctor(
 				_fn = issue.notes[0].removeprefix("field=") if issue.notes else "?"
 				_kw_obj = _kw_by_name.get(_fn)
 				ctx.diagnostics.append(ctx.tc_diag(message=f"unknown field '{_fn}' for struct '{struct_name}'", severity="error", span=_best_effort_span(_kw_obj, _kw_obj.value if _kw_obj and hasattr(_kw_obj, "value") else None, span)))
-				return None
+				return _STRUCT_CTOR_ERRORED
 			if issue.code == "E_CTOR_DUPLICATE_FIELD":
 				_fn = issue.notes[0].removeprefix("field=") if issue.notes else "?"
 				_kw_obj = _kw_by_name.get(_fn)
 				ctx.diagnostics.append(ctx.tc_diag(message=f"duplicate field '{_fn}' for struct '{struct_name}'", severity="error", span=_best_effort_span(_kw_obj, _kw_obj.value if _kw_obj and hasattr(_kw_obj, "value") else None, span)))
-				return None
+				return _STRUCT_CTOR_ERRORED
 			if issue.code == "E_CTOR_MISSING_FIELDS":
 				_missing_names = [n.removeprefix("field=") for n in issue.notes]
 				first_kw = kw_pairs[0] if kw_pairs else None
 				ctx.diagnostics.append(ctx.tc_diag(message=f"missing field(s) for struct '{struct_name}': {', '.join(_missing_names)}", severity="error", span=_best_effort_span(first_kw, span)))
-				return None
+				return _STRUCT_CTOR_ERRORED
 		for kw in kw_pairs:
 			ctor_arg_field_indices.append(field_names.index(kw.name))
 			ctor_args.append(kw.value)
 		for idx, (have, field_idx) in enumerate(zip(arg_types, ctor_arg_field_indices)):
 			want = field_types[field_idx]
 			if ctx.type_table.has_typevar(have) or ctx.type_table.has_typevar(want):
+				continue
+			if _has_caused_unknown_arg(ctx, [ctor_args[idx]], [have]):
 				continue
 			if not _same_type(have, want):
 				# Patch B Site 2 (named): same as positional branch above.
@@ -2110,7 +2210,7 @@ def resolve_struct_ctor(
 							ctx.record_iface_coercion(ctor_args[idx], want)
 						continue
 				ctx.diagnostics.append(ctx.tc_diag(message=(f"struct '{struct_name}' field '{field_names[field_idx]}' type mismatch (have {ctx.type_table.get(have).name}, expected {ctx.type_table.get(want).name})"), severity="error", span=getattr(ctor_args[idx], "loc", Span())))
-				return None
+				return _STRUCT_CTOR_ERRORED
 	return StructCtorResolveResult(struct_id, field_types, ctor_arg_field_indices, ctor_args)
 
 
@@ -2403,8 +2503,8 @@ def resolve_method_call(ctx: MethodResolverContext, expr: object, *, expected_ty
 		if len(fn_sig_params) != len(arg_types):
 			diagnostics.append(_tc_diag(message=f"function value expects {len(fn_sig_params)} arguments, got {len(arg_types)}", severity="error", span=getattr(expr, "loc", Span())))
 			return MethodCallResult(fn_sig_ret, None)
-		for want, have in zip(fn_sig_params, arg_types):
-			if have is not None and want != have:
+		for arg, want, have in zip(expr.args, fn_sig_params, arg_types):
+			if have is not None and want != have and not _is_caused_unknown(ctx, arg, have):
 				# Implicit reborrow: allow &mut T where &T is expected.
 				have_def = ctx.type_table.get(have)
 				want_def = ctx.type_table.get(want)
@@ -2497,7 +2597,7 @@ def resolve_method_call(ctx: MethodResolverContext, expr: object, *, expected_ty
 		if _had_ab_err:
 			return MethodCallResult(ctx.unknown_ty, None)
 		for idx, (arg_ty, param_ty) in enumerate(zip(arg_types, param_types)):
-			if arg_ty is not None and arg_ty != param_ty and ctx.type_table.get(param_ty).kind is not TypeKind.UNKNOWN:
+			if arg_ty is not None and arg_ty != param_ty and ctx.type_table.get(param_ty).kind is not TypeKind.UNKNOWN and not _is_caused_unknown(ctx, expr.args[idx], arg_ty):
 				# Implicit reborrow: allow &mut T where &T is expected.
 				arg_def = ctx.type_table.get(arg_ty)
 				param_def = ctx.type_table.get(param_ty)
@@ -2507,6 +2607,7 @@ def resolve_method_call(ctx: MethodResolverContext, expr: object, *, expected_ty
 						and arg_def.param_types[0] == param_def.param_types[0]):
 					continue
 				diagnostics.append(_tc_diag(message=f"{schema.name}.{expr.method_name} argument {idx + 1} type mismatch", severity="error", span=getattr(expr.args[idx], "loc", getattr(expr, "loc", Span()))))
+				_mark_unknown_cause(ctx, expr, "argument-mismatch")
 				return MethodCallResult(ctx.unknown_ty, None)
 		_iface_terminal = bool(getattr(method_schema, "declared_terminal_throws", False))
 		info = CallInfo(target=CallTarget.indirect(getattr(expr, "node_id", None)), sig=CallSig(param_types=tuple(param_types), user_ret_type=ret_ty, can_throw=not bool(method_schema.declared_nothrow), declared_terminal_throws=_iface_terminal))
@@ -2612,7 +2713,7 @@ def resolve_method_call(ctx: MethodResolverContext, expr: object, *, expected_ty
 					# array lowered as a raw append (String payloads into an
 					# Int array executed). Reject at typecheck.
 					_want_src = ctx.type_table.ensure_ref(ctx.type_table.new_array(elem_ty))
-					if arg_types and arg_types[0] is not None and arg_types[0] != _want_src:
+					if arg_types and arg_types[0] is not None and arg_types[0] != _want_src and not _is_caused_unknown(ctx, expr.args[0], arg_types[0]):
 						_got_d = ctx.type_table.get(arg_types[0])
 						_got_inner = _got_d.param_types[0] if (_got_d.kind is TypeKind.REF and _got_d.param_types) else arg_types[0]
 						diagnostics.append(_tc_diag(
@@ -2687,7 +2788,7 @@ def resolve_method_call(ctx: MethodResolverContext, expr: object, *, expected_ty
 					idx_ty, val_ty = arg_types
 					if idx_ty is not None:
 						td_idx = ctx.type_table.get(idx_ty)
-						if td_idx.kind is not TypeKind.TYPEVAR and idx_ty != ctx.int_ty:
+						if td_idx.kind is not TypeKind.TYPEVAR and idx_ty != ctx.int_ty and not _is_caused_unknown(ctx, expr.args[0], idx_ty):
 							diagnostics.append(_tc_diag(message="array index must be an Int", severity="error", span=getattr(expr.args[0], "loc", getattr(expr, "loc", Span()))))
 							return MethodCallResult(ctx.unknown_ty, None)
 					if val_ty is not None and val_ty != elem_ty:
@@ -2708,7 +2809,7 @@ def resolve_method_call(ctx: MethodResolverContext, expr: object, *, expected_ty
 					idx_ty, val_ty = arg_types
 					if idx_ty is not None:
 						td_idx = ctx.type_table.get(idx_ty)
-						if td_idx.kind is not TypeKind.TYPEVAR and idx_ty != ctx.int_ty:
+						if td_idx.kind is not TypeKind.TYPEVAR and idx_ty != ctx.int_ty and not _is_caused_unknown(ctx, expr.args[0], idx_ty):
 							diagnostics.append(_tc_diag(message="array index must be an Int", severity="error", span=getattr(expr.args[0], "loc", getattr(expr, "loc", Span()))))
 							return MethodCallResult(ctx.unknown_ty, None)
 					if val_ty is not None and val_ty != elem_ty:
@@ -2741,12 +2842,12 @@ def resolve_method_call(ctx: MethodResolverContext, expr: object, *, expected_ty
 					idx_ty = arg_types[0]
 					if idx_ty is not None:
 						td_idx = ctx.type_table.get(idx_ty)
-						if td_idx.kind is not TypeKind.TYPEVAR and idx_ty != ctx.int_ty:
+						if td_idx.kind is not TypeKind.TYPEVAR and idx_ty != ctx.int_ty and not _is_caused_unknown(ctx, expr.args[0], idx_ty):
 							diagnostics.append(_tc_diag(message="array index must be an Int", severity="error", span=getattr(expr.args[0], "loc", getattr(expr, "loc", Span()))))
 							return MethodCallResult(ctx.unknown_ty, None)
 			if expr.method_name == "reserve" and arg_types:
 				add_ty = arg_types[0]
-				if add_ty is not None and add_ty != ctx.int_ty:
+				if add_ty is not None and add_ty != ctx.int_ty and not _is_caused_unknown(ctx, expr.args[0], add_ty):
 					diagnostics.append(_tc_diag(message="reserve expects an Int size", severity="error", span=getattr(expr.args[0], "loc", getattr(expr, "loc", Span()))))
 					return MethodCallResult(ctx.unknown_ty, None)
 			if expr.method_name in ("range", "range_mut"):
@@ -3266,6 +3367,11 @@ def resolve_method_call(ctx: MethodResolverContext, expr: object, *, expected_ty
 					if getattr(impl_cand, "require_expr", None) is not None:
 						trait_impl_fn_id_to_require[impl_cand.fn_id] = impl_cand.require_expr
 			is_generic_context = receiver_base is not None and receiver_args is not None and any(ctx.type_table.has_typevar(t) for t in receiver_args)
+			hidden_candidates: list[tuple[CallableDecl, tuple[str, str] | None]] = []
+			def _method_failed() -> MethodCallResult:
+				# The error is reported; what uses the call's Unknown result adds nothing.
+				_mark_unknown_cause(ctx, expr, "method-unresolved")
+				return MethodCallResult(ctx.unknown_ty, None)
 			for cand in candidates:
 				inst_subst_args: list[TypeId] | None = None
 				trait_key_for_cand = None
@@ -3281,6 +3387,23 @@ def resolve_method_call(ctx: MethodResolverContext, expr: object, *, expected_ty
 							if getattr(_tkey, "name", None) == trait_name:
 								trait_key_for_cand = _tkey
 								break
+				# Interfaces (`pub interface`) are part of the structural API of a
+				# type, unlike `pub trait`: their methods need no `use trait` (which
+				# only accepts `pub trait` names) and follow the visibility rule of
+				# inherent methods.
+				_is_interface_trait = trait_key_for_cand is not None and ctx.type_table is not None and ctx.type_table.get_interface_base(
+					module_id=getattr(trait_key_for_cand, "module", None),
+					name=getattr(trait_key_for_cand, "name", None),
+				) is not None
+				if trait_key_for_cand is None and cand.kind is CallableKind.METHOD_INHERENT or _is_interface_trait:
+					is_visible = _member_method_visible(cand, current_module_id=ctx.current_module)
+				else:
+					is_visible = _trait_method_visible(cand, trait_key_for_cand, ctx.type_table, visible_modules_set=visible_modules_set, current_module_id=ctx.current_module)
+				# An instantiated body was checked as a template; the types it is instantiated with need not be visible to its module.
+				private_type = None if instantiation_mode else _enclosing_type_private_to(cand.impl_target_type_id, ctx.type_table, current_module_name=ctx.current_module_name)
+				is_visible = is_visible and private_type is None
+				if not is_visible:
+					hidden_candidates.append((cand, private_type))
 				# Hard required-trait constraint (for-in for_iter/for_next): exclude any
 				# candidate that is not an impl of the required trait — inherent methods
 				# (trait_key_for_cand is None) and unrelated-trait `iter`/`next` methods.
@@ -3302,21 +3425,6 @@ def resolve_method_call(ctx: MethodResolverContext, expr: object, *, expected_ty
 				if trait_key_for_cand is not None and ctx.trait_index is not None and ctx.trait_index.is_missing(trait_key_for_cand):
 					raise ResolutionError(f"missing trait metadata for '{_trait_label(trait_key_for_cand)}'", span=getattr(expr, "loc", Span()))
 				if trait_key_for_cand is not None:
-					# Interfaces (`pub interface`) are implicitly in scope when
-					# their defining module is visible -- they're part of the
-					# structural API of a type, unlike `pub trait` which requires
-					# explicit `use trait` to bring methods into scope.  Without
-					# this carve-out, `t.iface_method()` on a concrete struct
-					# that implements a cross-package interface would always
-					# fail the trait-in-scope gate (since `use trait` only
-					# accepts `pub trait` names, not `pub interface`).
-					_is_interface_trait = False
-					if ctx.type_table is not None:
-						_iface_base = ctx.type_table.get_interface_base(
-							module_id=getattr(trait_key_for_cand, "module", None),
-							name=getattr(trait_key_for_cand, "name", None),
-						)
-						_is_interface_trait = _iface_base is not None
 					# Trait-in-scope gate: compiler-generated calls (wrapper_call,
 					# for_iter, for_next) bypass because they target known-valid
 					# methods from the package compilation context.
@@ -3326,7 +3434,7 @@ def resolve_method_call(ctx: MethodResolverContext, expr: object, *, expected_ty
 					# the impl-defining module is visible (K36 ensures package
 					# modules are in the visible set).  Compiler-generated calls
 					# bypass since the defining module may be internal to the package.
-					if ignore_visibility or _candidate_visible(cand, visible_modules_set=visible_modules_set, current_module_id=ctx.current_module) or _is_prelude_type_method(cand, ctx.type_table):
+					if ignore_visibility or is_visible:
 						if _is_interface_trait:
 							# Interface methods are the structural API of the
 							# concrete type -- they participate in overload
@@ -3344,7 +3452,7 @@ def resolve_method_call(ctx: MethodResolverContext, expr: object, *, expected_ty
 						else:
 							trait_candidates.append(cand)
 					continue
-				is_visible = True if ignore_visibility else (_candidate_visible(cand, visible_modules_set=visible_modules_set, current_module_id=ctx.current_module) or _is_prelude_type_method(cand, ctx.type_table))
+				is_visible = is_visible or ignore_visibility
 				if cand.kind is CallableKind.METHOD_INHERENT:
 					if is_visible:
 						inherent_candidates.append(cand)
@@ -3366,6 +3474,7 @@ def resolve_method_call(ctx: MethodResolverContext, expr: object, *, expected_ty
 			require_failures: list[ProofFailure] = []
 			require_info: dict[object, tuple[parser_ast.TraitExpr, dict[object, object], str, dict[TypeParamId, tuple[str, int]]]] = {}
 			saw_require_failed = False
+			require_failed_on_caused_arg = False
 			require_missing_label: str | None = None
 			if ctx.require_env_local is not None and candidates:
 				filtered_candidates: list[CallableDecl] = []
@@ -3567,6 +3676,12 @@ def resolve_method_call(ctx: MethodResolverContext, expr: object, *, expected_ty
 								require_info[cand_key] = (req_expr, subst, req_mod, scope_map)
 								continue
 						saw_require_failed = True
+						unmet = _unmet_beyond_caused_args(ctx, req_expr, world=world, env=env, subst=subst, sig=sig_local, arg_exprs=expr.args, arg_types=arg_types)
+						if unmet is None:
+							require_failed_on_caused_arg = True
+							continue
+						if unmet is not req_expr:
+							req_expr, res = unmet, prove_expr(world, env, subst, unmet)
 						if require_missing_label is None:
 							_atoms = _extract_conjunctive_facts(req_expr)
 							_req_type = _atoms[0].trait if _atoms else req_expr
@@ -3827,17 +3942,10 @@ def resolve_method_call(ctx: MethodResolverContext, expr: object, *, expected_ty
 							span=getattr(expr, "loc", Span()),
 						)
 					)
-					return MethodCallResult(ctx.unknown_ty, None)
-				if receiver_nominal_for_lookup is not None and ctx.callable_registry is not None:
-					hidden = _collect_method_candidates(receiver_nominal_for_lookup)
-					visible_modules = visible_modules_for_methods or ()
-					visible_modules_set = set(visible_modules)
-					hidden_not_visible = [
-						cand for cand in hidden
-						if not (_candidate_visible(cand, visible_modules_set=visible_modules_set, current_module_id=ctx.current_module) or _is_prelude_type_method(cand, ctx.type_table))
-					]
-					if hidden_not_visible:
-						hidden_decl = hidden_not_visible[0]
+					return _method_failed()
+				if ctx.callable_registry is not None:
+					if hidden_candidates:
+						hidden_decl, hidden_type = hidden_candidates[0]
 						label = None
 						visibility_provenance = getattr(ctx, "visibility_provenance", None)
 						mod_chain = visibility_provenance.get(hidden_decl.module_id) if visibility_provenance is not None else None
@@ -3864,11 +3972,15 @@ def resolve_method_call(ctx: MethodResolverContext, expr: object, *, expected_ty
 							label = mod_name
 						note = _visibility_note(hidden_decl.module_id) if hidden_decl is not None else None
 						notes = [note] if note else []
+						if hidden_type is not None:
+							notes = [_private_type_note(hidden_type)]
 						msg = f"method '{expr.method_name}' exists but is not visible here"
 						if label:
 							msg = f"{msg} ({label})"
 						diagnostics.append(_tc_diag(message=msg, severity="error", span=getattr(expr, "loc", Span()), notes=notes))
-						return MethodCallResult(ctx.unknown_ty, None)
+						return _method_failed()
+				if require_failed_on_caused_arg:
+					return _method_failed()
 				if saw_require_failed:
 					if require_failures:
 						failure = _pick_best_failure(require_failures)
@@ -3880,22 +3992,22 @@ def resolve_method_call(ctx: MethodResolverContext, expr: object, *, expected_ty
 							diagnostics.append(_tc_diag(message=f"requirement not satisfied: expected {require_missing_label}", severity="error", span=getattr(expr, "loc", Span()), notes=[f"requirement_trait={require_missing_label}"]))
 						else:
 							diagnostics.append(_tc_diag(message="requirement not satisfied", severity="error", span=getattr(expr, "loc", Span())))
-					return MethodCallResult(ctx.unknown_ty, None)
+					return _method_failed()
 				if type_arg_ids:
 					if type_arg_counts:
 						exp = ", ".join(str(n) for n in sorted(type_arg_counts))
 						diagnostics.append(_tc_diag(message=f"type argument count mismatch for method '{expr.method_name}': expected one of ({exp}), got {len(type_arg_ids)}", severity="error", span=call_type_args_span or getattr(expr, "loc", Span())))
-						return MethodCallResult(ctx.unknown_ty, None, None)
+						return _method_failed()
 					if saw_typed_nongeneric_with_type_args:
 						diagnostics.append(_tc_diag(message=f"type arguments require a generic signature for method '{expr.method_name}'", severity="error", span=call_type_args_span or getattr(expr, "loc", Span())))
-						return MethodCallResult(ctx.unknown_ty, None, None)
+						return _method_failed()
 				if ctx.trait_index is not None and traits_in_scope is not None:
 					for _trait_key in traits_in_scope():
 						if ctx.trait_index.is_missing(_trait_key):
 							diagnostics.append(_tc_diag(message=f"missing trait metadata for '{_trait_label(_trait_key)}'", severity="error", span=getattr(expr, "loc", Span())))
-							return MethodCallResult(ctx.unknown_ty, None)
+							return _method_failed()
 				diagnostics.append(_tc_diag(message=f"no matching method '{expr.method_name}' for receiver {_label_typeid(recv_ty)}", severity="error", span=getattr(expr, "loc", Span())))
-				return MethodCallResult(ctx.unknown_ty, None)
+				return _method_failed()
 			max_pref = max(item[5] for item in receiver_candidates)
 			pref_candidates = [item for item in receiver_candidates if item[5] == max_pref]
 			# Parameter-type overload disambiguation: if any surviving
@@ -3950,6 +4062,8 @@ def resolve_method_call(ctx: MethodResolverContext, expr: object, *, expected_ty
 					pref_candidates = method_concrete_exacts
 				else:
 					pref_candidates = exact_match_candidates
+			elif len(pref_candidates) > 1 and any((assumed := _assume_caused_args_match(ctx, expr.args, arg_types, item[2][1:])) is not None and all(ty == p or ctx.unwrap_ref_type(p) == ty for ty, p in zip(assumed, item[2][1:])) for item in pref_candidates):
+				return _method_failed()
 			elif len(pref_candidates) > 1:
 				arg_label = ", ".join(_label_typeid(t) for t in arg_types)
 				diagnostics.append(_tc_diag(
@@ -3957,7 +4071,7 @@ def resolve_method_call(ctx: MethodResolverContext, expr: object, *, expected_ty
 					severity="error",
 					span=getattr(expr, "loc", Span()),
 				))
-				return MethodCallResult(ctx.unknown_ty, None)
+				return _method_failed()
 			if len(pref_candidates) > 1:
 				wants_mut = [item for item in pref_candidates if item[4]]
 				if wants_mut and len(wants_mut) != len(pref_candidates):
@@ -4121,9 +4235,12 @@ def resolve_method_call(ctx: MethodResolverContext, expr: object, *, expected_ty
 				inst_arg_types = [inferred_recv_ty] + list(arg_types)
 				inst_res = ctx.instantiate_sig_with_subst(sig=fn_sig, arg_types=inst_arg_types, expected_type=expected_type, explicit_type_args=type_arg_ids, allow_infer=True, diag_span=call_type_args_span, call_kind="method", call_name=expr.method_name, receiver_type=inferred_recv_ty)
 				if inst_res.error and inst_res.error.kind in {InferErrorKind.CANNOT_INFER, InferErrorKind.CONFLICT}:
+					inst_res = _infer_failure_beyond_caused_args(ctx, inst_res, expr.args, arg_types)
+					if inst_res is None:
+						return _method_failed()
 					msg, notes = _format_infer_failure(inst_res.context, inst_res)
 					diagnostics.append(_tc_diag(message=msg, severity="error", span=getattr(expr, "loc", Span()), notes=notes))
-					return MethodCallResult(ctx.unknown_ty, None, None)
+					return _method_failed()
 				if inst_res.error and inst_res.error.kind is InferErrorKind.NO_TYPEPARAMS and type_arg_ids:
 					diagnostics.append(_tc_diag(message=f"type arguments require a generic signature for method '{expr.method_name}'", severity="error", span=call_type_args_span or getattr(expr, "loc", Span())))
 					return MethodCallResult(ctx.unknown_ty, None, None)
@@ -4339,9 +4456,11 @@ def resolve_method_call(ctx: MethodResolverContext, expr: object, *, expected_ty
 						alt_arg_types[idx] = param_ty
 				if ctx.args_match_params([match_recv_ty] + alt_arg_types, param_type_ids):
 					arg_types = alt_arg_types
+				elif (assumed := _assume_caused_args_match(ctx, expr.args, arg_types, param_type_ids[1:])) is not None and ctx.args_match_params([match_recv_ty] + assumed, param_type_ids):
+					return _method_failed()
 				else:
 					diagnostics.append(_tc_diag(message=f"no matching method '{expr.method_name}' for receiver {_label_typeid(recv_ty)}", severity="error", span=getattr(expr, "loc", Span())))
-					return MethodCallResult(ctx.unknown_ty, None, None)
+					return _method_failed()
 			coerced_params = ctx.coerce_args_for_params([match_recv_ty] + arg_types, param_type_ids)
 			ret_id = ret_id or ctx.unknown_ty
 			target_fn_id = cand.fn_id
@@ -4435,6 +4554,11 @@ def resolve_qualified_member_ufcs(ctx: MethodResolverContext, expr: object, qm: 
 				break
 	base_mod = getattr(base_te, "module_id", None) or getattr(base_te, "module_alias", None)
 	base_name = getattr(base_te, "name", None)
+	if call_origin in ("for_iter", "for_next") and getattr(expr, "args", None) and recv_arg_type is not None and ctx.unwrap_ref_type(recv_arg_type) == ctx.unknown_ty:
+		_iter_src = expr.args[0].subject if isinstance(expr.args[0], (H.HBorrow, H.HMove)) else expr.args[0]
+		if ctx.expr_unknown_is_caused is not None and ctx.expr_unknown_is_caused(_iter_src):
+			_mark_unknown_cause(ctx, expr, "caused-iterable")
+			return MethodCallResult(ctx.unknown_ty, None)
 	if base_mod == "std.iter" and base_name == "Iterable" and qm.member == "iter" and ctx.signatures_by_id is not None and recv_arg_type is not None:
 		recv_ty = recv_arg_type
 		effective_recv_ty = recv_ty
@@ -4547,7 +4671,10 @@ def resolve_qualified_member_ufcs(ctx: MethodResolverContext, expr: object, qm: 
 	if method_sig is not None and (not trait_type_params or type_arg_ids):
 		recv_ty = recv_arg_type if recv_arg_type is not None else _type_user_receiver(ctx.type_expr, expr.args[0])
 		recv_nominal = ctx.unwrap_ref_type(recv_ty)
-		if trait_type_params and type_arg_ids and ctx.type_table.get(recv_nominal).kind is not TypeKind.TYPEVAR:
+		# A type parameter, or a receiver whose error is already reported: no impl to look for, the trait's signature is what is known.
+		receiver_source = expr.args[0].subject if isinstance(expr.args[0], (H.HBorrow, H.HMove)) else expr.args[0]
+		receiver_is_abstract = ctx.type_table.get(recv_nominal).kind is TypeKind.TYPEVAR or _is_caused_unknown(ctx, receiver_source, recv_nominal)
+		if trait_type_params and type_arg_ids and not receiver_is_abstract:
 			world = ctx.global_trait_world or ctx.visible_trait_world
 			if world is not None:
 				subject_key = ctx.normalize_type_key(
@@ -4588,7 +4715,7 @@ def resolve_qualified_member_ufcs(ctx: MethodResolverContext, expr: object, qm: 
 				return MethodCallResult(ctx.unknown_ty, None)
 			for idx, name in enumerate(trait_type_params):
 				local_type_param_map[name] = type_arg_ids[idx]
-		if ctx.type_table.get(recv_nominal).kind is TypeKind.TYPEVAR:
+		if receiver_is_abstract:
 			param_type_ids: list[TypeId] = []
 			for param in list(getattr(method_sig, "params", []) or []):
 				if param.type_expr is None:
@@ -4599,6 +4726,9 @@ def resolve_qualified_member_ufcs(ctx: MethodResolverContext, expr: object, qm: 
 					return MethodCallResult(ctx.unknown_ty, None)
 				param_type_ids.append(resolve_opaque_type(param.type_expr, ctx.type_table, module_id=trait_key.module or ctx.current_module_name, type_params=local_type_param_map))
 			ret_id = resolve_opaque_type(method_sig.return_type, ctx.type_table, module_id=trait_key.module or ctx.current_module_name, type_params=local_type_param_map)
+			if recv_nominal == ctx.unknown_ty:
+				_mark_unknown_cause(ctx, expr, "caused-receiver-method")
+				return MethodCallResult(ret_id, None)
 			call_target = CallTarget.trait(trait_key, qm.member)
 			call_can_throw = not bool(getattr(method_sig, "declared_nothrow", False))
 			if trait_method_declared_nothrow is not None:
@@ -4640,14 +4770,19 @@ def resolve_qualified_member_ufcs(ctx: MethodResolverContext, expr: object, qm: 
 			c for c in candidates
 			if (ctx.current_module is not None and c.def_module_id == ctx.current_module) or c.is_pub
 		]
-		if not visible_candidates:
+		# As for a dot call: an instantiated body was checked as a template, and the loop protocol calls are not written by the user.
+		cur_sig = ctx.signatures_by_id.get(ctx.current_fn_id) if ctx.signatures_by_id is not None else None
+		private_type = None if getattr(cur_sig, "is_instantiation", False) or call_origin in ("for_iter", "for_next") else _enclosing_type_private_to(recv_nominal, ctx.type_table, current_module_name=ctx.current_module_name)
+		if not visible_candidates or private_type is not None:
 			diagnostics.append(
 				_tc_diag(
 					message=f"method '{qm.member}' exists but is not visible here",
 					severity="error",
 					span=getattr(expr, "loc", Span()),
+					notes=[_private_type_note(private_type)] if private_type is not None else [],
 				)
 			)
+			_mark_unknown_cause(ctx, expr, "method-unresolved")
 			return MethodCallResult(ctx.unknown_ty, None)
 		world = ctx.global_trait_world or ctx.visible_trait_world
 		if world is None:
@@ -5424,8 +5559,8 @@ def resolve_call_expr(
 		arg_types = list(updated_types)
 		if _had_ab_err:
 			return record_expr(expr, fn_sig_ret)
-		for want, have in zip(fn_sig_params, arg_types):
-			if have is not None and want != have:
+		for arg, want, have in zip(expr.args, fn_sig_params, arg_types):
+			if have is not None and want != have and not _is_caused_unknown(ctx, arg, have):
 				diagnostics.append(_tc_diag(message=(f"function value argument type mismatch (have {ctx.type_table.get(have).name}, expected {ctx.type_table.get(want).name})"), severity="error", span=getattr(expr, "loc", Span())))
 		call_can_throw = callee_def.can_throw()
 		if getattr(expr.fn, "can_throw_effective", None) is not None:
@@ -7102,8 +7237,8 @@ def resolve_call_expr(
 					arg_types = list(updated_types)
 					if had_autoborrow_error:
 						return record_expr(expr, ctx.unknown_ty)
-					for want, have in zip(param_types, arg_types):
-						if have is not None and want != have:
+					for arg, want, have in zip(expr.args, param_types, arg_types):
+						if have is not None and want != have and not _is_caused_unknown(ctx, arg, have):
 							# Implicit reborrow: allow &mut T where &T is expected.
 							have_def = ctx.type_table.get(have)
 							want_def = ctx.type_table.get(want)
@@ -7275,12 +7410,13 @@ def resolve_call_expr(
 				arg_types = list(kw_value_types)
 			ctor_res = resolve_struct_ctor(_make_resolver_ctx(ctx, diagnostics=diagnostics, current_module_name=current_module_name, default_package=default_package, module_packages=module_packages, type_param_map=type_param_map, tc_diag=_tc_diag, fixed_width_allowed=_fixed_width_allowed, reject_zst_array=_reject_zst_array, pretty_type_name=_pretty_type_name, format_ctor_signature_list=_format_ctor_signature_list, instantiate_sig=_instantiate_sig, enforce_struct_requires=_enforce_struct_requires, ensure_field_visible=_ensure_field_visible, visible_modules_for_free_call=_visible_modules_for_free_call, module_ids_by_name=module_ids_by_name, visibility_provenance=visibility_provenance, infer=_infer, format_infer_failure=_format_infer_failure, lambda_can_throw=_lambda_can_throw), struct_id=struct_id, struct_name=expr.fn.name, arg_exprs=list(arg_exprs), arg_types=arg_types, kw_pairs=kw_pairs, expected_type=expected_type, type_arg_ids=call_type_arg_ids, allow_infer=True, call_type_args_span=call_type_args_span, span=getattr(expr, "loc", Span()))
 			if ctor_res is _STRUCT_CTOR_ERRORED:
-				# struct_ctor recognised the call AND emitted the canonical
-				# diagnostic (Patch B borrowed-capture rejection). Short-
+				# struct_ctor recognised the call AND its diagnostic is
+				# already in the stream (e.g. a field type mismatch). Short-
 				# circuit instead of falling through to free-fn / kwargs
 				# resolution, which would tack on unrelated cascade noise
 				# (e.g. "keyword arguments are only supported for ctors",
 				# "no matching overload for function 'Holder'").
+				_mark_unknown_cause(ctx, expr, "struct-ctor-rejected")
 				return record_expr(expr, ctx.unknown_ty)
 			if ctor_res is not None:
 				_set_ctor_args(ctor_res)
@@ -7310,6 +7446,8 @@ def resolve_call_expr(
 					print(f"[call_resolve] struct/ctor resolved {expr.fn.name} csid={getattr(expr, 'callsite_id', None)} return={ctor_res.inst_return}", file=_debug_stderr)
 				record_call_info(expr, param_types=_inst_params_sc, return_type=ctor_res.inst_return, can_throw=False, target=CallTarget.constructor_struct(ctor_res.inst_return, ctor_arg_field_indices=tuple(ctor_res.ctor_arg_field_indices)))
 				return record_expr(expr, ctor_res.inst_return)
+		# Whether the last failed resolution failed only on an argument whose error is already reported.
+		failed_on_caused_arg = False
 		def _resolve_free_call_with_require_local(*, name: str, module_name: str | None, arg_types: list[TypeId], call_type_args: list[TypeId] | None = None, call_type_args_span: Span | None = None, expected_type: TypeId | None = None) -> tuple[CallableDecl, CallableSignature, Subst | None, ResolutionError | None]:
 			def _dedupe_by_key(items: list[tuple], key_fn) -> list[tuple]:
 				seen: set[object] = set()
@@ -7352,6 +7490,11 @@ def resolve_call_expr(
 					if not is_dominated:
 						winners.append(item)
 				return winners
+			nonlocal failed_on_caused_arg
+			failed_on_caused_arg = False
+			def _matches_but_for_caused_args(params: list[TypeId]) -> bool:
+				assumed = _assume_caused_args_match(ctx, expr.args, arg_types, params)
+				return assumed is not None and (_args_match_params(params, assumed) or _can_borrow_coerce(params, assumed) or _can_ref_to_value_coerce(params, assumed))
 			if callable_registry is None:
 				raise ResolutionError(f"no matching overload for function '{name}' with args {_fmt_overload_args(ctx, arg_types)}")
 			include_private = current_module if module_name is None else None
@@ -7393,6 +7536,8 @@ def resolve_call_expr(
 						viable.append((decl, CallableSignature(param_types=tuple(params), result_type=result_type), None))
 					elif _can_ref_to_value_coerce(list(params), arg_types):
 						ref_value_only.append((decl, CallableSignature(param_types=tuple(params), result_type=result_type), None))
+					elif _matches_but_for_caused_args(params):
+						failed_on_caused_arg = True
 					continue
 				param_needs_resolve = sig.param_type_ids is None
 				if not param_needs_resolve and sig.param_type_ids is not None:
@@ -7505,7 +7650,11 @@ def resolve_call_expr(
 					continue
 				if inst_res.error and inst_res.error.kind in {InferErrorKind.CANNOT_INFER, InferErrorKind.CONFLICT}:
 					saw_infer_incomplete = True
-					infer_failures.append(inst_res)
+					infer_failure = _infer_failure_beyond_caused_args(ctx, inst_res, expr.args, arg_types)
+					if infer_failure is None:
+						failed_on_caused_arg = True
+					else:
+						infer_failures.append(infer_failure)
 					continue
 				if inst_res.error:
 					continue
@@ -7528,8 +7677,12 @@ def resolve_call_expr(
 					# `T → &T` matches must win.  Collected separately
 					# so we can drop these if any strict viable exists.
 					ref_value_only.append((decl, CallableSignature(param_types=tuple(params), result_type=result_type), inst_subst))
+				elif _matches_but_for_caused_args(list(params)):
+					failed_on_caused_arg = True
 			if not viable and ref_value_only:
 				viable = ref_value_only
+			if viable:
+				failed_on_caused_arg = False
 			if not viable:
 				if call_type_args:
 					if type_arg_counts:
@@ -7629,6 +7782,11 @@ def resolve_call_expr(
 							require_info[cand_key] = (req, subst, fn_id_local.module or current_module_name, scope_map)
 							continue
 					saw_require_failed = True
+					unmet = _unmet_beyond_caused_args(ctx, req, world=world, env=env, subst=subst, sig=sig_local, arg_exprs=expr.args, arg_types=arg_types)
+					if unmet is None:
+						failed_on_caused_arg = True
+					elif unmet is not req:
+						req, res = unmet, prove_expr(world, env, subst, unmet)
 					origin = ObligationOrigin(kind=ObligationOriginKind.CALLEE_REQUIRE, label=f"function '{name}'", span=Span.from_loc(getattr(req, "loc", None)))
 					failure = _require_failure(req_expr=req, subst=subst, origin=origin, span=call_type_args_span or Span(), env=env, world=world, result=res)
 					if failure is not None:
@@ -8016,12 +8174,18 @@ def resolve_call_expr(
 						fallback_params = [t if t is not None else ctx.unknown_ty for t in arg_types]
 						record_call_info(expr, param_types=fallback_params, return_type=ctx.unknown_ty, can_throw=False, target=CallTarget.indirect(expr.node_id))
 						return record_expr(expr, ctx.unknown_ty)
+					_mark_unknown_cause(ctx, expr, "call-unresolved")
+					if failed_on_caused_arg:
+						return record_expr(expr, ctx.unknown_ty)
 					diagnostics.append(_tc_diag(message=str(err2), severity="error", span=getattr(expr, "loc", Span()), notes=list(getattr(err2, "notes", []) or []), code=getattr(err2, "code", None)))
 					return record_expr(expr, ctx.unknown_ty)
 			else:
+				_mark_unknown_cause(ctx, expr, "call-unresolved")
+				if failed_on_caused_arg:
+					return record_expr(expr, ctx.unknown_ty)
 				diagnostics.append(_tc_diag(message=str(err), severity="error", span=getattr(expr, "loc", Span()), notes=list(getattr(err, "notes", []) or []), code=getattr(err, "code", None)))
 				return record_expr(expr, ctx.unknown_ty)
-		if require_error is not None:
+		if require_error is not None and not failed_on_caused_arg:
 			diagnostics.append(_tc_diag(message=str(require_error), severity="error", span=getattr(expr, "loc", Span()), notes=list(getattr(require_error, "notes", []) or []), code=getattr(require_error, "code", None)))
 		# Stage 3 direct `conc.arc<T=Interface>(...)` rejection.  The
 		# stdlib `fn arc<T>(value: T) nothrow -> Arc<T>` body

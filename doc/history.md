@@ -1888,6 +1888,59 @@ In `lang/tests/stage1/test_lambda_capture_discovery.py` the case that expected t
 now `test_capture_discovery_merges_overlapping_mutable_captures` and expects one `&mut` capture
 (approved by the owner).
 
+### A `pub` method and a trait bound do not depend on what the caller imports
+
+**LANGUAGE_BUG (valid code rejected in a source build).**  `driftc` run on sources
+answered two questions from the imports of the calling module.  A module that comes
+from a package was always visible, so a deployed toolchain compiled the same
+programs.
+
+- `h.n.clone_deep()`, with a field `n: json.JsonNode` of an imported struct, was
+  `method 'clone_deep' exists but is not visible here` unless the caller imported
+  `std.json`.  A `pub` method is accessible outside its module (§7.0.1); no import
+  is needed.  This holds for inherent and interface methods, for methods that a
+  module implements for a type of another module, and for trait methods in scope
+  whose impl is in the module of the type or of the trait.
+- `lib.need(n)` with `require T is core.Copy` was `trait requirements not met`
+  unless the caller imported `std.core`.  An impl in the module of the trait or of
+  the type now counts for every caller, and so does an impl in a module that the
+  declaring module imports.  Whether a value is `ConstShare` no longer depends on
+  the import of its type's module either.
+
+Private methods stay private.  A trait method still needs `use trait` (§5.6.1).
+A `pub` method of a type that its module does not export is not visible outside
+that module (§7.0.1), also when the caller got the value from another call and never
+names the type, and in the qualified form `lib.Show::show(&x)`.  The error carries
+the note `type 'T' is private to module 'M'`.
+Before, such a call was accepted when the module was imported or came from a package.
+
+**One error per cause.**  What uses the result of a rejected method call (a
+constructor field, an argument of a function, method, interface or function value,
+a borrow, an operator, an assignment such as `+=`, a `match`, a `for`, an `assert`, an element, an f-string
+hole, an array index) no longer reports it again as a problem with the type
+`Unknown`.  An error that the call has whatever that argument's type is, such as a
+wrong number of arguments or of type arguments, is still reported, and so is an
+error in another argument or in an index (`&x[b.other()]`).  A rejected
+constructor with named fields no longer adds `keyword arguments are only supported
+for constructors`.
+
+**Migration.**  A call of a `pub` method on a value of a type that its module does not
+export: export the type, or offer the operation on an exported type or as a function.
+In a source build a call can become ambiguous when a module that the caller does not
+import implements a `pub` method of the same name and parameters for the same type,
+as it already was with packages: rename one of the two.
+
+Two limits remain in a source build.  A module that nothing imports is not part of
+the program, so its methods for a built-in type are not found (`byte_at` of
+`String` is in `std.text`).  A trait impl in a module of its own, neither the
+trait's nor the type's, still has to be imported by the caller, for a method call,
+or by the caller or the module that declares the bound.
+
+No runtime boundary changed: `DRIFT_RT_ABI_VERSION` stays 23.
+
+Tests: `lang/tests/driver/test_visibility_independent_of_imports.py` (compiled and
+run with the stdlib as source and as a package; the errors, each reported once).
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

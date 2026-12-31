@@ -4064,6 +4064,15 @@ class TypeChecker:
 				# tripwire (a field of a caused Unknown is NOT explained).
 				return _expr_unknown_is_caused(expr.base)
 			return False
+
+		def _mark_operation_unknown_cause(expr: H.HExpr, operands: list[tuple[H.HExpr, TypeId | None]]) -> bool:
+			# An operation's Unknown is explained when every Unknown operand's
+			# is.  Returns whether it was marked.
+			unknown_operands = [e for e, ty in operands if ty == self._unknown]
+			if not unknown_operands or not all(_expr_unknown_is_caused(e) for e in unknown_operands):
+				return False
+			_mark_node_unknown_cause(getattr(expr, "node_id", None), "caused-operand")
+			return True
 		trait_worlds = getattr(self.type_table, "trait_worlds", {}) or {}
 		def _world_has_trait_data(world: TraitWorld) -> bool:
 			return bool(
@@ -4120,7 +4129,7 @@ class TypeChecker:
 					)
 			if not visible_names and current_module_name is not None:
 				visible_names.append(current_module_name)
-			visible_trait_world = linked.visible_world(visible_names)
+			visible_trait_world = linked.impl_world(visible_names)
 		default_package = getattr(self.type_table, "package_id", None)
 		module_packages = getattr(self.type_table, "module_packages", None)
 		require_env_local = require_env
@@ -4698,8 +4707,9 @@ class TypeChecker:
 			if not any(d.code == "E_MATCH_THROUGH_REF" and d.span == span and d.message == message for d in diagnostics):
 				diagnostics.append(_tc_diag(message=message, severity="error", code="E_MATCH_THROUGH_REF", span=span))
 
-		def _require_int_index_type(idx_ty: TypeId | None, *, span: Span) -> bool:
-			if idx_ty is None:
+		def _require_int_index_type(idx_ty: TypeId | None, *, index: H.HExpr, span: Span) -> bool:
+			# An index whose error is already reported says nothing about the element's type.
+			if idx_ty is None or (idx_ty == self._unknown and _expr_unknown_is_caused(index)):
 				return True
 			td_idx = self.type_table.get(idx_ty)
 			if td_idx.kind is not TypeKind.TYPEVAR and idx_ty != self._int:
@@ -7141,6 +7151,11 @@ class TypeChecker:
 				)
 			return ty
 
+		def _record_caused_unknown(expr: H.HExpr, category: str) -> TypeId:
+			# The type is not known because of an error that is already reported.
+			_mark_node_unknown_cause(getattr(expr, "node_id", None), category)
+			return record_expr(expr, self._unknown)
+
 		def record_iface_coercion(expr: H.HExpr, target_iface: TypeId) -> None:
 			iface_coercions[expr.node_id] = target_iface
 
@@ -7714,6 +7729,8 @@ class TypeChecker:
 								span=getattr(hole, "loc", Span()),
 							)
 						)
+					if hole_ty == self._unknown and _expr_unknown_is_caused(hole.expr):
+						continue
 					if hole_ty not in (self._bool, self._int, self._uint, self._float, self._string):
 						pretty = self.type_table.get(hole_ty).name if hole_ty is not None else "Unknown"
 						diagnostics.append(
@@ -8088,7 +8105,7 @@ class TypeChecker:
 						exp_param = exp_params[len(lambda_param_types)]
 						if getattr(param, "type", None) is None:
 							param_type = exp_param
-						elif param_type != exp_param:
+						elif param_type != exp_param and exp_param != self._unknown:
 							# Dealias both sides: a cross-package type alias
 							# (e.g. mylib.Request → mylib.inner.Request) must be
 							# transparent in lambda parameter annotations.
@@ -9234,6 +9251,9 @@ class TypeChecker:
 				# `_lower_scalar_match`.  `scalar_scrut_ty` is the unwrapped scalar
 				# TypeId used for per-arm signedness/range validation.
 				is_scalar_match = False
+				# The scrutinee's error is already reported: the arms are still
+				# checked, with their binders bound to a caused Unknown.
+				scrut_unknown_is_caused = False
 				scalar_scrut_ty: TypeId | None = None
 				scrut_ref_mut: bool | None = None
 				if scrut_ty is not None:
@@ -9272,6 +9292,8 @@ class TypeChecker:
 					elif scalar_match_type_name(self.type_table, scrut_ty) is not None:
 						is_scalar_match = True
 						scalar_scrut_ty = scrut_ty
+					elif scrut_ty == self._unknown and _expr_unknown_is_caused(expr.scrutinee):
+						scrut_unknown_is_caused = True
 					elif td_scrut is not None and td_scrut.kind is not TypeKind.VARIANT:
 						diagnostics.append(
 							_tc_diag(
@@ -9864,6 +9886,19 @@ class TypeChecker:
 									if _is_copy_arm_binder:
 										copy_arm_binder_ids.add(bid)
 
+						elif arm.ctor is not None and scrut_unknown_is_caused:
+							persisted_ids = list(getattr(arm, "binder_ids", []) or [])
+							for _bi, bname in enumerate(arm.binders):
+								bid = persisted_ids[_bi] if _bi < len(persisted_ids) else self._alloc_local_id()
+								locals.append(bid)
+								scope_env[-1][bname] = self._unknown
+								scope_bindings[-1][bname] = bid
+								binding_types[bid] = self._unknown
+								binding_names[bid] = bname
+								binding_mutable[bid] = False
+								binding_place_kind[bid] = PlaceKind.LOCAL
+								_mark_binding_unknown_cause(bid, "caused-scrutinee")
+
 						elif arm.ctor is not None and is_bool_match:
 							# Bool arm: the only valid constructors are `true` and
 							# `false`, and neither carries fields.  Reuse the generic
@@ -9960,8 +9995,11 @@ class TypeChecker:
 										)
 									)
 						if used_as_value and arm_value_ty is not None:
-							if result_ty is None:
+							if result_ty is None or (result_ty == self._unknown and _match_unknown_results and all(_expr_unknown_is_caused(e) for e in _match_unknown_results)):
 								result_ty = arm_value_ty
+							elif arm_value_ty == self._unknown and all(_expr_unknown_is_caused(e) for e in _match_unknown_results):
+								# This arm's error is already reported.
+								continue
 							else:
 								arm_cmp_ty = _dealias_zero_param(arm_value_ty)
 								result_cmp_ty = _dealias_zero_param(result_ty)
@@ -10082,6 +10120,8 @@ class TypeChecker:
 						expr_id = ("ab-origin", _origin, bool(expr.is_mut))
 				if expr_id in borrow_expr_ids_in_stmt:
 					inner_ty = type_expr(expr.subject, used_as_value=True, defer_value_use=True)
+					if inner_ty == self._unknown and _expr_unknown_is_caused(expr.subject):
+						return _record_caused_unknown(expr, "caused-borrow")
 					ref_ty = self.type_table.ensure_ref_mut(inner_ty) if expr.is_mut else self.type_table.ensure_ref(inner_ty)
 					return record_expr(expr, ref_ty)
 				# Guardrail (narrowed, DriftQuery 2026-07-09): reject borrows
@@ -10217,6 +10257,8 @@ class TypeChecker:
 					if lambda_return_observation_stack:
 						expr.allow_rvalue = True
 					inner_ty = type_expr(expr.subject, used_as_value=True, defer_value_use=True)
+					if inner_ty == self._unknown and _expr_unknown_is_caused(expr.subject):
+						return _record_caused_unknown(expr, "caused-borrow")
 					ref_ty = self.type_table.ensure_ref(inner_ty) if inner_ty is not None else self._unknown
 					return record_expr(expr, ref_ty)
 
@@ -10354,6 +10396,8 @@ class TypeChecker:
 					borrows_in_stmt.setdefault(place, "shared")
 					borrow_expr_ids_in_stmt.add(expr_id)
 
+				if inner_ty == self._unknown and _expr_unknown_is_caused(expr.subject):
+					return _record_caused_unknown(expr, "caused-borrow")
 				ref_ty = self.type_table.ensure_ref_mut(inner_ty) if expr.is_mut else self.type_table.ensure_ref(inner_ty)
 				return record_expr(expr, ref_ty)
 
@@ -10785,8 +10829,8 @@ class TypeChecker:
 							)
 						)
 						return record_expr(expr, fn_ret)
-					for want, have in zip(fn_params, arg_types):
-						if have is not None and want != have:
+					for arg, want, have in zip(expr.args, fn_params, arg_types):
+						if have is not None and want != have and not (have == self._unknown and _expr_unknown_is_caused(arg)):
 							diagnostics.append(
 								_tc_diag(
 									message=(
@@ -11383,7 +11427,8 @@ class TypeChecker:
 										arg.expected_fn_inferred = True
 										break
 					for idx, arg in enumerate(expr.args):
-						if idx < len(param_types):
+						# Typing an argument whose error is already reported again would only repeat the error.
+						if idx < len(param_types) and not _expr_unknown_is_caused(arg):
 							if getattr(arg, "_defer_probe_hard_error", False):
 								# Diagnosed when the argument was first typed.
 								continue
@@ -11719,7 +11764,13 @@ class TypeChecker:
 				# so a written * consumes exactly one reference level.
 				if not expr.projections and isinstance(expr.base, H.HVar) and _explicit_capture_kind(expr.base.binding_id) in ("ref", "ref_mut"):
 					cur = binding_types.get(expr.base.binding_id, cur)
-				for proj in expr.projections:
+				for proj_idx, proj in enumerate(expr.projections):
+					if cur == self._unknown and _expr_unknown_is_caused(expr.base):
+						# The indices have errors of their own, whatever the base is.
+						for rest in expr.projections[proj_idx:]:
+							if isinstance(rest, H.HPlaceIndex):
+								_require_int_index_type(type_expr(rest.index), index=rest.index, span=getattr(rest.index, "loc", Span()))
+						return _record_caused_unknown(expr, "caused-place")
 					if isinstance(proj, H.HPlaceDeref):
 						if cur is None:
 							return record_expr(expr, self._unknown)
@@ -11906,7 +11957,7 @@ class TypeChecker:
 						if cur is None:
 							return record_expr(expr, self._unknown)
 						idx_ty = type_expr(proj.index)
-						if not _require_int_index_type(idx_ty, span=getattr(proj.index, "loc", Span())):
+						if not _require_int_index_type(idx_ty, index=proj.index, span=getattr(proj.index, "loc", Span())):
 							return record_expr(expr, self._unknown)
 						elem_ty = _array_element_type(cur, span=_best_effort_span_for_expr(expr))
 						if elem_ty is None:
@@ -12176,8 +12227,10 @@ class TypeChecker:
 				# Index base is a VALUE position (see HField subject above).
 				sub_ty = type_expr(expr.subject, used_as_value=True, defer_value_use=True)
 				idx_ty = type_expr(expr.index)
-				if not _require_int_index_type(idx_ty, span=getattr(expr.index, "loc", getattr(expr, "loc", Span()))):
+				if not _require_int_index_type(idx_ty, index=expr.index, span=getattr(expr.index, "loc", getattr(expr, "loc", Span()))):
 					return record_expr(expr, self._unknown)
+				if sub_ty == self._unknown and _expr_unknown_is_caused(expr.subject):
+					return _record_caused_unknown(expr, "caused-index")
 				elem_ty = _array_element_type(sub_ty, span=_best_effort_span_for_expr(expr))
 				if elem_ty is None:
 					return record_expr(expr, self._unknown)
@@ -12215,6 +12268,7 @@ class TypeChecker:
 			# Unary/binary ops (MVP).
 			if isinstance(expr, H.HUnary):
 				sub_ty = type_expr(expr.expr, used_as_value=(expr.op is not H.UnaryOp.DEREF))
+				_mark_operation_unknown_cause(expr, [(expr.expr, sub_ty)])
 				if expr.op is H.UnaryOp.NEG:
 					if sub_ty in (self._uint, self._uint64):
 						_ty_name = "Uint64" if sub_ty == self._uint64 else "Uint"
@@ -12226,6 +12280,8 @@ class TypeChecker:
 				if expr.op is H.UnaryOp.BIT_NOT:
 					return record_expr(expr, sub_ty if sub_ty in (self._uint, self._uint64) else self._unknown)
 				if expr.op is H.UnaryOp.DEREF:
+					if sub_ty == self._unknown and _expr_unknown_is_caused(expr.expr):
+						return record_expr(expr, self._unknown)
 					inner = _deref_inner_type(sub_ty, span=getattr(expr, "loc", Span()))
 					if inner is None:
 						return record_expr(expr, self._unknown)
@@ -12272,6 +12328,7 @@ class TypeChecker:
 					# The count was typed against the binder's `&T`; type it
 					# against the loaded value.
 					right_ty = type_expr(expr.right, expected_type=left_ty)
+				_mark_operation_unknown_cause(expr, [(expr.left, left_ty), (expr.right, right_ty)])
 				if expr.op in (H.BinaryOp.DIV, H.BinaryOp.MOD):
 					_check_integer_divisor(left_ty, expr.right)
 				if left_ty == self._string and right_ty == self._string:
@@ -12477,6 +12534,8 @@ class TypeChecker:
 							span=getattr(expr, "loc", Span()),
 						)
 					)
+					return record_expr(expr, self._unknown)
+				if _mark_operation_unknown_cause(expr, list(zip(expr.elements, elem_types))):
 					return record_expr(expr, self._unknown)
 				if elem_types and all(t == elem_types[0] for t in elem_types):
 					if _reject_zst_array(elem_types[0], span=getattr(expr, "loc", Span())):
@@ -13686,7 +13745,10 @@ class TypeChecker:
 							span=getattr(stmt, "loc", Span()),
 						)
 					)
-				if tgt_ty != val_ty:
+				# An operand whose error is already reported has no type to check.
+				tgt_caused = tgt_ty == self._unknown and _expr_unknown_is_caused(stmt.target)
+				val_caused = val_ty == self._unknown and _expr_unknown_is_caused(stmt.value)
+				if tgt_ty != val_ty and not tgt_caused and not val_caused:
 					diagnostics.append(
 						_tc_diag(
 							message="augmented assignment requires matching operand types",
@@ -13694,7 +13756,9 @@ class TypeChecker:
 							span=getattr(stmt, "loc", Span()),
 						)
 					)
-				if stmt.op in arith_ops:
+				if tgt_caused:
+					pass
+				elif stmt.op in arith_ops:
 					if tgt_ty not in (self._int, self._float):
 						pretty = self.type_table.get(tgt_ty).name if tgt_ty is not None else "Unknown"
 						diagnostics.append(
@@ -13734,7 +13798,7 @@ class TypeChecker:
 					type_expr(stmt.expr, used_as_value=False)
 			elif isinstance(stmt, H.HAssert):
 				cond_ty = type_expr(stmt.cond)
-				if cond_ty is not None and cond_ty != self._bool:
+				if cond_ty is not None and cond_ty != self._bool and not (cond_ty == self._unknown and _expr_unknown_is_caused(stmt.cond)):
 					pretty = self._pretty_type_name(cond_ty, current_module=current_module_name)
 					diagnostics.append(
 						_tc_diag(
@@ -13745,7 +13809,7 @@ class TypeChecker:
 					)
 				if stmt.msg is not None:
 					msg_ty = type_expr(stmt.msg)
-					if msg_ty is not None and msg_ty != self._string:
+					if msg_ty is not None and msg_ty != self._string and not (msg_ty == self._unknown and _expr_unknown_is_caused(stmt.msg)):
 						pretty = self._pretty_type_name(msg_ty, current_module=current_module_name)
 						diagnostics.append(
 							_tc_diag(
