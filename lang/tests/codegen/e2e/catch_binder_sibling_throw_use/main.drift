@@ -34,7 +34,7 @@ fn expr_form(n: Int) -> Int {
 fn thrown_whole(n: Int) -> Int {
 	var s = 0;
 	try { s = s + fa(n); } catch e { s = s + 1; }
-	try { s = s + fa(n + 1); } catch e { throw e; }
+	try { s = s + fa(n + 1); } catch e { throw move e; }
 	return s;
 }
 

@@ -53,8 +53,11 @@ from lang.driftc.traits.world import TraitKey, TypeKey, names_type_param, resolv
 #    clause may name one).  A version-3 payload says nothing about either: a
 #    consumer accepted type arguments the declaring module rejects.  The target
 #    of a type alias says whether a function type in it can throw.
+# 5: `HThrow` has no `bare_name`.  In a version-4 payload a bare `throw e` is
+#    an `HMove` with that mark, which this compiler would read as the source's
+#    own `throw move e`: it would move a Copy error and accept any other.
 PAYLOAD_KIND: str = "provisional-dmir"
-PAYLOAD_VERSION: int = 4
+PAYLOAD_VERSION: int = 5
 
 
 def payload_refusal(payload_kind: object, payload_version: object) -> str | None:

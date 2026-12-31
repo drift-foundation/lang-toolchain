@@ -41,7 +41,7 @@ fn mk(s: String) nothrow -> D { return D(name = s + "_x"); }
 fn fa(n: Int) -> Int { if n >= 0 { throw A(n = n, tag = "tag_payload_long_enough_to_be_heap" + "x"); } return n; }
 fn fb(n: Int) -> Int { if n >= 0 { throw B(n = n); } return n; }
 fn made(n: Int) nothrow -> Error { try { throw B(n = n); } catch e { return move e; } }
-fn again(e: Error) -> Int { throw e; }
+fn again(e: Error) -> Int { throw move e; }
 fn number(e: Error) nothrow -> Int { return try again(move e) catch A(x) { x.n + x.tag.byte_length() } catch { 77 }; }
 """
 
@@ -78,7 +78,7 @@ _EVERY_BINDER_TWO_PATHS: dict[str, tuple[str, str, str | None]] = {
 }
 # `NAME` is the binder.
 _NAMED_BINDER_TWO_PATHS: dict[str, tuple[str, str, str | None]] = {
-	"throw_binder": (f"try {{ return fa(7); }} catch ARM {{ if k {{ throw NAME; }} {_AFTER} return 3; }} return 9;", f"{_LEAVES_A}\n", f"{_AFTER_OUT}3\n"),
+	"throw_binder": (f"try {{ return fa(7); }} catch ARM {{ if k {{ throw move NAME; }} {_AFTER} return 3; }} return 9;", f"{_LEAVES_A}\n", f"{_AFTER_OUT}3\n"),
 	"move_binder": (f"var s = 0; try {{ s = fa(7); }} catch ARM {{ if k {{ s = number(move NAME); }} {_AFTER} }} return s;", f"{_AFTER_OUT}42\n", f"{_AFTER_OUT}0\n"),
 	"move_binder_then_return": ("try { return fa(7); } catch ARM { if k { return number(move NAME); } return 3; } return 9;", "42\n", "3\n"),
 	"discard_by_call": (f"var s = 0; try {{ s = fa(7); }} catch ARM {{ if k {{ core.drop_value(move NAME); }} {_AFTER} }} return s;", f"{_AFTER_OUT}0\n", f"{_AFTER_OUT}0\n"),

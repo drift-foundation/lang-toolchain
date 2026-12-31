@@ -1470,7 +1470,7 @@ class AstToHIR:
 			if isinstance(st, H.HReturn):
 				return (H.HReturn(value=_rename_expr(st.value, mapping) if st.value is not None else None), mapping)
 			if isinstance(st, H.HThrow):
-				return (H.HThrow(value=_rename_expr(st.value, mapping) if st.value is not None else None, bare_name=st.bare_name), mapping)
+				return (H.HThrow(value=_rename_expr(st.value, mapping) if st.value is not None else None), mapping)
 			if isinstance(st, H.HExprStmt):
 				return (H.HExprStmt(expr=_rename_expr(st.expr, mapping)), mapping)
 			if isinstance(st, H.HIf):
@@ -1549,7 +1549,7 @@ class AstToHIR:
 					bid = self._alloc_binding(src_name)
 					binder_ids.append(bid)
 
-				arm_result: Optional[H.HExpr] = None
+				result: Optional[ast.Expr] = None
 				stmts = list(arm.block)
 				if stmts and isinstance(stmts[-1], ast.ExprStmt):
 					last_expr_stmt = stmts[-1]
@@ -1558,13 +1558,13 @@ class AstToHIR:
 					if last_name == "YieldExpr":
 						if value_context:
 							stmts.pop()
-							arm_result = self.lower_expr(last_expr.value)
+							result = last_expr.value
 						else:
 							stmts[-1] = ast.ExprStmt(expr=last_expr.value, loc=getattr(last_expr_stmt, "loc", None))
 					elif value_context:
 						stmts.pop()
-						arm_result = self.lower_expr(last_expr)
-				arm_block = self.lower_block(stmts)
+						result = last_expr
+				arm_block, arm_result = self._lower_value_block(stmts, result)
 			finally:
 				self._pop_scope()
 			if rename_map:
@@ -2032,23 +2032,14 @@ class AstToHIR:
 		return H.HContinue()
 
 	def _visit_stmt_ThrowStmt(self, stmt: ast.ThrowStmt) -> H.HStmt:
-		"""Lower throw statement to HThrow; semantics are implemented in later stages."""
+		"""
+		Lower throw statement to HThrow; semantics are implemented in later stages.
+
+		The operand is lowered as written.  Only `throw move e` moves `e`; whether a bare `throw e` may duplicate it is
+		decided by the type checker (spec §14.3.2).
+		"""
 		value_h = self.lower_expr(stmt.value)
-		# `throw e` consumes the thrown value.  A bare local read is an
-		# IMPLICIT MOVE (matching `return e` / by-value-argument consume
-		# semantics), so the user does not have to write `throw move e`.
-		# Wrapping in HMove makes the move real in the HIR — value-position
-		# Copy checks see a move (not a copy), the borrow checker marks the
-		# local consumed, and lowering emits a move-out (zero-back) so the
-		# value is dropped exactly once.  Inline constructors (HExceptionInit)
-		# and other rvalues are already owned and need no wrapper.
-		#
-		# Types are not known here.  `bare_name` lets the type checker undo the
-		# wrap for a Copy error, whose bare read duplicates instead (spec §4.1).
-		bare_name = isinstance(value_h, H.HVar)
-		if bare_name:
-			value_h = H.HMove(subject=value_h, loc=getattr(stmt, "loc", None) or Span())
-		return H.HThrow(value=value_h, bare_name=bare_name)
+		return H.HThrow(value=value_h)
 
 	def _visit_stmt_RaiseStmt(self, stmt: ast.RaiseStmt) -> H.HStmt:
 		raise NotImplementedError("Raise lowering not implemented yet")

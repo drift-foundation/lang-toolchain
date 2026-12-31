@@ -1,0 +1,115 @@
+// `throw move e` transfers a named error: a local, a parameter, a catch binder, a binder of a by-value match arm.  The
+// handler gets the event with its fields, and an error that was already caught keeps the context it has collected.
+// A bare `throw e` of a Copy error duplicates it, so the source stays usable.
+module main;
+import std.core as core;
+import std.console as console;
+
+pub error TagErr { code: Int, note: String }
+pub error Other { code: Int }
+pub error Empty {}
+pub error CopyErr { code: Int, note: String }
+implement core.Copy for CopyErr {}
+
+fn fail(n: Int) -> Int { if n >= 0 { throw TagErr(code = n, note = "note" + "-heap"); } return n; }
+fn tagged(e: TagErr) nothrow -> core.Result<Int, TagErr> { return core.Result<Int, TagErr>::Err(move e); }
+
+fn local(n: Int) -> Int { val e = TagErr(code = n, note = "n" + "-heap"); throw move e; }
+fn mutable_local(n: Int) -> Int { var e = TagErr(code = n, note = "old" + "-heap"); e = TagErr(code = n + 1, note = "new" + "-heap"); throw move e; }
+fn param(e: TagErr) -> Int { throw move e; }
+fn param_error(e: Error) -> Int { throw move e; }
+fn on_one_path(n: Int) -> Int { val e = TagErr(code = n, note = "kept" + "-heap"); if n > 5 { throw move e; } return e.code + e.note.byte_length(); }
+
+fn named_error(n: Int) -> Int { val error = TagErr(code = n, note = "e" + "-heap"); throw move error; }
+fn param_named_error(error: TagErr) -> Int { throw move error; }
+fn catch_named_error(n: Int) -> Int { try { return fail(n); } catch error { throw move error; } }
+fn typed_catch_named_error(n: Int) -> Int { try { return fail(n); } catch TagErr(error) { throw move error; } }
+
+// The throw is the only use of the binder.
+fn catch_all(n: Int) -> Int { try { return fail(n); } catch e { throw move e; } }
+fn catch_typed(n: Int) -> Int { try { return fail(n); } catch TagErr(e) { throw move e; } }
+fn catch_rethrow(n: Int) -> Int { try { return fail(n); } catch e { rethrow; } }
+fn catch_same_function(n: Int) nothrow -> Int {
+	var s = 0;
+	try { try { s = fail(n); } catch e { throw move e; } } catch TagErr(x) { s = x.code + x.note.byte_length(); } catch { s = 99; }
+	return s;
+}
+fn sibling_arms(n: Int) -> Int {
+	try { if n == 1 { throw Other(code = 40); } if n == 2 { throw Empty(); } return fail(n); }
+	catch Other(e) { throw move e; }
+	catch TagErr(e) { throw move e; }
+	catch e { throw move e; }
+}
+fn reused_name(n: Int) -> Int {
+	val e = "outer" + "-heap";
+	try { val x = fail(n); } catch TagErr(e) { console.println(f"first {e.code}"); }
+	try { val x = fail(n + 1); } catch e { if e.encode_compact().byte_length() > 0 { throw move e; } }
+	return e.byte_length();
+}
+fn arm_on_one_path(n: Int) -> Int { try { return fail(n); } catch e { if n > 5 { throw move e; } return 1; } }
+fn expression_arm(n: Int) -> Int { return try fail(n) catch e { if n > 5 { throw move e; } 2 }; }
+
+fn matched(r: core.Result<Int, TagErr>) -> Int { match r { Ok(v) => { return v; }, Err(e) => { throw move e; } } }
+fn receiver(r: core.Result<Int, TagErr>) -> Int { return (move r).or_throw(); }
+fn copy_receiver(n: Int) -> Int { val e = CopyErr(code = n, note = "c" + "-heap"); val r = core.Result<Int, CopyErr>::Err(move e); return (move r).or_throw(); }
+
+fn copy_moved(n: Int) -> Int { val e = CopyErr(code = n, note = "m" + "-heap"); throw move e; }
+fn copy_bare(n: Int) nothrow -> Int { val e = CopyErr(code = n, note = "b" + "-heap"); try { throw e; } catch CopyErr(x) { return x.code + e.code + e.note.byte_length(); } catch { return 99; } }
+fn copy_bare_named_error(n: Int) nothrow -> Int { val error = CopyErr(code = n, note = "b" + "-heap"); try { throw error; } catch { return error.code + error.note.byte_length(); } }
+
+// A named error thrown from `f`, with what the handler finds in it.
+fn show(name: String, f: Fn(Int) -> Int, n: Int) nothrow -> Void {
+	try { val x = f(n); console.println(f"{name} returned {x}"); }
+	catch TagErr(e) { console.println(f"{name} TagErr {e.code} {e.note}"); }
+	catch CopyErr(e) { console.println(f"{name} CopyErr {e.code} {e.note}"); }
+	catch Other(e) { console.println(f"{name} Other {e.code}"); }
+	catch Empty(e) { console.println(f"{name} Empty"); }
+	catch { console.println(f"{name} unexpected"); }
+}
+
+fn frames(f: Fn(Int) -> Int) nothrow -> String { try { val x = f(1); } catch e { return e.encode_compact(); } return "none"; }
+fn deep(n: Int) -> Int { val ^depth = n; return fail(n); }
+fn deep_moved(n: Int) -> Int { try { return deep(n); } catch e { throw move e; } }
+fn deep_rethrown(n: Int) -> Int { try { return deep(n); } catch e { rethrow; } }
+
+fn call_param(n: Int) -> Int { return param(TagErr(code = n, note = "p" + "-heap")); }
+fn call_param_named_error(n: Int) -> Int { return param_named_error(TagErr(code = n, note = "q" + "-heap")); }
+fn call_param_error(n: Int) -> Int { try { return fail(n); } catch e { return param_error(move e); } }
+fn call_matched(n: Int) -> Int { return matched(tagged(TagErr(code = n, note = "r" + "-heap"))); }
+fn call_receiver(n: Int) -> Int { return receiver(tagged(TagErr(code = n, note = "t" + "-heap"))); }
+
+pub fn main() nothrow -> Int {
+	show("local", local, 7);
+	show("mutable_local", mutable_local, 7);
+	show("param", call_param, 8);
+	show("param_error", call_param_error, 9);
+	show("on_one_path", on_one_path, 3);
+	show("on_one_path", on_one_path, 6);
+	show("named_error", named_error, 10);
+	show("param_named_error", call_param_named_error, 11);
+	show("catch_named_error", catch_named_error, 12);
+	show("typed_catch_named_error", typed_catch_named_error, 13);
+	show("catch_all", catch_all, 14);
+	show("catch_typed", catch_typed, 15);
+	show("catch_rethrow", catch_rethrow, 16);
+	console.println(f"catch_same_function {catch_same_function(17)}");
+	show("sibling_arms", sibling_arms, 1);
+	show("sibling_arms", sibling_arms, 2);
+	show("sibling_arms", sibling_arms, 3);
+	show("reused_name", reused_name, 18);
+	show("arm_on_one_path", arm_on_one_path, 3);
+	show("arm_on_one_path", arm_on_one_path, 19);
+	show("expression_arm", expression_arm, 3);
+	show("expression_arm", expression_arm, 20);
+	show("matched", call_matched, 21);
+	show("receiver", call_receiver, 23);
+	show("copy_receiver", copy_receiver, 24);
+	show("copy_moved", copy_moved, 25);
+	console.println(f"copy_bare {copy_bare(10)}");
+	console.println(f"copy_bare_named_error {copy_bare_named_error(10)}");
+	val moved = frames(deep_moved);
+	val rethrown = frames(deep_rethrown);
+	console.println(f"moved     {moved}");
+	console.println(f"rethrown  {rethrown}");
+	return 0;
+}

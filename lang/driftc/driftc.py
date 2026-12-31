@@ -6713,7 +6713,36 @@ def compile_stubbed_funcs(
 	# An expression, or the node inside one that holds other expressions.  The walks that give the captures of a hidden lambda
 	# their new binding ids go through all of them: a lambda nested below one of these keeps the enclosing function's ids
 	# otherwise.  A match arm is not here, each walk handles it by itself.
-	_HIR_EXPR_PARTS = (H.HExpr, H.HKwArg, H.HFStringHole, H.HTryExprArm, H.HPlaceIndex)
+	_HIR_EXPR_PARTS = (H.HExpr, H.HKwArg, H.HFStringHole, H.HTryExprArm, H.HPlaceIndex, H.HMapEntry)
+	def _lambda_local_names(lam: H.HLambda) -> set[str]:
+		"""The names of the parameters of a lambda and of every local and binder in its body.
+
+		A lambda nested in the body is a scope of its own and is left out: its locals may have any name that its own
+		captures do not have (spec §22.2.2)."""
+		names: set[str] = {p.name for p in lam.params}
+		def collect(obj: object) -> None:
+			if obj is None or isinstance(obj, H.HLambda):
+				return
+			if isinstance(obj, (H.HLocalConst, H.HLet)):
+				names.add(obj.name)
+			elif isinstance(obj, H.HMatchArm):
+				names.update(obj.binders)
+			elif isinstance(obj, (H.HCatchArm, H.HTryExprArm)) and obj.binder:
+				names.add(obj.binder)
+			if isinstance(obj, (*_HIR_EXPR_PARTS, H.HStmt, H.HMatchArm)):
+				for child in obj.__dict__.values():
+					collect(child)
+			elif isinstance(obj, list):
+				for item in obj:
+					collect(item)
+		collect(lam.body_expr)
+		collect(lam.body_block)
+		return names
+	def _names_in_nested_lambda(name_map: dict[str, int], nested: H.HLambda) -> dict[str, int]:
+		"""The captures of a hidden lambda that a name in the body of `nested` can stand for: a local of `nested` hides the
+		capture of the same name.  A use of the capture ahead of that local already has its id, from `_remap_ids`."""
+		hidden = _lambda_local_names(nested)
+		return {name: bid for name, bid in name_map.items() if name not in hidden}
 	_lambda_borrow_diags_seen: set[tuple] = set()
 	def _borrow_check_lambda_body(typed_fn, captures) -> bool:
 		"""Borrow-check a lambda body that was type-checked as a function of its own; False when it has errors.
@@ -6813,79 +6842,19 @@ def compile_stubbed_funcs(
 					if getattr(param, "binding_id", None) is not None:
 						max_existing = max(max_existing, int(param.binding_id))
 
-				def _scan_binding_ids(obj: object) -> None:
+				def _scan_binding_ids(root: object) -> None:
+					"""Raise `max_existing` to the highest binding id that `root` keeps in the hidden function: of a `let`, a
+					parameter of a nested lambda, a catch binder (`binder_id`), the binders of a match arm (`binder_ids`, a
+					list of ints).  A capture gets an id above them all; with an id in common, lowering takes the local for
+					the capture.  So the walk visits every HIR node, whatever holds it."""
 					nonlocal max_existing
-					if obj is None:
-						return
-					bid = getattr(obj, "binding_id", None)
-					if bid is not None:
-						max_existing = max(max_existing, int(bid))
-					# A `catch` arm declares its binder by a bare id as well.
-					if isinstance(obj, (H.HCatchArm, H.HTryExprArm)) and obj.binder_id is not None:
-						max_existing = max(max_existing, int(obj.binder_id))
-					# `HMatchArm.binder_ids` (added in 0.33.4 to give
-					# match-arm binders first-class HIR binding
-					# identity) is a list of bare `int`s.  Walking
-					# `obj.__dict__.values()` discovers the list, but
-					# the recursive call on a bare `int` finds no
-					# `binding_id` attribute, so the binder IDs would
-					# silently fail to bump `max_existing`.  Hidden
-					# lambda capture-ID allocation (`next_id =
-					# max_existing + 1` below) would then issue
-					# capture IDs that collide with the lambda body's
-					# persisted arm binder IDs, and the subsequent
-					# `_remap_ids` pass would rewrite arm-binder HVars
-					# to point at the capture's env-slot type
-					# (typically `Arc<...>` from a `share` capture)
-					# instead of the arm-binder's actual variant
-					# payload type.  The collision surfaces at MIR
-					# lowering as
-					# "unknown struct field reached MIR lowering
-					# (checker bug)" when the user's arm body accesses
-					# a field on the rewritten binder.  Regression:
-					# `lang/tests/driver/test_hidden_lambda_arm_binder_collision.py`.
-					#
-					# `HMatchArm` is not an HExpr / HStmt / HBlock /
-					# list / dict either, so without an explicit
-					# branch the walker stops here and never descends
-					# into `arm.block` / `arm.result`.  That hides
-					# every binding ID stamped on HLet / HVar /
-					# nested arms inside an arm body from
-					# `max_existing`, which would reintroduce the
-					# same collision class for arm-body locals even
-					# after the `binder_ids` bump above.  Descend
-					# explicitly.
-					if isinstance(obj, H.HMatchArm):
-						for _abid in getattr(obj, "binder_ids", []) or []:
-							if isinstance(_abid, int):
-								max_existing = max(max_existing, _abid)
-						_arm_block = getattr(obj, "block", None)
-						if _arm_block is not None:
-							_scan_binding_ids(_arm_block)
-						_arm_result = getattr(obj, "result", None)
-						if _arm_result is not None:
-							_scan_binding_ids(_arm_result)
-						return
-					if isinstance(obj, _HIR_EXPR_PARTS):
-						for child in obj.__dict__.values():
-							_scan_binding_ids(child)
-					elif isinstance(obj, H.HStmt):
-						for child in obj.__dict__.values():
-							_scan_binding_ids(child)
-					elif isinstance(obj, H.HBlock):
-						for stmt in obj.statements:
-							_scan_binding_ids(stmt)
-					elif isinstance(obj, list):
-						for item in obj:
-							_scan_binding_ids(item)
-					elif isinstance(obj, dict):
-						for item in obj.values():
-							_scan_binding_ids(item)
+					for node in iter_hir_walk(root):
+						for bid in (getattr(node, "binding_id", None), getattr(node, "binder_id", None), *(getattr(node, "binder_ids", None) or ())):
+							if bid is not None:
+								max_existing = max(max_existing, int(bid))
 
-				if lam.body_expr is not None:
-					_scan_binding_ids(lam.body_expr)
-				if lam.body_block is not None:
-					_scan_binding_ids(lam.body_block)
+				_scan_binding_ids(lam.body_expr)
+				_scan_binding_ids(lam.body_block)
 				next_id = max_existing + 1
 				for cap in lam.captures:
 					orig = int(cap.key.root_local)
@@ -6933,8 +6902,7 @@ def compile_stubbed_funcs(
 									base.binding_id = capture_id_map[int(bid)]
 								else:
 									base.binding_id = None
-					# Mirror the `_scan_binding_ids` HMatchArm
-					# branch: HMatchArm is not HExpr/HStmt/HBlock/
+					# HMatchArm is not HExpr/HStmt/HBlock/
 					# list/dict, so without an explicit recursion
 					# capture-id remapping would never reach HVars
 					# inside an arm body.  A capture used inside a
@@ -6982,66 +6950,11 @@ def compile_stubbed_funcs(
 					if cap.name and getattr(cap, "binding_id", None) is not None:
 						capture_name_to_id[cap.name] = int(cap.binding_id)
 				if capture_name_to_id:
-					local_names: set[str] = {p.name for p in lam.params}
+					local_names = _lambda_local_names(lam)
 					capture_spans: dict[str, Span] = {}
 					for cap in lam.explicit_captures or []:
 						if cap.name:
 							capture_spans.setdefault(cap.name, getattr(cap, "span", Span()))
-					def _collect_local_names(obj: object) -> None:
-						if obj is None:
-							return
-						if isinstance(obj, H.HLocalConst):
-							local_names.add(obj.name)
-						elif isinstance(obj, H.HLet):
-							local_names.add(obj.name)
-						elif isinstance(obj, H.HMatchArm):
-							for name in obj.binders:
-								local_names.add(name)
-							# HMatchArm is not HExpr / HStmt / HBlock
-							# / list / dict, so the dispatch chain
-							# below would never descend into
-							# `arm.block` / `arm.result`.  Any
-							# `HLet` / `HLocalConst` / nested
-							# arm-binder declared inside an arm body
-							# would be invisible to `local_names`,
-							# and a capture name that happens to
-							# match such an inner local would
-							# falsely escape the
-							# "capture name collides with a local
-							# binding" check.  Descend explicitly.
-							_arm_block_c = getattr(obj, "block", None)
-							if _arm_block_c is not None:
-								_collect_local_names(_arm_block_c)
-							_arm_result_c = getattr(obj, "result", None)
-							if _arm_result_c is not None:
-								_collect_local_names(_arm_result_c)
-							return
-						elif isinstance(obj, H.HCatchArm):
-							if obj.binder:
-								local_names.add(obj.binder)
-						elif isinstance(obj, H.HTryExprArm):
-							if obj.binder:
-								local_names.add(obj.binder)
-						if isinstance(obj, H.HExpr):
-							for child in obj.__dict__.values():
-								_collect_local_names(child)
-						elif isinstance(obj, H.HStmt):
-							for child in obj.__dict__.values():
-								_collect_local_names(child)
-						elif isinstance(obj, H.HBlock):
-							for stmt in obj.statements:
-								_collect_local_names(stmt)
-						elif isinstance(obj, list):
-							for item in obj:
-								_collect_local_names(item)
-						elif isinstance(obj, dict):
-							for item in obj.values():
-								_collect_local_names(item)
-
-					if lam.body_expr is not None:
-						_collect_local_names(lam.body_expr)
-					if lam.body_block is not None:
-						_collect_local_names(lam.body_block)
 					collisions = sorted(set(local_names) & set(capture_name_to_id))
 					if collisions:
 						for name in collisions[:6]:
@@ -7055,20 +6968,20 @@ def compile_stubbed_funcs(
 								)
 							)
 						continue
-					def _apply_capture_names(obj: object) -> None:
+					def _apply_capture_names(obj: object, name_map: dict[str, int]) -> None:
 						if obj is None:
 							return
 						if isinstance(obj, H.HVar):
-							if getattr(obj, "binding_id", None) is None and obj.name in capture_name_to_id:
-								obj.binding_id = capture_name_to_id[obj.name]
+							if getattr(obj, "binding_id", None) is None and obj.name in name_map:
+								obj.binding_id = name_map[obj.name]
 						elif isinstance(obj, H.HPlaceExpr):
 							base = obj.base
 							if (
 								isinstance(base, H.HVar)
 								and getattr(base, "binding_id", None) is None
-								and base.name in capture_name_to_id
+								and base.name in name_map
 							):
-								base.binding_id = capture_name_to_id[base.name]
+								base.binding_id = name_map[base.name]
 						# HMatchArm is not HExpr/HStmt/HBlock/list/
 						# dict, so the dispatch below would never
 						# descend into an arm's body.  Name-based
@@ -7082,30 +6995,32 @@ def compile_stubbed_funcs(
 						if isinstance(obj, H.HMatchArm):
 							_arm_block_an = getattr(obj, "block", None)
 							if _arm_block_an is not None:
-								_apply_capture_names(_arm_block_an)
+								_apply_capture_names(_arm_block_an, name_map)
 							_arm_result_an = getattr(obj, "result", None)
 							if _arm_result_an is not None:
-								_apply_capture_names(_arm_result_an)
+								_apply_capture_names(_arm_result_an, name_map)
 							return
+						if isinstance(obj, H.HLambda):
+							name_map = _names_in_nested_lambda(name_map, obj)
 						if isinstance(obj, _HIR_EXPR_PARTS):
 							for child in obj.__dict__.values():
-								_apply_capture_names(child)
+								_apply_capture_names(child, name_map)
 						elif isinstance(obj, H.HStmt):
 							for child in obj.__dict__.values():
-								_apply_capture_names(child)
+								_apply_capture_names(child, name_map)
 						elif isinstance(obj, H.HBlock):
 							for stmt in obj.statements:
-								_apply_capture_names(stmt)
+								_apply_capture_names(stmt, name_map)
 						elif isinstance(obj, list):
 							for item in obj:
-								_apply_capture_names(item)
+								_apply_capture_names(item, name_map)
 						elif isinstance(obj, dict):
 							for item in obj.values():
-								_apply_capture_names(item)
+								_apply_capture_names(item, name_map)
 					if lam.body_expr is not None:
-						_apply_capture_names(lam.body_expr)
+						_apply_capture_names(lam.body_expr, capture_name_to_id)
 					if lam.body_block is not None:
-						_apply_capture_names(lam.body_block)
+						_apply_capture_names(lam.body_block, capture_name_to_id)
 			for param in lam.params:
 				param.binding_id = None
 			_wrap_tail = False
@@ -7139,6 +7054,7 @@ def compile_stubbed_funcs(
 						if getattr(base, "binding_id", None) != target_id:
 							base.binding_id = target_id
 				if isinstance(obj, H.HLambda):
+					name_map = _names_in_nested_lambda(name_map, obj)
 					if obj.body_expr is not None:
 						_apply_capture_names_post(obj.body_expr, name_map)
 					if obj.body_block is not None:

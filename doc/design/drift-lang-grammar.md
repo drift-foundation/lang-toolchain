@@ -126,7 +126,8 @@ TypeSpec     ::= ":" Ty
 
 ReturnStmt   ::= "return" Expr?
 RethrowStmt  ::= "rethrow"
-RaiseStmt    ::= "raise" DomainClause? Expr | "throw" ExceptionCtor | "throw" Expr
+RaiseStmt    ::= "raise" DomainClause? Expr | "throw" ThrowOperand
+ThrowOperand ::= ExceptionCtor | "move" (NAME | "error") | ModulePath | "error"
 DomainClause ::= "domain" NAME
 BreakStmt    ::= "break"
 ContinueStmt ::= "continue"
@@ -246,7 +247,7 @@ TraitAtom    ::= TraitSubject "is" TraitName | "(" TraitExpr ")"
 TraitSubject ::= NAME
 TraitName    ::= BaseType
 
-ExceptionCtor ::= NAME "(" CallArgs? ")"
+ExceptionCtor ::= (ModulePath | EventFqn) "(" CallArgs? ")"
 CallArgs     ::= CallArg ("," CallArg)*
 CallArg      ::= NAME "=" Expr | Expr
 

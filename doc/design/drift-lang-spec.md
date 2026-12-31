@@ -38,7 +38,7 @@ This is the authoritative ownership rule.  Every later example, ABI clause, and 
 - **`move x`** — for any owned binding — transfers ownership of a *named* owner.  After `move x`, the source `x` is unusable for the rest of its scope.
 - **`share x`** — for `Share` types only — creates a second owner of the same shared value.  Aliasing is explicit at the source.
 - **`&x` / `&mut x`** — borrows — do not transfer ownership.  The owner remains the owner; the borrow temporarily restricts what the owner can do (`&` forbids mutation while borrowed; `&mut` forbids any other use while borrowed).  When the borrow ends, the owner can be moved or rebound again.
-- **A bare named non-`Copy` owner is never silently moved.**  Not by a call, not by a return, not by an assignment, not by a constructor.  The source must write `move` to transfer ownership.
+- **A bare named non-`Copy` owner is never silently moved.**  Calls, returns, assignments, constructors and throws all require the source to write `move` to transfer ownership of a named value.
 - **Owned temporaries can flow into by-value parameters without `move`.**  An rvalue temporary (the result of `f()`, an unbound constructor call, an arithmetic expression) has no named source binding to protect — there is no `x` left after the call that anything could "steal from."
 
 **What this predicts** (memorize these four):
@@ -57,6 +57,14 @@ share x            // explicit second owner — only if T implements Share
 If you can predict the verdict on those four, you understand Drift's ownership model.  Every other ownership behavior in the language follows from them — Copy types duplicate implicitly because rule 2 lets the compiler duplicate freely; method calls with `self: T` are special only at the *call site* (the receiver expression must obey the same rules); closures that `captures(move x)` move from the outer binding at the spawn site (named owner → `move`), and explicit `move` inside the closure body transfers from the env slot.
 
 **Why this matters.**  Drift's ownership transfer is locally readable.  Every transfer of a named owner is visible at the source site as the literal token `move`.  Lowering / codegen are not allowed to silently authorize an ownership transfer that the source did not write — the compiler's role is to enforce the rules and preserve (or zero) an explicit `move` that the type checker already accepted.  This is what makes RAII deterministic and audit-able: a reader can grep for `move` and find every transfer of every named owner in the program.
+
+The same rule predicts these independent throws (§14.3.2), where `e` owns an error of type `E`.
+
+```drift
+throw E(...);      // a fresh value
+throw move e;      // transfers ownership, like return move e
+throw e;           // duplicates a Copy error, otherwise an error (use move e)
+```
 
 #### 1.3.1. `share x` — opt-in to shared ownership
 
@@ -2806,7 +2814,7 @@ val n = match r {
 // REJECTED — inline `throw` is a statement, not a value:
 val n = match r {
     Ok(v)  => { v },
-    Err(e) => { throw e; },                    // E_EXPR_BLOCK_MISSING_VALUE
+    Err(e) => { throw move e; },               // E_EXPR_BLOCK_MISSING_VALUE
 };                                             //   (E-MATCHEXPR-CONTROLFLOW if a
                                                //   trailing value follows the throw)
 
@@ -2825,7 +2833,7 @@ return match r {
 // OK — statement form: arms reroute freely, match yields no value:
 match r {
     Ok(v)  => { if bad(v) { return 1; } return 7; }
-    Err(e) => { throw e; }
+    Err(e) => { throw move e; }
 }
 ```
 
@@ -3208,7 +3216,7 @@ Exceptions use **constructor syntax** (`ExcName(...)`) rather than braces (§14.
 Drift provides structured exception handling through a single `Error` type, **exception events**, and the `^` capture modifier.  
 Exception declarations create constructor names in the value namespace. `throw ExcName(...)` is valid syntax: arguments must match the declared names/types, produce an `Error` value with the exception’s deterministic `event_code`, and integrate with the existing `try/catch` event dispatch. Every exception attribute is recorded in `Error.params` as a JSON value, and any `^`-captured locals are recorded in `Error.context` as a JSON array of frame objects; both are diagnostics, not user-facing payloads.
 Exceptions are **not** UI messages: they carry machine-friendly context (event name, arguments, captured locals, stack) that can be logged, inspected, or transmitted without embedding human prose.
-`Error` itself is a catch-all handler type: user functions do not return `Error` or throw `Error` directly; they throw concrete exception events, and catch blocks may bind either a specific exception type or `Error` as a generic binder.
+`Error` is the catch-all handler type. User functions do not return `Error` or construct it directly to raise a new event. They throw concrete events or propagate an existing event (§14.3.2). Both event-specific and catch-all handlers can bind the caught `Error` (§14.2).
 
 **Exceptions and `Result<T, Error>` coexist, with distinct roles (single semantic model).**
 - **Exceptions** are the surface mechanism for propagating failures: semantically, every can-throw computation produces a `Result<T, Error>`, and `throw` / `try` / `catch` are the structured syntax for constructing, inspecting, and propagating that result while capturing context. Implementations may realize propagation via unwinding within static modules, but the semantic model remains result-based.
@@ -3223,7 +3231,7 @@ Drift’s exception system is designed to:
 - Capture **call-site context** (locals per frame + backtrace) automatically.
 - Preserve a **precise, frozen ABI layout** so exceptions can propagate across Drift modules and plugins.
 - Fit cleanly over a conceptual `Result<T, Error>` model for internal lowering and ABI design.
-- Respect **move semantics**: `Error` is move-only and is always transferred with `move e`.
+- Respect **move semantics**. `Error` is move-only. Transferring a named `Error` requires `move e`, including in `throw move e;`. The statement `rethrow;` takes no operand (§14.5.2).
 
 ---
 
@@ -3304,21 +3312,28 @@ exception Timeout {
 Each field type must implement the `Diagnostic` trait (see §5.13.7).
 
 #### 14.3.2. Throwing
+
+`throw` is a statement. Its operand is an inline exception constructor or a named error value.
+
+**Fresh value.** `throw E(...);` constructs and throws a new event. The constructor name may be qualified. Parentheses are required even when the event has no fields (`throw E();`).
+
 ```drift
 throw InvalidOrder(order_id = order.id, code = "order.invalid");
 ```
 
-Runtime builds an `Error` with:
-- `event_code = hash(fqn)` (see §14.1.1)
-- `params`: each declared field converted via `Diagnostic.to_json()` into a `JsonNode` and stored under its name in a JSON object; every declared field is stored — there is no special "primary payload" field; every field type must implement the `Diagnostic` trait (§5.13.7)
-- empty `context` (frame objects appended during unwind, see §14.4)
-- backtrace
+The argument list must supply **exactly** the declared fields. Positional arguments map to fields in declaration order and must precede keyword arguments. Unknown, missing or duplicate fields are compile-time errors.
 
-Exception throws use constructor syntax only:
-- `throw E(...)` (parentheses are required even for zero-field exceptions: `throw Timeout()`).
-- The argument list must supply **exactly** the declared fields.
-- Positional arguments map to declared fields in declaration order; positional arguments must precede keyword arguments.
-- Unknown fields, missing fields, or duplicate fields are compile-time errors.
+**Named value.** A name `e` must denote an owned value of a declared error type or an existing `Error` carrying an event. Examples include locals, parameters, catch binders, binders in by-value match arms and owned closure captures. In a closure with `captures(move e)`, `throw move e;` transfers the captured value from the closure's environment. The ownership rules of §§1.3 and 4.1 apply.
+
+- `throw move e;` transfers ownership. The source is unusable after the move, including on a path into a handler. This also applies when the type implements `Copy`.
+- `throw e;` duplicates a `Copy` value and leaves `e` usable. For a non-`Copy` value this is a compile-time error with the hint `use move e`.
+- A borrow, a projected place such as `obj.field` or an arbitrary expression cannot serve as a named operand.
+
+For example, an arm of a statement-form match can propagate an owned error with `Err(e) => { throw move e; }`. A statement-form catch can propagate the error it caught with `catch e { throw move e; }`.
+
+**Propagation.** For an inline constructor or a value of a declared error type, the runtime builds an `Error` with the event code derived from the fully qualified name (§14.1.1), the declared fields in `params` (§14.2.2), initially empty `context` and a backtrace. Every field must implement `Diagnostic` and is converted through `Diagnostic.to_json()` to a `JsonNode` stored under its field name (§14.3.3). All fields participate equally.
+
+Moving an existing `Error` propagates that same event with its parameters, accumulated context and backtrace intact. In either case, unwinding adds frames as specified in §14.4 and dispatches to the nearest matching handler. The operand-free `rethrow;` statement remains available inside a catch (§14.5.2).
 
 #### 14.3.3. Diagnostic requirement
 Each exception field type must implement `Diagnostic` (see §5.13.7) so the runtime can project the field value to a `JsonNode` via `to_json(&Self) -> JsonNode`.
@@ -3380,7 +3395,7 @@ catch e {
 }
 ```
 
-Ownership moves back to unwinder.
+`rethrow;` transfers the currently handled error back to the unwinder without naming it. When `e` still owns that error, `throw move e;` propagates the same error. This also applies to an event-specific catch binder. Both forms consume the caught error. A bare `throw e;` is invalid because `Error` is move-only.
 
 #### 14.5.3. Inline catch-all shorthand
 
@@ -4432,10 +4447,12 @@ fn example() nothrow -> Int {
 ```drift
 extern "C" fn c_operation(handle: RawPtr<Byte>, buf: RawPtr<Byte>, len: Int) nothrow -> Int;
 
+exception COperationFailed { code: Int }
+
 fn operation(handle: RawPtr<Byte>, data: RawPtr<Byte>, len: Int) -> Int {
     val code: Int = unsafe { c_operation(handle, data, len) };
     if code < 0 {
-        throw Error("c_operation failed", code);
+        throw COperationFailed(code = code);
     }
     return code;
 }

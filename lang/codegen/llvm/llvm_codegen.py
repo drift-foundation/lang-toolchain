@@ -9410,6 +9410,11 @@ class _FuncBuilder:
 			dest = self._fresh("tomb_arr")
 			self._emit_zero_value(dest, ty_id)
 			return dest
+		if td.kind is TypeKind.ERROR:
+			# A null envelope, which `MoveOut` leaves in a local as well; releasing it does nothing.
+			dest = self._fresh("tomb_err")
+			self._emit_zero_value(dest, ty_id)
+			return dest
 		if td.kind is TypeKind.INTERFACE:
 			dest = self._fresh("tomb_iface")
 			self._emit_zero_value(dest, ty_id)

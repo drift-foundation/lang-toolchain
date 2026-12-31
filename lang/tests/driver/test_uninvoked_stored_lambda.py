@@ -2,7 +2,7 @@
 """
 LANGUAGE_BUG (0.34.2): an UNINVOKED stored lambda had no lowering route.
 
-`val t = || -> Int => { throw e; };` with no call: pending-lambda resolution
+`val t = || -> Int => { throw ExcA(kind = 1); };` with no call: pending-lambda resolution
 only fired at the first call, so the binding stayed Unknown and the raw
 `HLambda` reached MIR lowering ("No MIR lowering for expr HLambda" ICE).
 The annotated form (`val t: Fn() -> Int = ...`) worked in named functions

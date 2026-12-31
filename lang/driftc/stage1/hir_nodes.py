@@ -612,12 +612,11 @@ class HMatchExpr(HExpr):
 class HThrow(HStmt):
 	"""Throw an error/exception value. Semantically returns Err from this function.
 
-	`bare_name` records that the source wrote `throw e` with a bare local name and
-	stage1 wrapped the read in `HMove` before types were known.  The type checker
-	unwraps it again when `e` has a Copy type: a bare read of a Copy value
-	duplicates it (spec §4.1), so `e` stays usable."""
+	`value` is the operand as the source wrote it: `HMove` for `throw move e`, a
+	plain read for `throw e`, which duplicates a Copy error (spec §14.3.2).  The
+	type checker replaces the read of a ConstShare error with its `const_share()`
+	call (§4.3)."""
 	value: HExpr
-	bare_name: bool = False
 
 
 @dataclass

@@ -1,0 +1,209 @@
+// `throw move e` in a closure transfers the captured error.  A name in a closure, and in its capture list, is the innermost
+// binding of that name: here a catch binder that hides an outer local, or a local of an arm that hides the catch binder.
+module main;
+import std.core as core;
+import std.containers as containers;
+import std.console as console;
+
+pub error TagErr { code: Int, note: String }
+pub error CopyErr { code: Int, note: String }
+implement core.Copy for CopyErr {}
+
+fn fail(n: Int) -> Int { if n >= 0 { throw TagErr(code = n, note = "note" + "-heap"); } return n; }
+fn number(e: Error) nothrow -> Int { return try again(move e) catch TagErr(x) { x.code + x.note.byte_length() } catch { 77 }; }
+fn again(e: Error) -> Int { throw move e; }
+fn code_of(e: TagErr) nothrow -> Int { return e.code; }
+
+fn captured(n: Int) -> Int { val e = TagErr(code = n, note = "c" + "-heap"); return (| | captures(move e) -> Int => { throw move e; })(); }
+fn captured_implicitly(n: Int) -> Int { val e = TagErr(code = n, note = "i" + "-heap"); return (| | -> Int => { throw move e; })(); }
+fn captured_param(e: TagErr) -> Int { return (| | captures(move e) -> Int => { throw move e; })(); }
+fn captured_named_error(n: Int) -> Int { val error = TagErr(code = n, note = "e" + "-heap"); return (| | -> Int => { throw move error; })(); }
+fn captured_binder(n: Int) -> Int { try { return fail(n); } catch e { return (| | captures(move e) -> Int => { throw move e; })(); } }
+fn captured_binder_implicitly(n: Int) -> Int { try { return fail(n); } catch e { return (| | -> Int => { throw move e; })(); } }
+fn read_binder_implicitly(n: Int) nothrow -> Bool {
+	try { val x = fail(n); } catch e { val outside = e.encode_compact().byte_length(); return outside == (| | nothrow -> Int => { return e.encode_compact().byte_length(); })(); }
+	return false;
+}
+fn captured_copy(n: Int) nothrow -> Int {
+	val e = CopyErr(code = n, note = "y" + "-heap");
+	val r = try (| | captures(copy e) -> Int => { throw e; })() catch CopyErr(x) { x.code } catch { 99 };
+	return r + e.code + e.note.byte_length();
+}
+fn boxed(n: Int) -> Int {
+	val e = TagErr(code = n, note = "b" + "-heap");
+	val cb = core.callback_throw0(| | captures(move e) -> Int => { throw move e; });
+	return cb.call();
+}
+
+// The catch binder `e` hides a local `e` of another type.
+fn hides_local(n: Int) -> Int {
+	val e = "outer" + "-heap";
+	try { return fail(n); } catch e { val x = (| | captures(move e) -> Int => { throw move e; })(); }
+	return e.byte_length();
+}
+fn hides_local_implicitly(n: Int) -> Int {
+	val e = "outer" + "-heap";
+	try { return fail(n); } catch e { val x = (| | -> Int => { throw move e; })(); }
+	return e.byte_length();
+}
+fn hides_local_expression(n: Int) nothrow -> Int {
+	val e = "outer" + "-heap";
+	val x = try fail(n) catch e { (| | captures(move e) nothrow -> Int => { return number(move e); })() };
+	return x + e.byte_length();
+}
+fn block_hides_local(n: Int) nothrow -> Int {
+	val e = "outer" + "-heap";
+	var s = 0;
+	{ val e = TagErr(code = n, note = "x"); s = (| | nothrow -> Int => { return code_of(move e); })(); }
+	return s + e.byte_length();
+}
+
+// The closure ends a match arm and captures a local of the arm, or the catch binder around the match.
+fn ends_arm_local(n: Int) nothrow -> Int {
+	val o = Optional<Int>::Some(n);
+	try { val x = fail(1); } catch e {
+		return match o { Some(v) => { val e = TagErr(code = v, note = "arm" + "-heap"); (| | captures(move e) nothrow -> Int => { return code_of(move e); })() }, None => { 0 } };
+	}
+	return 0;
+}
+fn ends_arm_local_implicitly(n: Int) nothrow -> Int {
+	val o = Optional<Int>::Some(n);
+	try { val x = fail(1); } catch e {
+		return match o { Some(v) => { val e = TagErr(code = v, note = "arm" + "-heap"); (| | nothrow -> Int => { return code_of(move e); })() }, None => { 0 } };
+	}
+	return 0;
+}
+fn ends_arm_binder(n: Int) nothrow -> Int {
+	val o = Optional<Int>::Some(n);
+	try { val x = fail(n); } catch e {
+		return match o { Some(v) => { val w = v; (| | captures(move e, copy w) nothrow -> Int => { return w + number(move e); })() }, None => { 0 } };
+	}
+	return 0;
+}
+
+// The binder is not used in the closure that has it, whose capture must keep a binding of its own.
+fn binder_in_callback(n: Int) nothrow -> Int {
+	val s = "held" + "-heap";
+	val cb = core.callback0(| | captures(move s) nothrow -> Int => { try { return fail(3); } catch e { return s.byte_length(); } });
+	return cb.call() + n;
+}
+
+// The same in a map literal: a catch binder in the value or the key of an entry, and a capture that an entry uses.  A
+// callback that takes the captured error (code 1) for the caught one would throw the wrong event.
+fn caught(n: Int) nothrow -> Error { try { throw TagErr(code = n, note = "saved" + "-heap"); } catch e { return move e; } }
+fn some(n: Int) nothrow -> Optional<Int> { return Optional<Int>::Some(n); }
+fn binder_in_map_value(n: Int) -> Int {
+	val saved = caught(1);
+	val cb = core.callback_throw0(| | captures(move saved) -> Int => {
+		val m: containers.HashMap<Int, Int> = { 1: try fail(20) catch inner { if true { throw move inner; } 0 } };
+		return m.len();
+	});
+	return cb.call() + n;
+}
+fn binder_in_map_key(n: Int) -> Int {
+	val saved = caught(1);
+	val cb = core.callback_throw0(| | captures(move saved) -> Int => {
+		val m: containers.HashMap<Int, Int> = { (try fail(21) catch inner { if true { throw move inner; } 0 }): 1 };
+		return m.len();
+	});
+	return cb.call() + n;
+}
+fn capture_in_map_value(n: Int) -> Int {
+	val saved = caught(n);
+	val cb = core.callback_throw0(| | captures(move saved) -> Int => {
+		val m: containers.HashMap<Int, Int> = { 1: match some(1) { Some(v) => { saved.encode_compact().byte_length() }, None => { 0 } } };
+		if m.len() == 1 { throw move saved; }
+		return 0;
+	});
+	return cb.call();
+}
+
+// A closure inside a closure is a scope of its own: its locals and binders may have the name of what only the outer one
+// captures.  A use of the name is then the inner binding, and outside the inner closure the capture.  Each gives n + 2.
+fn code_in(e: Error) nothrow -> Int { return try again(move e) catch TagErr(x) { x.code } catch { 77 }; }
+fn nested_unread_binder(saved: Int) nothrow -> Int {
+	return (| | captures(copy saved) nothrow -> Int => {
+		val n = 2;
+		return try fail(1) catch { saved + (| | captures(copy n) nothrow -> Int => { return try fail(1) catch saved { n }; })() };
+	})();
+}
+fn nested_binder(saved: Int) nothrow -> Int {
+	return (| | captures(copy saved) nothrow -> Int => {
+		val n = 1;
+		return try fail(1) catch { saved + (| | captures(copy n) nothrow -> Int => { return try fail(1) catch saved { n + code_in(move saved) }; })() };
+	})();
+}
+fn nested_statement_binder(saved: Int) nothrow -> Int {
+	return (| | captures(copy saved) nothrow -> Int => {
+		val n = 1;
+		return saved + (| | captures(copy n) nothrow -> Int => { try { val x = fail(1); } catch saved { return n + code_in(move saved); } return 0; })();
+	})();
+}
+fn nested_local(saved: Int) nothrow -> Int {
+	return (| | captures(copy saved) nothrow -> Int => {
+		val n = 1;
+		return saved + (| | captures(copy n) nothrow -> Int => { val saved = n + 1; return saved; })();
+	})();
+}
+fn nested_param(saved: Int) nothrow -> Int {
+	return (| | captures(copy saved) nothrow -> Int => { return saved + (|saved: Int| nothrow -> Int => { return saved; })(2); })();
+}
+fn nested_reads_capture_first(saved: Int) nothrow -> Int {
+	return (| | captures(copy saved) nothrow -> Int => { return (| | nothrow -> Int => { val a = saved; return a + (try fail(2) catch saved { code_in(move saved) }); })(); })();
+}
+fn nested_twice(saved: Int) nothrow -> Int {
+	return (| | captures(copy saved) nothrow -> Int => {
+		return saved + (| | nothrow -> Int => { val saved = 2; return (| | captures(copy saved) nothrow -> Int => { return saved; })(); })();
+	})();
+}
+fn nested_in_callback(saved: Int) nothrow -> Int {
+	val cb = core.callback0(| | captures(copy saved) nothrow -> Int => {
+		val n = 1;
+		val inner = core.callback0(| | captures(copy n) nothrow -> Int => { return try fail(1) catch saved { n + code_in(move saved) }; });
+		return saved + inner.call();
+	});
+	return cb.call();
+}
+
+fn generic<T>(v: T, n: Int) -> T { try { val x = fail(n); } catch e { val x = (| | captures(move e) -> Int => { throw move e; })(); } return move v; }
+fn call_generic(n: Int) -> Int { return generic<type Int>(1, n); }
+fn call_param(n: Int) -> Int { return captured_param(TagErr(code = n, note = "p" + "-heap")); }
+
+fn show(name: String, f: Fn(Int) -> Int, n: Int) nothrow -> Void {
+	try { val x = f(n); console.println(f"{name} returned {x}"); }
+	catch TagErr(e) { console.println(f"{name} TagErr {e.code} {e.note}"); }
+	catch { console.println(f"{name} unexpected"); }
+}
+
+pub fn main() nothrow -> Int {
+	show("captured", captured, 1);
+	show("captured_implicitly", captured_implicitly, 2);
+	show("captured_param", call_param, 3);
+	show("captured_named_error", captured_named_error, 4);
+	show("captured_binder", captured_binder, 5);
+	show("captured_binder_implicitly", captured_binder_implicitly, 6);
+	console.println(f"read_binder_implicitly {read_binder_implicitly(7)}");
+	console.println(f"captured_copy {captured_copy(10)}");
+	show("boxed", boxed, 7);
+	show("hides_local", hides_local, 8);
+	show("hides_local_implicitly", hides_local_implicitly, 9);
+	console.println(f"hides_local_expression {hides_local_expression(10)}");
+	console.println(f"block_hides_local {block_hides_local(100)}");
+	console.println(f"ends_arm_local {ends_arm_local(11)}");
+	console.println(f"ends_arm_local_implicitly {ends_arm_local_implicitly(12)}");
+	console.println(f"ends_arm_binder {ends_arm_binder(13)}");
+	console.println(f"binder_in_callback {binder_in_callback(100)}");
+	show("generic", call_generic, 14);
+	show("binder_in_map_value", binder_in_map_value, 0);
+	show("binder_in_map_key", binder_in_map_key, 0);
+	show("capture_in_map_value", capture_in_map_value, 23);
+	console.println(f"nested_unread_binder {nested_unread_binder(40)}");
+	console.println(f"nested_binder {nested_binder(41)}");
+	console.println(f"nested_statement_binder {nested_statement_binder(42)}");
+	console.println(f"nested_local {nested_local(43)}");
+	console.println(f"nested_param {nested_param(44)}");
+	console.println(f"nested_reads_capture_first {nested_reads_capture_first(45)}");
+	console.println(f"nested_twice {nested_twice(46)}");
+	console.println(f"nested_in_callback {nested_in_callback(47)}");
+	return 0;
+}

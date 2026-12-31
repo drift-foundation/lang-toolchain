@@ -2771,7 +2771,7 @@ def _build_rethrow_stmt(tree: Tree) -> RethrowStmt:
 def _module_path_to_value_expr(tree: Tree) -> Expr:
     """Build a value expression (Name / Attr chain) from a `module_path` tree.
 
-    Used for bare-value throws (`throw e` -> Name('e');
+    Used for the bare operand of a throw (`throw e` -> Name('e');
     `throw self.cached` -> Attr(Name('self'), 'cached')).  Segments are the
     bare path tokens; DOT tokens are dropped (see `_PATH_SEG_TOKENS`).
     """
@@ -2803,8 +2803,8 @@ def _build_raise_stmt(tree: Tree) -> RaiseStmt:
         # declared-events FQN form `throw mod.path:Name(...)`.
         value = _build_exception_ctor(value_node)
     elif node_name == "exc_bare_value":
-        # Bare value: `throw e` / `throw self.cached` — throw a
-        # previously-constructed exception value (move/consume in the checker).
+        # Bare value: `throw e` / `throw self.cached`.  The checker accepts a
+        # single name of a Copy error, which is duplicated, and rejects the rest.
         mp = next(
             (c for c in value_node.children if isinstance(c, Tree) and _name(c) == "module_path"),
             None,
@@ -2812,6 +2812,14 @@ def _build_raise_stmt(tree: Tree) -> RaiseStmt:
         if mp is None:
             raise ValueError("exc_bare_value missing module_path")
         value = _module_path_to_value_expr(mp)
+    elif node_name == "exc_bare_error_name":
+        # `throw error`, for a binding that is called `error`.
+        name_tok = value_node.children[0]
+        value = Name(loc=_loc_from_token(name_tok), ident=name_tok.value)
+    elif node_name == "exc_moved_value":
+        # `throw move e`: the operand transfers the named error.
+        name_tok = value_node.children[1]
+        value = Move(loc=_loc(value_node), value=Name(loc=_loc_from_token(name_tok), ident=name_tok.value))
     else:
         value = _build_expr(value_node)
     return RaiseStmt(loc=loc, value=value, domain=domain)

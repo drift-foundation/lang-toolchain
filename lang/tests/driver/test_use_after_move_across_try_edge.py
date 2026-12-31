@@ -64,7 +64,7 @@ _REJECTED: dict[str, tuple[str, str]] = {
 	"moved_into_a_throwing_lambda": (f"{_P} try {{ val k = (| | captures(move p) => {{ return thr(move p); }})(); }} catch {{ return p.n; }} return 0;", _USE),
 	"moved_before_a_throwing_argument": (f"{_P} try {{ val n = move_first(move p, f(b)); }} catch {{ return p.n; }} return 0;", _USE),
 	"moved_before_throw": (f"{_P} try {{ val n = take(move p); throw Boom(n = n); }} catch {{ return p.n; }}", _USE),
-	"thrown_error": ('val p = NoteErr(note = "n" + "x"); try { throw p; } catch { return p.note.byte_length(); }', "cannot borrow from moved or uninitialized 'p'"),
+	"thrown_error": ('val p = NoteErr(note = "n" + "x"); try { throw move p; } catch { return p.note.byte_length(); }', "cannot borrow from moved or uninitialized 'p'"),
 	"returned_value": (f"{_P} try {{ return thr(move p); }} catch {{ return p.n; }}", _USE),
 	"assigned_from_itself": (f"{_VAR} try {{ p = pass(move p); }} catch {{ return p.n; }} return 0;", _USE),
 	"throwing_condition": (f"{_P} try {{ if thr(move p) > 0 {{ return 2; }} }} catch {{ return p.n; }} return 0;", _USE),

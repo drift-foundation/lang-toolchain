@@ -30,7 +30,7 @@ fn typed_call() nothrow -> Int {
 	return s;
 }
 
-fn take(e: Error) -> Int { throw e; }
+fn take(e: Error) -> Int { throw move e; }
 fn number(e: Error) nothrow -> Int { return try take(move e) catch A(x) { x.n } catch { 77 }; }
 
 fn catch_all_explicit() nothrow -> Int {

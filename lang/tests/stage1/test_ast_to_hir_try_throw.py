@@ -15,8 +15,17 @@ def test_throw_stmt_to_hthrow():
 	stmt = ast.ThrowStmt(value=ast.Name("err"))
 	hir = l.lower_stmt(stmt)
 	assert isinstance(hir, HThrow)
-	# A bare-local throw (`throw err;`) consumes the value by implicit move:
-	# the lowered subject is wrapped in HMove(HVar), not a bare HVar.
+	# A bare name (`throw err;`) is a read of the binding: lowering adds no move.
+	assert isinstance(hir.value, HVar)
+	assert hir.value.name == "err"
+
+
+def test_throw_move_stmt_to_hthrow():
+	l = AstToHIR()
+	stmt = ast.ThrowStmt(value=ast.Move(value=ast.Name("err")))
+	hir = l.lower_stmt(stmt)
+	assert isinstance(hir, HThrow)
+	# `throw move err;` transfers the value: the move is the one in the source.
 	assert isinstance(hir.value, HMove)
 	assert isinstance(hir.value.subject, HVar)
 	assert hir.value.subject.name == "err"

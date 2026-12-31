@@ -7,8 +7,8 @@ Before this fix `throw` only parsed an unqualified inline constructor
 
   - a module-qualified inline constructor: same-module `throw mod.E(...)`
     and cross-module `throw alias.E(...)`;
-  - a bare local exception VALUE: `val e = E(...); throw e;` — consumed by
-    an implicit move (so a heap-owning payload round-trips leak-free).
+  - a named local exception VALUE: `val e = E(...); throw move e;` — consumed
+    by the move (so a heap-owning payload round-trips leak-free).
 
 Deliberately still rejected (clear diagnostics, not silent):
 
@@ -100,11 +100,11 @@ def test_cross_module_alias_qualified_ctor_runs(tmp_path: Path) -> None:
 
 
 def test_bare_local_value_heap_field_leak_free(tmp_path: Path) -> None:
-	"""`throw e` of a String-owning error value: runs correctly AND, under
-	valgrind, is leak/double-free clean (the implicit-move consume semantics)."""
+	"""`throw move e` of a String-owning error value: runs correctly AND, under
+	valgrind, is leak/double-free clean (the move consumes the local)."""
 	src = (
 		"module repro;\n" + _HEAP_ERR +
-		"fn boom(n: Int) -> Int { val e = MyExc(kind = n, msg = \"boom\"); throw e; }\n"
+		"fn boom(n: Int) -> Int { val e = MyExc(kind = n, msg = \"boom\"); throw move e; }\n"
 		"fn safe(n: Int) nothrow -> Int { val x = try boom(n) catch { 99 }; return x; }\n"
 		"pub fn main() nothrow -> Int { var i = 0; var acc = 0; while i < 3 { acc = acc + safe(i); i = i + 1; } return acc - 297; }\n"
 	)

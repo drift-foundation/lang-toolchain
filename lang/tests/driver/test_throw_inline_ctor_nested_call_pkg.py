@@ -155,6 +155,6 @@ def test_bind_first_control_no_callinfo_ice(published_a_pkg, tmp_path: Path) -> 
 	# the relevant invariant here: no missing-CallInfo ICE.
 	_rc, joined = _compile_consumer(
 		published_a_pkg, tmp_path,
-		'fn trigger() throws a.E -> Int { val e = a.E(kind = a.K::Bad(detail = "x"), tag = "t"); throw e; }',
+		'fn trigger() throws a.E -> Int { val e = a.E(kind = a.K::Bad(detail = "x"), tag = "t"); throw move e; }',
 	)
 	assert "missing CallInfo" not in joined, joined[:1200]

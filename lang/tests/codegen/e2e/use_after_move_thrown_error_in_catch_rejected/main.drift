@@ -5,7 +5,7 @@ error NoteErr { note: String }
 pub fn main() nothrow -> Int {
 	val e = NoteErr(note = "n" + "-heap");
 	try {
-		throw e;
+		throw move e;
 	} catch {
 		return e.note.byte_length() - 6;
 	}

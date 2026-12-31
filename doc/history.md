@@ -2156,6 +2156,84 @@ recorded the wrong module for that type: rebuild it.  The package format is unch
 Tests: `lang/tests/driver/test_trait_method_alias_types.py` (compiled and run; also the
 rejected signatures).
 
+### Throwing a named error needs `move`
+
+**LANGUAGE_BUG, with an approved spec change (§14.3.2; §§1.3, 10.4, 14, 14.1, 14.5.2, 21.4 and the grammar follow).**
+`throw e;` moved a non-Copy error although nothing in the source said so, and
+`throw move e;` did not parse.  A throw now follows the rule of a return:
+
+- `throw E(...);` throws a fresh value, as before.
+- `throw move e;` transfers a named error: a local, a parameter, a catch binder, a
+  binder of a by-value `match` arm, or an error that a closure owns.  `e` is unusable
+  afterwards, in a handler too and also when its type is `Copy`.
+- `throw e;` duplicates a `Copy` error and leaves `e` usable.  An error that is
+  `ConstShare` and not `Copy` is accepted in the same way and is duplicated with
+  `const_share()`: where §14.3.2 asks for `Copy`, §4.3 applies.  An error whose fields
+  are all scalars and strings derives `ConstShare`, so its bare name is accepted in a
+  module that imports `std.core` (without that import no type is seen as `ConstShare`,
+  as for every other duplicate).  For any other error, such as one with an array, it is
+  an error:
+  `cannot copy 'e': type 'TagErr' is not Copy (use move e)`.  A caught error has the
+  type `Error`, which is neither, whatever event it carries.
+- A borrow, a field (`throw h.cached;`) and any other expression are rejected.
+  `rethrow;` is unchanged.
+
+A binding called `error` can be thrown in both forms.  The compiler no longer adds a
+move of its own; the generated `throw_self` is `throw move self;`.
+
+Seven defects stood in the way in closures and are fixed with it:
+
+- A closure in a `catch` arm captured an outer variable with the name of the arm's
+  binder, or none: `unknown name 'e'` without a capture list, and a package build
+  rejected `captures(move e)`.  The binder now has its identity before the arm is
+  lowered.  (This was listed as "not fixed" under "Every binding has a slot of its
+  own".)
+- A closure without a capture list used the outermost of several variables with one
+  name.  It uses the innermost.
+- A closure that is the value of a `match` arm did not see the locals of that arm.
+- A closure that used a capture inside an entry of a map literal was rejected
+  (`use of uninitialized 'e'`) or stopped the compiler (`missing binding_id for local
+  read`).
+- A closure could declare a local with the name of an explicit capture in the `catch`
+  arm of an expression-form `try`, and a local or a catch binder with that name in an
+  entry of a map literal.  §22.2.2 makes it an error, and it now is one there too:
+  `capture name 'e' collides with a local binding`.
+- The same error was reported for a local or a binder of a closure *nested* in the one
+  that has the capture.  The nested closure is a scope of its own, so such a name is
+  accepted; only the nested closure's own captures count for it.
+- Moving a caught `Error` into an immediate closure stopped the compiler with
+  `tombstone unsupported for ERROR`.
+
+**Migration.**  Source change needed.  List every throw of a name:
+
+`rg -n -U -g '*.drift' '\bthrow\s+[A-Za-z_][\w.]*\s*;'`
+
+| Site | Write |
+|---|---|
+| `throw e;` with a caught, matched, local or parameter error that is neither `Copy` nor `ConstShare` | `throw move e;` |
+| `throw e;` with a `Copy` or `ConstShare` error | nothing, or `throw move e;` if `e` is not used again |
+| a local or catch binder inside `captures(... e)` that is called `e` as well | another name for the local |
+
+The compiler reports every site that must change.  No runtime boundary changed, so
+`DRIFT_RT_ABI_VERSION` stays 23.
+
+**Package format: `payload_version` 4.**  This replaces the version 3 described above.
+In a version-3 payload a bare `throw e` is a marked move (`HThrow.bare_name`); without
+the mark, which is gone, it would read as `throw move e`.  The compiler reads version 4
+only and refuses any other with the message to rebuild the package.  Rebuild every
+package, including those built with an earlier 0.41.0 development compiler.
+
+Tests: `lang/tests/driver/test_throw_move_named_error.py`,
+`lang/tests/parser/test_throw_operand_syntax.py`,
+`lang/tests/stage1/test_throw_operand_lowering.py`,
+`lang/tests/memcheck/test_throw_move_named_error.py` and the e2e cases
+`throw_move_named_error`, `throw_move_captured_error` and `throw_const_share_error`.
+Existing tests that threw a non-Copy error by its bare name now write `throw move e`;
+what they expect is unchanged.  `stage1/test_ast_to_hir_try_throw.py` pins a bare name
+as a read and an explicit `move` as the move.  The tests that pin the payload version
+(`driver/test_package_payload_version.py`, `driver/test_driftc_package_v0.py`,
+`packages/test_package_v0_determinism.py`) have 4, and version 3 is among the refused.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

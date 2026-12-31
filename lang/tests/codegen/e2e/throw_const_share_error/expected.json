@@ -1,0 +1,5 @@
+{
+  "description": "A bare `throw e` of an error that is ConstShare and not Copy throws a `const_share()` duplicate and leaves `e` usable; every payload is destroyed once (spec 4.3, 14.3.2).",
+  "exit_code": 0,
+  "stdout": "caught s-heap\ndestroy 10\nlocal 16\ndestroy 20\nnamed_error 26\nround 1\nround 2\ndestroy 30\ntwice 36\nkept 46\ndestroy 40\nthen_moved threw s-heap\nafter 61\ndestroy 50\nparam threw s-heap\ndestroy 60\nmatched 66\ndestroy 70\ncaptured threw s-heap\ndestroy 80\ncopied_capture 86\ndestroy 90\nstored 192\ngeneric 106\ndestroy 100\ngeneric 3\nplain 226\n"
+}

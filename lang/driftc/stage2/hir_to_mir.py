@@ -8361,7 +8361,7 @@ class HIRToMIR:
 		return self._construct_error_from_exception_init(expr)
 
 	def _maybe_construct_error_from_struct_value(self, value_expr: "H.HExpr") -> "M.ValueId | None":
-		"""Bare-value throw (`throw e`): if `value_expr` has a declared
+		"""Throw of a named value (`throw move e`, `throw e`): if `value_expr` has a declared
 		`pub error` Path-A struct type, lower it to a struct value and encode
 		that value into the Error envelope (project params JSON via the type's
 		`to_json_text(&E)` Diagnostic impl), exactly like the inline-constructor
@@ -8378,7 +8378,8 @@ class HIRToMIR:
 		if event_fqn not in self._exception_schemas:
 			return None
 		# Lower the struct value into one this throw owns: a `move` transfers
-		# it, a bare name of a Copy error is duplicated (spec §4.1).
+		# it, a bare name of a Copy error is duplicated (spec §4.1), and one
+		# of a ConstShare error is a `const_share()` call by now (§4.3).
 		struct_val = self._lower_value_copying_view(value_expr)
 		err_val = self.b.new_temp()
 		self._local_types[err_val] = self._type_table.ensure_error()
@@ -8593,12 +8594,12 @@ class HIRToMIR:
 
 		Given either pre-lowered MIR values for the Path-A struct's fields
 		(`field_mir_vals`, in declaration order — the struct is constructed
-		here) OR an already-built struct value (`struct_val` — the bare-value
-		`throw e` path), call the type's `to_json_text(&E)` Diagnostic impl and
+		here) OR an already-built struct value (`struct_val` — the throw of a
+		named value), call the type's `to_json_text(&E)` Diagnostic impl and
 		emit ConstructError + ExcSetParamsJson.  Used by the user-source
 		`throw E(...)` path (`_construct_error_via_diagnostic`),
 		compiler-synthesized inline throws (e.g. the array bounds-check
-		IndexError site), and bare-value throws
+		IndexError site), and throws of a named value
 		(`_maybe_construct_error_from_struct_value`).
 		"""
 		# Locate the `to_json_text` method on this struct type.  Slice 7b
@@ -10220,8 +10221,9 @@ class HIRToMIR:
 		else:
 			err_val = self._maybe_construct_error_from_struct_value(stmt.value)
 			if err_val is None:
-				# Throwing an existing Error-envelope value (e.g., from
-				# try-result sugar unwrap_err).
+				# Throwing an existing Error-envelope value: `throw move e` of a
+				# caught error, or try-result sugar unwrap_err.  The envelope
+				# itself moves; it is not encoded again.
 				err_val = self.lower_expr(stmt.value)
 
 		# If we are inside a try, route to the catch block instead of

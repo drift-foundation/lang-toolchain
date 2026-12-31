@@ -4442,7 +4442,7 @@ class Checker:
 					visit_expr(stmt.value, in_discard=False)
 				return
 			if isinstance(stmt, H.HThrow):
-				# `throw <expr>` — the expr is the exception constructor.
+				# `throw <operand>`: a constructor or a named error.
 				# It is not a discard position for the call detection
 				# (terminal-throws calls there would be value-position).
 				visit_expr(stmt.value, in_discard=False)

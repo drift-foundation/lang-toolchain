@@ -61,7 +61,7 @@ _ANY_BINDER = {
 _NAMED_BINDER = {
 	"move_some": "try { note(fa(n)); } catch ARM { if k { take(move NAME); } note(3); }",
 	"move_some_last": "try { note(fa(n)); } catch ARM { if k { take(move NAME); } }",
-	"throw_some": "try { note(fa(n)); } catch ARM { if k { throw NAME; } note(3); }",
+	"throw_some": "try { note(fa(n)); } catch ARM { if k { throw move NAME; } note(3); }",
 	"discard_call": "try { note(fa(n)); } catch ARM { if k { core.drop_value(move NAME); } note(3); }",
 	"discard_call_last": "try { note(fa(n)); } catch ARM { if k { core.drop_value(move NAME); } }",
 	"discard_statement": "try { note(fa(n)); } catch ARM { if k { (move NAME); } note(3); }",

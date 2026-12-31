@@ -14,7 +14,7 @@ fn fb(n: Int) -> Int { if n >= 0 { throw B(n = n); } return n; }
 fn text(n: Int) -> String { val x = fa(n); return "none"; }
 fn hold(e: Error) nothrow -> Held { return Held(error_value = move e); }
 fn failing(n: Int) -> Held { val x = fa(n); throw B(n = x); }
-fn again(e: Error) -> Int { throw e; }
+fn again(e: Error) -> Int { throw move e; }
 fn number(e: Error) nothrow -> Int { return try again(move e) catch A(x) { x.n } catch B(x) { 100 + x.n } catch { 77 }; }
 fn number_or_throw(e: Error) -> Int { val n = number(move e); return fb(n); }
 

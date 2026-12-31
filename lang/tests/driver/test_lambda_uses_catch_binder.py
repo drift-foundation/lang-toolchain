@@ -62,7 +62,7 @@ implement Host {
 	pub fn keep3(self: &Host, f: core.Callback3<Int, Int, Int, Int>) nothrow -> core.Callback3<Int, Int, Int, Int> { return move f; }
 }
 fn rethrown() -> Void { try { odd(6); } catch Odd(e) { val k = (| | nothrow => { return e.n; })(); if k == 6 { rethrow; } } }
-fn thrown_again() -> Void { try { odd(6); } catch Odd(e) { (| | => { if e.n == 6 { throw e; } })(); } }
+fn thrown_again() -> Void { try { odd(6); } catch Odd(e) { (| | captures(move e) => { if e.n == 6 { throw move e; } })(); } }
 fn thrown_as_even() -> Void { try { odd(6); } catch Odd(e) { (| | => { if e.n > 0 { throw Even(n = e.n); } })(); } }
 """
 

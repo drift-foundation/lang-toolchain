@@ -1341,7 +1341,7 @@ def _synthesize_auto_throw_impls(
 	error type — requiring users to also write `implement Throw for E`
 	is backwards.  The compiler synthesizes that contract.
 
-	The synthesized body is `throw self;`, so envelope construction
+	The synthesized body is `throw move self;`, so envelope construction
 	(event_code, params JSON) stays in the existing throw lowering — no
 	special HIR rewrite of `or_throw`.  That lowering calls E's
 	`core.Diagnostic.to_json_text`, so a parse without stdlib, which emits no
@@ -1410,9 +1410,9 @@ def _synthesize_auto_throw_impls(
 		trait = parser_ast.TypeExpr(name="Throw", module_id="std.core", loc=loc)
 		self_ty = parser_ast.TypeExpr(name=exc.name, module_id=module_id, loc=loc)
 		self_param = parser_ast.Param(name="self", type_expr=self_ty, mutable=False)
-		# `throw self;` consumes the value.  Rebuilding it from its fields would
-		# need a copy of each one, and a field need not be Copy.
-		throw_stmt = parser_ast.RaiseStmt(loc=loc, value=parser_ast.Name(loc=loc, ident="self"), domain=None)
+		# `throw move self;` consumes the value.  Rebuilding it from its fields
+		# would need a copy of each one, and a field need not be Copy.
+		throw_stmt = parser_ast.RaiseStmt(loc=loc, value=parser_ast.Move(loc=loc, value=parser_ast.Name(loc=loc, ident="self")), domain=None)
 		body = parser_ast.Block(statements=[throw_stmt])
 		# Narrow `throws E` so typed-catch coverage analysis can claim
 		# coverage of `or_throw()` chains via this impl (Slice 2B narrow

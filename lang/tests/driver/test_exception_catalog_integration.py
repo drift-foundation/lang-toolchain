@@ -79,7 +79,7 @@ pub fn main() -> Int {
 
 
 def test_parse_without_stdlib_synthesizes_neither_diagnostic_nor_throw(tmp_path: Path) -> None:
-	"""The synthesized `throw_self` body is `throw self;`, whose lowering calls the
+	"""The synthesized `throw_self` body is `throw move self;`, whose lowering calls the
 	error's `to_json_text`.  A single-file parse has no stdlib and synthesizes no
 	`to_json_text`, so a `throw_self` there could not be lowered; the workspace
 	parse synthesizes both."""

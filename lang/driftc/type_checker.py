@@ -893,7 +893,7 @@ class TypeChecker:
 
 		The exception schema table is keyed by event FQN `"<module>:<name>"`;
 		a struct whose (module_id, name) is present there is an exception
-		value.  Used to accept `val e = E(...); throw e;` (bare-value throws).
+		value.  Used to accept a named throw operand (`throw move e`, `throw e`).
 		"""
 		if ty is None:
 			return False
@@ -8136,13 +8136,7 @@ class TypeChecker:
 				if expr.explicit_captures is not None:
 					for cap in expr.explicit_captures:
 						root_id = getattr(cap, "binding_id", None)
-						if root_id is None and cap.name is not None:
-							for scope in reversed(scope_bindings):
-								if cap.name in scope:
-									root_id = scope[cap.name]
-									cap.binding_id = root_id
-									break
-						elif cap.name is not None:
+						if cap.name is not None:
 							# A capture names the binding that is in scope where
 							# the lambda stands, as a read of the name does
 							# (`HVar` above), whatever id the capture carries.
@@ -8154,7 +8148,7 @@ class TypeChecker:
 									continue
 								scoped_id = scope[cap.name]
 								scoped_name = binding_names.get(scoped_id)
-								if scoped_name is not None and scoped_name != cap.name:
+								if root_id is not None and scoped_name is not None and scoped_name != cap.name:
 									continue
 								if scoped_id != root_id:
 									root_id = scoped_id
@@ -13122,6 +13116,70 @@ class TypeChecker:
 				return type_expr(target, defer_value_use=True)
 			return type_expr(target, used_as_value=False)
 
+		def _type_throw_operand(stmt: H.HThrow) -> None:
+			"""Type the operand of a throw (spec §14.3.2): an inline constructor, `move e`, or the bare name of an error that can be duplicated.
+
+			A name may hold a declared error, which is encoded into an envelope, or an existing `Error`."""
+			value = stmt.value
+			if isinstance(value, H.HExceptionInit):
+				type_expr(value, allow_exception_init=True)
+				return
+			if isinstance(value, H.HMethodCall) and value.origin == "implicit_const_share":
+				# The body is checked again: the bare name was accepted before and is its duplicate by now.
+				type_expr(value)
+				return
+			is_move = isinstance(value, H.HMove)
+			named = value.subject if is_move else value
+			if isinstance(named, H.HPlaceExpr) and not named.projections:
+				named = named.base
+			is_name = isinstance(named, H.HVar)
+			is_projection = isinstance(named, (H.HField, H.HIndex, H.HPlaceExpr))
+			# A read of a name or a projection is judged below, by what a throw accepts, and not as a by-value use.
+			errors_before = len(diagnostics)
+			val_ty = type_expr(value, used_as_value=is_move or not (is_name or is_projection))
+			span = getattr(value, "loc", None) or Span()
+			if val_ty is None or (val_ty != self._error and not self._is_pub_error_struct_type(val_ty)):
+				if val_ty in (None, self._unknown) and (len(diagnostics) > errors_before or _expr_unknown_is_caused(value)):
+					return  # The operand itself is an error that was just reported.
+				diagnostics.append(
+					_tc_diag(
+						message=(
+							"throw payload must be an exception value: an inline "
+							"constructor `throw E(...)`, a named error that is moved "
+							"`throw move e`, or the bare name of a Copy error `throw e`"
+						),
+						severity="error",
+						span=span,
+					)
+				)
+			elif is_projection:
+				diagnostics.append(
+					_tc_diag(
+						message=(
+							"throw of a projected place is not supported in v1; "
+							"bind an owned exception value to a local first "
+							"(`val e = <expr>; throw move e;`) or throw an inline "
+							"constructor `throw E(...)`"
+						),
+						severity="error",
+						span=span,
+					)
+				)
+			elif not is_name:
+				diagnostics.append(
+					_tc_diag(
+						message=(
+							"throw takes an inline constructor `throw E(...)` or a named error; "
+							"bind the value to a local first (`val e = <expr>; throw move e;`)"
+						),
+						severity="error",
+						span=span,
+					)
+				)
+			elif not is_move:
+				# A ConstShare value is accepted like a Copy one and thrown as its `const_share()` duplicate (spec §4.3).
+				_require_copy_value(val_ty, span=span, name=named.name, expr=value)
+
 		def type_stmt(stmt: H.HStmt) -> None:
 			nonlocal catch_depth
 			nonlocal unsafe_context
@@ -14062,76 +14120,7 @@ class TypeChecker:
 				if isinstance(stmt.value, H.HMethodCall) and stmt.value.method_name == "unwrap_err":
 					type_expr(stmt.value)
 				else:
-					# `throw h.err` gets its own diagnostic below, so it is not also
-					# reported as a by-value field read.
-					val_ty = type_expr(stmt.value, allow_exception_init=True, used_as_value=not isinstance(stmt.value, H.HField))
-					# `throw e` with a bare name of a Copy type duplicates `e`
-					# (spec §4.1: a bare read of a Copy value is an implicit
-					# copy), it does not move it.  Stage1 wrapped the name in
-					# `HMove` before the type was known: unwrap it here, in the
-					# HIR, so the borrow checker keeps `e` usable and lowering
-					# copies the value into the error.
-					if stmt.bare_name and isinstance(stmt.value, H.HMove) and val_ty is not None and self.type_table.copy_status(val_ty) is True:
-						_bare = stmt.value.subject
-						if isinstance(_bare, getattr(H, "HPlaceExpr", ())) and not _bare.projections:
-							_bare = _bare.base
-						if isinstance(_bare, H.HVar):
-							stmt.value = _bare
-							val_ty = type_expr(stmt.value)
-					# Accepted throw payloads:
-					#   - an inline constructor `throw E(...)` (HExceptionInit);
-					#   - an existing Error-envelope value (e.g. unwrap_err sugar);
-					#   - a previously-constructed `pub error` value held by a
-					#     BARE LOCAL, e.g. `val e = E(...); throw e;` — stage1
-					#     wraps the local read in `HMove`, and the borrow checker
-					#     enforces the consume; for a Copy error the read was
-					#     just unwrapped to the bare name and duplicates.
-					if not isinstance(stmt.value, H.HExceptionInit) and val_ty != self._error:
-						if self._is_pub_error_struct_type(val_ty):
-							# Bare-value throw of a declared error value.  Only a
-							# bare local (now `HMove(HVar)`) is supported in v1.  A
-							# projected place — `obj.field`, `arr[i]` — would
-							# require moving a value OUT of an aggregate (partial
-							# move), which v1 deliberately does not support (same
-							# limitation as `move obj.field`).  Reject it clearly
-							# instead of silently copying or routing it through the
-							# unsupported projected-move path.
-							# A bare local read is `HMove(HVar)`, which
-							# `place_canonicalize` rewrites to
-							# `HMove(HPlaceExpr(base=HVar, projections=[]))`.
-							# Anything with projections (`obj.field`, `arr[i]`) is a
-							# projected place and is rejected.
-							_mv_subject = getattr(stmt.value, "subject", None) if isinstance(stmt.value, H.HMove) else None
-							is_bare_local_move = stmt.bare_name and isinstance(stmt.value, H.HVar)
-							if isinstance(_mv_subject, H.HVar):
-								is_bare_local_move = True
-							elif isinstance(_mv_subject, getattr(H, "HPlaceExpr", ())):
-								is_bare_local_move = not getattr(_mv_subject, "projections", None)
-							if not is_bare_local_move:
-								diagnostics.append(
-									_tc_diag(
-										message=(
-											"throw of a projected place is not supported in v1; "
-											"bind the exception value to a local first "
-											"(`val e = <expr>; throw e`) or throw an inline "
-											"constructor `throw E(...)`"
-										),
-										severity="error",
-										span=getattr(stmt, "loc", Span()),
-									)
-								)
-						else:
-							diagnostics.append(
-								_tc_diag(
-									message=(
-										"throw payload must be an exception value: an inline "
-										"constructor `throw E(...)`, or a bare local of a "
-										"declared `error`/`pub error` type"
-									),
-									severity="error",
-									span=getattr(stmt, "loc", Span()),
-								)
-							)
+					_type_throw_operand(stmt)
 			elif isinstance(stmt, H.HRethrow):
 				# Valid only inside a catch; outside catches it is reported here.
 				if catch_depth == 0:

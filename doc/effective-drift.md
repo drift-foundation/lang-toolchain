@@ -1026,7 +1026,7 @@ involved:
 
 ```drift
 val x = may_throw();   // OK: the call has a success value to bind, even though it may throw
-val x = throw e;       // invalid: an inline `throw` has no value to bind
+val x = throw move e;  // invalid: an inline `throw` has no value to bind
 ```
 
 A `match` arm in expression position is exactly a binding site for that arm's
@@ -1044,7 +1044,7 @@ val x = match r {
 // REJECTED — an inline `throw` STATEMENT does not produce a value:
 val x = match r {
     Ok(v)  => { v },
-    Err(e) => { throw e; },       // rejected: arm has no value to contribute
+    Err(e) => { throw move e; },  // rejected: arm has no value to contribute
 };
 ```
 
@@ -1060,7 +1060,7 @@ return match status {
 // Need per-arm return/break/continue/throw? Use statement-form match (no value):
 match status {
     Ok(v)  => { if invalid(v) { return 1; } sink(v); }
-    Err(e) => { throw e; }
+    Err(e) => { throw move e; }
 }
 ```
 
@@ -2503,7 +2503,7 @@ val x: Int = match opt {
 
 val y: Int = match r {
     Ok(v)  => { v },
-    Err(e) => { throw e; }              // not allowed
+    Err(e) => { throw move e; }         // not allowed
 };
 ```
 
@@ -2517,7 +2517,7 @@ match opt {
 
 match r {
     Ok(v)  => { return v; },
-    Err(e) => { throw e; }
+    Err(e) => { throw move e; }
 }
 ```
 
@@ -2528,7 +2528,7 @@ statement-position `match` with a `var` declared before it.
 var x: Int = 0;
 match r {
     Ok(v)  => { x = v; },
-    Err(e) => { throw e; }
+    Err(e) => { throw move e; }
 }
 return x;
 ```

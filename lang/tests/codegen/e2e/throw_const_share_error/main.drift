@@ -1,0 +1,71 @@
+// A bare `throw e` of an error that is ConstShare and not Copy throws a `const_share()` duplicate, as a bare read of such a
+// value does everywhere else (spec 4.3, 14.3.2): `e` stays usable in the handler and after it.  `destroy` is printed once
+// for each payload, when its last owner is gone.
+module main;
+import std.core as core;
+import std.console as console;
+
+pub struct Res { pub n: Int }
+implement core.Destructible for Res {
+	pub fn destroy(self: Res) nothrow -> Void { console.println(f"destroy {self.n}"); }
+}
+pub struct Cfg { pub res: core.ConstArc<Res> }
+implement core.Diagnostic for Cfg { pub fn to_json_text(self: &Cfg) nothrow -> String { return core.diagnostic_json_int(self.res.get().n); } }
+pub error Shared { cfg: Cfg, note: String }
+// Scalars and strings only: derives ConstShare as well.
+pub error Plain { code: Int, note: String }
+
+fn mk(n: Int) nothrow -> Shared { return Shared(cfg = Cfg(res = core.const_arc<type Res>(Res(n = n))), note = "s" + "-heap"); }
+fn size(e: &Shared) nothrow -> Int { return e.cfg.res.get().n + e.note.byte_length(); }
+
+fn local(n: Int) nothrow -> Int {
+	val e = mk(n);
+	try { throw e; } catch Shared(x) { console.println(f"caught {x.note}"); return size(e); } catch { return -1; }
+}
+fn named_error(n: Int) nothrow -> Int { val error = mk(n); try { throw error; } catch { return size(error); } }
+fn twice(n: Int) nothrow -> Int {
+	val e = mk(n);
+	var i = 0;
+	while i < 2 { i = i + 1; try { throw e; } catch { console.println(f"round {i}"); } }
+	return size(e);
+}
+// The last throw transfers the value.
+fn then_moved(n: Int) -> Int { val e = mk(n); try { throw e; } catch { console.println(f"kept {size(e)}"); } throw move e; }
+fn param(e: Shared) -> Int { throw e; }
+fn matched(r: core.Result<Int, Shared>) nothrow -> Int {
+	match r { Ok(v) => { return v; }, Err(e) => { try { throw e; } catch { return size(e); } } }
+}
+fn captured(n: Int) -> Int { val e = mk(n); return (| | captures(move e) -> Int => { throw e; })(); }
+fn copied_capture(n: Int) nothrow -> Int { val e = mk(n); val x = try (| | captures(copy e) -> Int => { throw e; })() catch { 0 }; return x + size(e); }
+fn stored(n: Int) nothrow -> Int {
+	val e = mk(n);
+	val f = |x: Shared| nothrow -> Int => { try { throw x; } catch { return size(x); } };
+	return f(e) + size(e);
+}
+fn plain(n: Int) nothrow -> Int { val e = Plain(code = n, note = "p" + "-heap"); try { throw e; } catch Plain(x) { return x.code + e.code + e.note.byte_length(); } catch { return -1; } }
+fn generic<T>(v: T, n: Int) nothrow -> T { val e = mk(n); try { throw e; } catch { console.println(f"generic {size(e)}"); } return move v; }
+
+fn number(name: String, f: Fn(Int) nothrow -> Int, n: Int) nothrow -> Void { val x = f(n); console.println(f"{name} {x}"); }
+fn show(name: String, f: Fn(Int) -> Int, n: Int) nothrow -> Void {
+	try { val x = f(n); console.println(f"{name} returned {x}"); }
+	catch Shared(e) { console.println(f"{name} threw {e.note}"); }
+	catch { console.println(f"{name} unexpected"); }
+}
+fn call_param(n: Int) -> Int { val e = mk(n); val x = try param(e) catch { 5 }; console.println(f"after {x + size(e)}"); return param(move e); }
+fn call_matched(n: Int) nothrow -> Int { return matched(core.Result<Int, Shared>::Err(mk(n))); }
+fn call_generic(n: Int) nothrow -> Int { return generic<type Int>(3, n); }
+
+pub fn main() nothrow -> Int {
+	number("local", local, 10);
+	number("named_error", named_error, 20);
+	number("twice", twice, 30);
+	show("then_moved", then_moved, 40);
+	show("param", call_param, 50);
+	number("matched", call_matched, 60);
+	show("captured", captured, 70);
+	number("copied_capture", copied_capture, 80);
+	number("stored", stored, 90);
+	number("generic", call_generic, 100);
+	number("plain", plain, 110);
+	return 0;
+}

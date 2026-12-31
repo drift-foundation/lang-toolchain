@@ -1,0 +1,5 @@
+{
+  "description": "`throw move e` in a closure transfers the captured error; a name in a closure or its capture list is the innermost binding of that name.",
+  "exit_code": 0,
+  "stdout": "captured TagErr 1 c-heap\ncaptured_implicitly TagErr 2 i-heap\ncaptured_param TagErr 3 p-heap\ncaptured_named_error TagErr 4 e-heap\ncaptured_binder TagErr 5 note-heap\ncaptured_binder_implicitly TagErr 6 note-heap\nread_binder_implicitly true\ncaptured_copy 26\nboxed TagErr 7 b-heap\nhides_local TagErr 8 note-heap\nhides_local_implicitly TagErr 9 note-heap\nhides_local_expression 29\nblock_hides_local 110\nends_arm_local 11\nends_arm_local_implicitly 12\nends_arm_binder 35\nbinder_in_callback 109\ngeneric TagErr 14 note-heap\nbinder_in_map_value TagErr 20 note-heap\nbinder_in_map_key TagErr 21 note-heap\ncapture_in_map_value TagErr 23 saved-heap\nnested_unread_binder 42\nnested_binder 43\nnested_statement_binder 44\nnested_local 45\nnested_param 46\nnested_reads_capture_first 47\nnested_twice 48\nnested_in_callback 49\n"
+}
