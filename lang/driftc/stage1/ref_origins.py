@@ -2,13 +2,18 @@
 """Origin analysis: where can the references held by a value point?
 
 One analysis answers that question for every expression of a function, and
-three rules are checked against the answer:
+these rules are checked against the answer:
 
 - Return rule: a returned value may not hold a reference to a local or a
   temporary of the returning function.
 - Store rule: a reference may not be written into a place that lives longer
   than what it points at: an outer local, anything reached through a
-  parameter, or a place that is kept forever (the global registries).
+  parameter, or a place that is kept forever (the global registries). The
+  locals of one scope are destroyed in reverse order of declaration, so of two
+  locals of the same scope the one declared first lives longer. When they are
+  destroyed only destructors still run in that scope: a reference to the later
+  one that is stored in the earlier one is an error only if a destructor can
+  read it (the destructor rule below).
 - Block rule: the value that a match arm, a `catch` arm or an `unsafe`
   expression ends with may not hold a reference to a local of that block, or
   to a temporary that ends with it. No store is made when such a value
@@ -17,6 +22,22 @@ three rules are checked against the answer:
   one made by the value itself. A temporary made by the value of an `unsafe`
   expression or of a `catch` arm lives on in the surrounding scope; one made
   by a statement of the block ends with the block.
+
+- Destructor rule: everything that a local or a temporary with a destructor
+  that can read a reference reaches, also through other locals, must outlive
+  it (`_check_destructors`). A type has such a destructor if a value of it can
+  run one that reads a reference, at any depth; an interface value and a type
+  variable hide what they hold and count (`destructor_reads`). Parameters are
+  declared in order, before every local; a temporary is made where its
+  expression is and counts until its block ends. Such a value may not reach
+  itself either: it is moved out of its place before its destructor runs. A
+  temporary made by the value of a `catch` arm or of an `unsafe` expression
+  may not hold a reference to a local of the block (`_check_temp`). A value
+  whose destructor reads a local through a raw pointer to it (the guard that
+  `std.runtime.ScopedStack.push` returns) may not be stored by safe code in a
+  local that lives longer than that one, or through a parameter (`_check_view`,
+  `_viewed_locals`). Only stores are held against this: a raw pointer is not a
+  borrow, so returning such a value or moving the local away is not seen.
 
 The rules apply to every type that can hold a reference, as answered by
 `TypeTable.contains_ref`: `&T` itself, `Optional<&T>`, a variant arm, a struct
@@ -250,6 +271,9 @@ MSG_RETURN_AGGREGATE_MUT = "borrowed aggregate return with mutable references mu
 MSG_RETURN_HOLDS = "returned value holds a reference to {what}, which does not outlive the function (MVP escape rule)"
 MSG_RETURN_UNTRACED = "returned value may hold a reference the compiler cannot trace to a parameter (MVP escape rule)"
 MSG_STORE_LOCAL = "cannot store a reference to {what} in '{target}': {what} does not live as long as '{target}'"
+MSG_STORE_THROUGH = "cannot store a reference to {what} in '{target}': {holder} has a destructor that can read it through '{target}', and {what} does not live as long as {holder}"
+MSG_STORE_ITSELF = "cannot store a reference to {what} in '{target}': {what} has a destructor that can read the reference, and it runs after the value has left its place"
+MSG_TEMP_HOLDS = "this temporary holds a reference to {what}, which does not live as long as the temporary, and has a destructor that can read it"
 MSG_STORE_PARAM = "cannot store a reference to {what} through {role} '{target}': {what} does not outlive the call"
 MSG_STORE_RETAINED = "cannot pass a reference to {what} to retaining parameter '{target}': {what} does not outlive the call"
 MSG_BLOCK_VALUE = "the value of this block holds a reference to {what}, which does not outlive the block (MVP escape rule)"
@@ -288,6 +312,11 @@ def _VA(i: int) -> Atom:
 def _CV(i: int) -> Atom:
 	"""Summary of a lambda only: the storage of captured variable `i` itself."""
 	return ("CV", i)
+
+
+def _HCV(i: int) -> Atom:
+	"""Summary of a lambda only: the same storage, reached through a raw pointer."""
+	return ("HCV", i)
 
 
 def _K(i: int, pos: int, mutable: bool = False) -> Atom:
@@ -459,6 +488,10 @@ class RefOriginAnalysis:
 		self._ret_kind_cache: dict[TypeId, tuple[str, bool]] = {}
 		self._conditional_cache: dict[TypeId, bool] = {}
 		self._callable_cache: dict[TypeId, bool] = {}
+		self._destructor_cache: dict[TypeId, bool] = {}
+		self._views_cache: dict[tuple[TypeId, bool], tuple[frozenset[TypeId], frozenset[TypeId]]] = {}
+		self._all_views_cache: frozenset[TypeId] | None = None
+		self._destructor_names: set[tuple[str | None, str]] | None = None
 		# Methods written in `implement <interface> for <type>` blocks, by method name: what an interface call may reach.
 		self._impl_methods: dict[str, list[tuple[FunctionId, object]]] = {}
 		for fn_id, sig in self.signatures_by_id.items():
@@ -644,6 +677,149 @@ class RefOriginAnalysis:
 				name = getattr(param.type_expr, "name", "")
 				return "shared" if name == "&" else "mut" if name == "&mut" else "value"
 		return "mut"
+
+	def _has_destructor(self, tid: TypeId) -> bool:
+		"""Is `core.Destructible` implemented for this type? A destructor of a generic type is registered for its template,
+		so an instance is also looked up by name, as `TypeTable.has_drop` does."""
+		if self.type_table.is_destructible(tid):
+			return True
+		if self._destructor_names is None:
+			registered = getattr(self.type_table, "destructor_fns", None) or {}
+			self._destructor_names = {(td.module_id, td.name) for td in map(self.type_table.get, registered)}
+		td = self.type_table.get(tid)
+		return (td.module_id, td.name) in self._destructor_names
+
+	def destructor_reads(self, ty: TypeId | None) -> bool:
+		"""Can destroying a value of this type run code that reads a reference the value holds?
+
+		The type has a destructor and can hold a reference, or holds such a type by value (a field, an arm, an element).
+		An interface value and a type variable hide what they hold: they may."""
+		if ty is None:
+			return True
+		hit = self._destructor_cache.get(ty)
+		if hit is not None:
+			return hit
+		res = False
+		seen: set[TypeId] = set()
+		stack = [ty]
+		while stack and not res:
+			tid = stack.pop()
+			if tid in seen:
+				continue
+			seen.add(tid)
+			td = self.type_table.get(tid)
+			if td.kind in (TypeKind.INTERFACE, TypeKind.UNKNOWN, TypeKind.TYPEVAR):
+				res = True
+			elif td.kind in (TypeKind.ARRAY, TypeKind.FNRESULT):
+				stack.extend(td.param_types or [])
+			elif td.kind in (TypeKind.STRUCT, TypeKind.VARIANT):
+				if self._has_destructor(tid) and self.type_table.contains_ref(tid) is not ContainsRef.NO:
+					res = True
+				elif td.kind is TypeKind.STRUCT:
+					layout = self.struct_fields(tid)
+					stack.extend(layout[1] if layout is not None else [])
+				else:
+					inst = self.type_table.get_variant_instance(tid)
+					for arm in (inst.arms if inst is not None else []):
+						stack.extend(arm.field_types)
+		self._destructor_cache[ty] = res
+		return res
+
+	def destructor_views(self, ty: TypeId | None, *, through_refs: bool = False) -> tuple[frozenset[TypeId], frozenset[TypeId]]:
+		"""The types that a destructor run for a value of this type can reach through a raw pointer the value holds: `X`
+		for every `Ptr<X>` in a type with a destructor (`std.runtime.ScopeGuard<T>` holds a `Ptr<ScopedStack<T>>`).
+
+		Looks at the value itself, with `through_refs` at what it points at (a store through a `&mut` parameter puts it
+		there), and at type arguments (a container owns values of its type arguments). An interface value and a type
+		variable hide what they hold, so any such `X` of the program is possible: the second set (`_all_views`)."""
+		hit = self._views_cache.get((ty, through_refs)) if ty is not None else (frozenset(), self._all_views())
+		if hit is not None:
+			return hit
+		found: set[TypeId] = set()
+		hides = False
+		seen: set[tuple[TypeId, bool]] = set()
+		stack = [(ty, False)]
+		while stack:
+			tid, inside = stack.pop()
+			if (tid, inside) in seen:
+				continue
+			seen.add((tid, inside))
+			td = self.type_table.get(tid)
+			if td.kind is TypeKind.RAW_PTR:
+				if inside:
+					found.update(td.param_types or [])
+			elif td.kind in (TypeKind.INTERFACE, TypeKind.TYPEVAR, TypeKind.UNKNOWN):
+				hides = True
+			elif td.kind in (TypeKind.ARRAY, TypeKind.FNRESULT) or (through_refs and td.kind is TypeKind.REF):
+				stack.extend((t, inside) for t in td.param_types or [])
+			elif td.kind in (TypeKind.STRUCT, TypeKind.VARIANT):
+				inside = inside or self._has_destructor(tid)
+				stack.extend((t, inside) for t in self._by_value_parts(tid))
+				stack.extend((t, False) for t in self._type_args(tid))
+		res = self._views_cache[(ty, through_refs)] = (frozenset(found), self._all_views() if hides else frozenset())
+		return res
+
+	def _all_views(self) -> frozenset[TypeId]:
+		"""Every `X` that some type of the program with a destructor holds a `Ptr<X>` to, for a value whose type hides
+		what it is. Not a scalar `X`, which nearly every type contains, and not a type that keeps a reference next to
+		the pointer (`MutexGuard<T>`): the reference is followed as such."""
+		if self._all_views_cache is None:
+			found: set[TypeId] = set()
+			table = self.type_table
+			for tid in {*table.struct_instances, *(getattr(table, "destructor_fns", None) or {})}:
+				if table.get(tid).kind is not TypeKind.STRUCT or not self._has_destructor(tid):
+					continue
+				parts = [table.get(t) for t in self._by_value_parts(tid)]
+				if any(td.kind is TypeKind.REF for td in parts):
+					continue
+				for td in parts:
+					if td.kind is TypeKind.RAW_PTR:
+						found.update(t for t in td.param_types or [] if table.get(t).kind in (TypeKind.STRUCT, TypeKind.VARIANT, TypeKind.ARRAY))
+			self._all_views_cache = frozenset(found)
+		return self._all_views_cache
+
+	def _by_value_parts(self, tid: TypeId) -> list[TypeId]:
+		"""The types of the fields of a struct, or of the payloads of the arms of a variant."""
+		if self.type_table.get(tid).kind is TypeKind.STRUCT:
+			layout = self.struct_fields(tid)
+			return list(layout[1]) if layout is not None else []
+		inst = self.type_table.get_variant_instance(tid)
+		return [t for arm in (inst.arms if inst is not None else []) for t in arm.field_types]
+
+	def _type_args(self, tid: TypeId) -> list[TypeId]:
+		if self.type_table.get(tid).kind is TypeKind.STRUCT:
+			inst = self.type_table.get_struct_instance(tid)
+		else:
+			inst = self.type_table.get_variant_instance(tid)
+		return list(getattr(inst, "type_args", None) or [])
+
+	def owns_one_of(self, ty: TypeId | None, wanted: frozenset[TypeId], *, by_value: bool) -> bool:
+		"""Is a value of one of the types `wanted` part of the storage that a value of type `ty` owns: `ty` itself, a field,
+		an arm or an element at any depth? Unless `by_value`, a type argument of a container counts too, and so do an
+		interface value and a type variable, which may own one. `Ptr<Byte>` is a pointer to anything, so `Byte` matches
+		only itself."""
+		if ty is None or ty in wanted:
+			return bool(wanted)
+		wanted = frozenset(t for t in wanted if self.type_table.get(t).name != "Byte")
+		if not wanted:
+			return False
+		seen: set[TypeId] = set()
+		stack = [ty]
+		while stack:
+			tid = stack.pop()
+			if tid in seen:
+				continue
+			seen.add(tid)
+			td = self.type_table.get(tid)
+			if tid in wanted or (not by_value and td.kind in (TypeKind.INTERFACE, TypeKind.TYPEVAR, TypeKind.UNKNOWN)):
+				return True
+			if td.kind in (TypeKind.ARRAY, TypeKind.FNRESULT):
+				stack.extend(td.param_types or [])
+			elif td.kind in (TypeKind.STRUCT, TypeKind.VARIANT):
+				stack.extend(self._by_value_parts(tid))
+				if not by_value:
+					stack.extend(self._type_args(tid))
+		return False
 
 	def fn_atom(self, fn_id: FunctionId) -> Atom:
 		idx = self._fn_ref_index.get(fn_id)
@@ -905,6 +1081,12 @@ class _FnPass:
 				self._try_arm_binders[key] = bid
 				self.declared.add(bid)
 		self._checked_lambdas: set[int] = set()
+		# Variables this lambda captured by value: in its body their storage is in the closure and ends with it.
+		self._owned_captures: set[int] = set()
+		if lam is not None and lam.captures:
+			self._owned_captures = {int(c.key.root_local) for c in lam.captures if c.kind not in (HCaptureKind.REF, HCaptureKind.REF_MUT)}
+		elif lam is not None:
+			self._owned_captures = {int(c.binding_id) for c in lam.explicit_captures or [] if c.binding_id is not None and c.kind not in ("ref", "ref_mut")}
 		# Lambdas written in this body, by node id: the `F` atoms. Each has one pass of its own, made when first needed.
 		self._lambdas: dict[int, H.HLambda] = {}
 		self._lambda_passes: dict[int, _FnPass] = {}
@@ -937,12 +1119,18 @@ class _FnPass:
 		self.scope_of: dict[int, int] = {}
 		self.scope_parent: dict[int, int] = {0: _OUTER_SCOPE, _OUTER_SCOPE: -1, _DEAD_SCOPE: -1}
 		self.scope_of[_DEAD_BID] = _DEAD_SCOPE
+		# Position of each local and temporary in the order they are made. Those of one scope are destroyed in reverse.
+		self.order_of: dict[int, int] = {}
+		# Stores of a reference to a local into one of the same scope that is declared before it: (written to, reference,
+		# position). Wrong only if a destructor reads it (`_check_destructors`).
+		self._late_stores: list[tuple[int, Atom, Span | None]] = []
 		self.callees: set[FunctionId] = set()
 		self.diagnostics: list[Diagnostic] = []
 		self._seen_diags: set[tuple] = set()
 		self._reset_outputs()
 		for i, bid in enumerate(self.params):
 			self.scope_of[bid] = 0
+			self._note_order(bid)
 			if an.may_hold(self.binding_types.get(bid)):
 				self.origins[bid] = {_A(i)}
 
@@ -958,6 +1146,7 @@ class _FnPass:
 		self._scope_stack: list[int] = [0]
 		self._next_scope = 1
 		self._calls_done = set()
+		self._late_stores = []
 
 	def _collect_declared(self, node: object) -> None:
 		stack: list[object] = list(node) if isinstance(node, list) else [node]
@@ -1049,6 +1238,7 @@ class _FnPass:
 		if tail is not None and self.return_type is not None and not self.tt.is_void(self.return_type):
 			self._returned = tail
 			self.returns[id(tail)] = (self._eval(tail), _first_span(tail), tail)
+		self._check_destructors()
 
 	def _summarize(self) -> OriginSummary:
 		ret: set[Atom] = set()
@@ -1084,7 +1274,7 @@ class _FnPass:
 				return True
 			if a[0] in ("K", "KM"):
 				return a[1] // 256 < n_params
-			return a[0] != "CV" and a[1] < n_params
+			return a[0] not in ("CV", "HCV") and a[1] < n_params
 
 		stores = {(t, s) for (t, s) in self.store_edges if own(t) and own(s)}
 		return OriginSummary(ret=frozenset(a for a in ret if own(a)), stores=frozenset(stores), retained=frozenset(i for i in self.retained if i < n_params))
@@ -1186,18 +1376,43 @@ class _FnPass:
 				out.add(a)
 		return out
 
+	def _note_order(self, bid: int) -> None:
+		"""Local `bid` is made here. Every walk makes the locals of a body in the same order, so the first one counts."""
+		self.order_of.setdefault(bid, len(self.order_of))
+
+	def _destroyed_first(self, referent: int, holder: int) -> bool:
+		"""Are both locals of one scope, and `referent` made after `holder`? Then `referent` is destroyed first."""
+		scope = self.scope_of.get(referent)
+		if scope is None or scope == _OUTER_SCOPE or scope != self.scope_of.get(holder):
+			return False
+		return self.order_of.get(referent, -1) > self.order_of.get(holder, -1)
+
 	def _outlives(self, referent: int, holder: int) -> bool:
-		"""Does local `referent` live at least as long as local `holder`? Not when either scope is not known: the caller
-		reports that as an error of the compiler (`_scope_known`)."""
+		"""Does local `referent` live at least as long as local `holder`? The locals of one scope are destroyed in reverse
+		order of declaration, so of two in the same scope the one declared first does. Not when either scope is not
+		known: the caller reports that as an error of the compiler (`_scope_known`)."""
 		ref_scope = self.scope_of.get(referent)
 		scope = self.scope_of.get(holder)
-		if ref_scope is None or scope is None:
+		if ref_scope is None or scope is None or self._destroyed_first(referent, holder):
 			return False
 		while scope != -1:
 			if scope == ref_scope:
 				return True
 			scope = self.scope_parent.get(scope, -1)
 		return False
+
+	def _made_before(self, bid: int, origin: set) -> set:
+		"""The part of `origin` that local `bid` can hold when it is made: a local declared after it in its scope does not
+		exist yet. (The origin of a variable that `bid` is a copy of also has what is stored in the variable later.)"""
+		return {a for a in origin if a[0] not in ("L", "CL") + _HANDED_KINDS or not self._destroyed_first(a[1], bid)}
+
+	def _ends_with_closure(self, referent: int, holder: int) -> bool:
+		"""In the body of a lambda: is `referent` a variable captured by value, whose storage ends with the closure, and
+		`holder` a variable of the enclosing function? Of two variables captured by value both end with the closure; only
+		a destructor can then read the one through the other."""
+		if referent not in self._owned_captures or holder in self.declared or holder < 0:
+			return False
+		return holder not in self._owned_captures or self.an.destructor_reads(self.binding_types.get(holder))
 
 	def _scope_known(self, bid: int, span: Span | None) -> bool:
 		"""Is the scope of local `bid` recorded? Every local is declared before it is used, so "no" is an error of the
@@ -1257,16 +1472,126 @@ class _FnPass:
 		finally:
 			del self._value_scope[scope]
 
-	def _temp(self, node: H.HExpr, origin: set) -> set:
-		"""The region of a temporary that holds the value of `node`."""
+	def _temp(self, node: H.HExpr, origin: set, *, of_block: bool = False) -> set:
+		"""The region of a temporary that holds the value of `node`. `of_block`: it ends with the block it is made in, also
+		when the value of an `unsafe` expression or of a `catch` arm makes it."""
 		tid = -int(getattr(node, "node_id", 0) or 0) - 1
 		scope = self._scope_stack[-1]
-		self.scope_of[tid] = self._value_scope.get(scope, scope)
+		self.scope_of[tid] = scope if of_block else self._value_scope.get(scope, scope)
+		self._note_order(tid)
+		origin = self._made_before(tid, origin)
 		cur = self.origins.setdefault(tid, set())
 		if not origin <= cur:
 			cur |= origin
 			self.changed = True
+		if any(a[0] in ("L", "CL") + _HANDED_KINDS for a in cur) and self.an.destructor_reads(self.expr_types.get(getattr(node, "node_id", None))):
+			self._check_temp(tid, _first_span(node))
 		return {("L", tid)}
+
+	def _check_temp(self, tid: int, span: Span | None) -> None:
+		"""Temporary `tid` has a destructor that can read what it holds. A temporary made by the value of a `catch` arm or
+		of an `unsafe` expression lives on in the surrounding scope: it may not hold a reference to a local of the
+		block, which is gone when the destructor runs. (Without such a destructor nothing reads it there.) A local of the
+		temporary's own scope got there by a later store: `_check_destructors`."""
+		for a in sorted(self._reach({("L", tid)})):
+			if a[1] == tid or a[1] == _DEAD_BID or a[0] not in ("L", "CL") + _HANDED_KINDS:
+				continue
+			known = self._scope_known(a[1], span)
+			if known and (self._outlives(a[1], tid) or self._destroyed_first(a[1], tid)):
+				continue
+			if a[0] == "CL":
+				self.store_edges.add((_CX, _LOC))
+			elif a[0] != "L":
+				self._keeps(a[1])
+			elif self.report and known and a[1] not in self._reported_referents:
+				self._reported_referents.add(a[1])
+				self._diag(MSG_TEMP_HOLDS.format(what=self._what(a[1])), span)
+
+	def _destructor_runs(self, bid: int) -> bool:
+		"""Can destroying local or temporary `bid` run code that reads a reference it holds? Besides its type
+		(`destructor_reads`), a closure may own such a value: a variable it captured by value."""
+		ty = self.binding_types.get(bid) if bid >= 0 else self.expr_types.get(-bid - 1)
+		if self.an.lenient and (ty is None or self.tt.get(ty).kind is TypeKind.UNKNOWN):
+			# The program has type errors and this is one of them: nothing is known to run here.
+			return False
+		if self.an.destructor_reads(ty):
+			return True
+		if not self.an._holds_kind(ty, _CLOSURE_KINDS):
+			return False
+		if self.tt.get(ty).kind is not TypeKind.FUNCTION:
+			return True
+		return any(a == _UKF or (a[0] == "F" and self._closure_owns_destructor(a[1])) for a in self.origins.get(bid, ()))
+
+	def _closure_owns_destructor(self, lam_id: int) -> bool:
+		lam = self._lambdas.get(lam_id)
+		if lam is None:
+			return True
+		if lam.captures:
+			owned = [int(c.key.root_local) for c in lam.captures if c.kind not in (HCaptureKind.REF, HCaptureKind.REF_MUT)]
+		else:
+			owned = [int(c.binding_id) for c in lam.explicit_captures or [] if c.binding_id is not None and c.kind not in ("ref", "ref_mut")]
+		return any(self._destructor_runs(bid) for bid in owned)
+
+	def _held_by(self, bid: int) -> dict[int, set]:
+		"""The locals that local `bid` reaches through one or more references. For each: None when it does, or the atom
+		(`CL`, `KL`, `KS`) that says what the first uncertain reference on the way depends on."""
+		held: dict[int, set] = {}
+		seen: set = set()
+		work = [(a, None) for a in self._contents({("L", bid)})]
+		while work:
+			item = work.pop()
+			if item in seen:
+				continue
+			seen.add(item)
+			atom, cond = item
+			if atom[0] in ("CL",) + _HANDED_KINDS:
+				cond = cond or atom
+				atom = ("L", atom[1])
+			if atom[0] in ("L", "H"):
+				held.setdefault(atom[1], set()).add(cond)
+			work.extend((a, cond) for a in self._contents({atom}))
+		return held
+
+	def _check_destructors(self) -> None:
+		"""Everything that a value with a destructor reaches must outlive it, also what it reaches through other locals.
+
+		When the locals of a scope are destroyed, only destructors still run in it, so a reference to a local that is
+		gone matters only if one of them can read it. A reference to a local of an inner scope is rejected where it is
+		stored. What is left is a store into a local declared before the referent (`_late_stores`): an error if the
+		local, or an earlier one that reaches it, has such a destructor. Every other reference points at something that
+		outlives its holder, so a value that reaches a dead local reaches it through one of these stores."""
+		if not self._late_stores:
+			return
+		for bid in sorted(self.origins, key=lambda b: self.order_of.get(b, -1)):
+			if bid not in self.order_of or not self._destructor_runs(bid):
+				continue
+			held = self._held_by(bid)
+			for target, atom, span in self._late_stores:
+				conds = {None} if target == bid else held.get(target)
+				if not conds or (atom[1] != bid and self._outlives(atom[1], bid)):
+					continue
+				for cond in ({atom} if atom[0] != "L" else conds):
+					if cond is None:
+						self._report_late_store(bid, target, atom[1], span)
+					elif cond[0] == "CL":
+						# Wrong only if the type variable stands for a type that holds a reference: the call that says so reports.
+						self.store_edges.add((_CX, _LOC))
+					else:
+						self._keeps(cond[1])
+
+	def _report_late_store(self, bid: int, target: int, referent: int, span: Span | None) -> None:
+		if not self.report:
+			return
+		self._reported_referents.add(referent)
+		what, name = self._what(referent), self._place_name(target)
+		if target == bid:
+			self._diag(MSG_STORE_LOCAL.format(what=what, target=name), span)
+		elif referent == bid:
+			self._diag(MSG_STORE_ITSELF.format(what=what, target=name), span)
+		else:
+			holder = self._place_name(bid)
+			holder = "a temporary" if bid < 0 or holder.startswith("__") else f"'{holder}'"
+			self._diag(MSG_STORE_THROUGH.format(what=what, target=name, holder=holder), span)
 
 	# ── names and diagnostics ────────────────────────────────────────────
 
@@ -1279,6 +1604,12 @@ class _FnPass:
 			return "a temporary"
 		return f"'{name}'"
 
+	def _place_name(self, bid: int) -> str:
+		"""The name a message gives to the local that is written to. The binder of a match arm has a hidden one
+		(`__match_binder_.<n>_<name>`)."""
+		name = self.binding_names.get(bid, "a temporary")
+		return name.split("_", 5)[-1] if name.startswith("__match_binder_.") else name
+
 	def _target_name(self, idx: int) -> tuple[str, str]:
 		if idx < len(self.params):
 			return "parameter", self.binding_names.get(self.params[idx], "?")
@@ -1286,6 +1617,12 @@ class _FnPass:
 			if i == idx:
 				return "captured variable", self.binding_names.get(bid, "?")
 		return "parameter", "?"
+
+	def _type_of_index(self, idx: int) -> TypeId | None:
+		"""The type of parameter `idx`, or of the captured variable numbered so."""
+		if idx < len(self.params):
+			return self.binding_types.get(self.params[idx])
+		return next((self.binding_types.get(bid) for bid, i in self.outer_index.items() if i == idx), None)
 
 	def _diag(self, message: str, span: Span | None) -> None:
 		span = span if isinstance(span, Span) else Span()
@@ -1338,6 +1675,13 @@ class _FnPass:
 						self.store_edges.add((captured, _UKF))
 					elif a[0] == "CL":
 						self.store_edges.add((captured, _CLOC))
+					elif a[0] == "L" and a[1] >= 0 and a[1] not in self.declared and a[1] not in self._owned_captures:
+						# A reference to another captured variable: only the enclosing function knows which of the two lives longer.
+						self.store_edges.add((captured, _CV(self._outer(a[1]))))
+				for referent in self._viewed_locals(self.binding_types.get(bid), origin):
+					if referent >= 0 and referent not in self.declared and referent not in self._owned_captures:
+						# The same for a guard that holds a raw pointer to another captured variable.
+						self.store_edges.add((captured, _HCV(self._outer(referent))))
 			# Every walk looks at what reaches the local, not only the one that reports: a reference that exists only for
 			# some callables or some type arguments (`KL`, `KS`, `CL`) becomes a fact of the summary here, and the summary
 			# must not depend on which walk made it or on where in the body the reference came from.
@@ -1348,10 +1692,17 @@ class _FnPass:
 					# What a callable parameter handed back for a local of a callee that has returned: no local outlives that.
 					self.store_edges.add((_KX(a[1]), _LOC))
 					continue
+				if a == key and bid >= 0 and self.report and self.an.destructor_reads(self.binding_types.get(bid)):
+					# A value is moved out of its place before its destructor runs, so a reference to the place reads what is left.
+					self._diag(MSG_STORE_ITSELF.format(what=self._what(bid), target=self._place_name(bid)), span)
 				if a[1] == bid or a[0] not in ("L", "CL") + _HANDED_KINDS:
 					continue
 				known = self._scope_known(a[1], span) and self._scope_known(bid, span)
-				if known and self._outlives(a[1], bid):
+				if known and self._outlives(a[1], bid) and not self._ends_with_closure(a[1], bid):
+					continue
+				if known and self._destroyed_first(a[1], bid):
+					# Gone before the local is, but nothing reads the local then, unless a destructor does.
+					self._late_stores.append((bid, a, span))
 					continue
 				if a[0] == "CL":
 					# Wrong only if the type variable stands for a type that holds a reference: the call that says so reports.
@@ -1361,7 +1712,9 @@ class _FnPass:
 				elif self.report and known:
 					what = self._what(a[1])
 					self._reported_referents.add(a[1])
-					self._diag(MSG_STORE_LOCAL.format(what=what, target=self.binding_names.get(bid, "?")), span)
+					self._diag(MSG_STORE_LOCAL.format(what=what, target=self._place_name(bid)), span)
+			if self.report:
+				self._check_view(bid, origin, span)
 			# Storage reached through a raw pointer may be the same storage: the store reaches it too.
 			for alias in aliases:
 				self._store(alias, origin, span, seen)
@@ -1375,6 +1728,10 @@ class _FnPass:
 			return
 		expanded = self._expand(origin)[0]
 		self._untraced(expanded, MSG_STORE_UNTRACED, span)
+		if self.report:
+			role, name = self._target_name(key[1])
+			for referent in self._viewed_locals(self._type_of_index(key[1]), origin, through_refs=True):
+				self._diag(MSG_STORE_PARAM.format(what=self._what(referent), role=role, target=name), span)
 		for a in sorted(expanded | {x for x in origin if x[0] in _PARAM_KINDS}):
 			if a[0] == "L":
 				if self.report:
@@ -1392,6 +1749,35 @@ class _FnPass:
 				self._keeps(a[1])
 			elif a[0] == "CL":
 				self.store_edges.add((key, _CLOC))
+
+	def _viewed_locals(self, target_ty: TypeId | None, origin: set, *, through_refs: bool = False) -> list[int]:
+		"""Safe code stores a value with `origin` in a place of type `target_ty`: the locals that a destructor of the value
+		can read through a raw pointer it holds (the guard that `ScopedStack.push` returns reads its stack). A raw
+		pointer into a local counts when its pointee type is that of the local or of something the local owns. Unsafe
+		code vouches for the raw pointers it stores itself."""
+		if self._unsafe_depth or self.in_stdlib:
+			return []
+		locals_ = sorted({a[1] for a in origin if a[0] == "H" and a[1] != _DEAD_BID})
+		if not locals_:
+			return []
+		views, hidden = self.an.destructor_views(target_ty, through_refs=through_refs)
+		out: list[int] = []
+		for bid in locals_:
+			ty = self.binding_types.get(bid) if bid >= 0 else self.expr_types.get(-bid - 1)
+			# Where the type of the place hides what is stored, only a local with the pointee inside it counts: a shared
+			# handle to one would match for nearly every callback made from the handle.
+			if self.an.owns_one_of(ty, views, by_value=False) or self.an.owns_one_of(ty, hidden, by_value=True):
+				out.append(bid)
+		return out
+
+	def _check_view(self, bid: int, origin: set, span: Span | None) -> None:
+		"""A local whose destructor reads another one through a raw pointer may not outlive it (`_viewed_locals`)."""
+		for referent in self._viewed_locals(self.binding_types.get(bid), origin) if bid >= 0 else ():
+			if referent == bid or not self._scope_known(referent, span) or not self._scope_known(bid, span):
+				continue
+			if not self._outlives(referent, bid) or self._ends_with_closure(referent, bid):
+				self._reported_referents.add(referent)
+				self._diag(MSG_STORE_LOCAL.format(what=self._what(referent), target=self._place_name(bid)), span)
 
 	def _keeps(self, bid: int) -> None:
 		"""A reference to local `bid` that exists only if a callable parameter handed it back or stored it reaches a
@@ -1501,6 +1887,8 @@ class _FnPass:
 			return
 		bid = int(bid)
 		self.scope_of[bid] = self._scope_stack[-1]
+		self._note_order(bid)
+		origin = self._made_before(bid, origin)
 		if not origin or not self.an.may_hold(self.binding_types.get(bid)):
 			return
 		cur = self.origins.setdefault(bid, set())
@@ -1593,7 +1981,9 @@ class _FnPass:
 			if cur is None:
 				return None
 			regions, ty = cur
-			for proj in expr.projections:
+			for i, proj in enumerate(expr.projections):
+				if i == 0 and isinstance(proj, H.HPlaceDeref) and self._is_borrowed_capture(expr.base):
+					continue
 				if isinstance(proj, H.HPlaceDeref):
 					regions, ty = self._contents(regions), self.an.pointee(ty)
 					continue
@@ -1624,13 +2014,26 @@ class _FnPass:
 			return regions, (final if final is not None else self._element_type(ty))
 		if isinstance(expr, H.HUnary) and expr.op is H.UnaryOp.DEREF:
 			cur = self._place(expr.expr)
-			if cur is not None:
+			if cur is not None and self._is_borrowed_capture(expr.expr):
+				regions, ty = cur
+			elif cur is not None:
 				regions, ty = self._contents(cur[0]), self.an.pointee(cur[1])
 			else:
 				regions, ty = self._eval(expr.expr), self.an.pointee(self.expr_types.get(expr.expr.node_id))
 			final = self.expr_types.get(expr.node_id)
 			return regions, (final if final is not None else ty)
 		return None
+
+	def _is_borrowed_capture(self, expr: object) -> bool:
+		"""A variable that the lambda captured by borrow, where the body has it as the reference it captured (the receiver
+		of a method call): its value is a reference to the variable, not what the variable holds."""
+		if not isinstance(expr, H.HVar):
+			return False
+		bid = self._binding_of(expr)
+		ty, declared_ty = self.expr_types.get(expr.node_id), self.binding_types.get(bid) if bid is not None else None
+		if ty is None or declared_ty is None or ty == declared_ty or bid in self.declared:
+			return False
+		return self.tt.get(ty).kind is TypeKind.REF and self.an.pointee(ty) == declared_ty
 
 	def _ref_rvalue_place(self, expr: H.HExpr) -> tuple[set, TypeId | None] | None:
 		"""A reference that is not itself a place (a call result): its fields and elements are places in what it points at."""
@@ -1696,6 +2099,8 @@ class _FnPass:
 			bid = self._binding_of(expr)
 			if bid is None or bid not in self.binding_types:
 				return set()
+			if self._is_borrowed_capture(expr):
+				return self._region_of_binding(bid)
 			return self._origin_of_binding(bid)
 		if isinstance(expr, H.HFnPtrConst):
 			# A named function used as a value: the place that calls it applies its summary.
@@ -1713,6 +2118,9 @@ class _FnPass:
 				return self._read_place(expr)
 			# A field or an element of a value that is not stored anywhere yet: it holds what the value holds.
 			origin = self._eval(expr.subject)
+			if not isinstance(expr.subject, (H.HField, H.HIndex)):
+				# What is not read stays behind in a temporary of the block, with its destructor.
+				self._temp(expr.subject, origin, of_block=True)
 			if isinstance(expr, H.HIndex):
 				self._eval(expr.index)
 			return origin
@@ -2392,6 +2800,8 @@ class _FnPass:
 		idx = atom[1]
 		if atom[0] == "CV":
 			return set(captured.get(idx, ())) if captured is not None else set()
+		if atom[0] == "HCV":
+			return self._through_raw(captured.get(idx, ())) if captured is not None else set()
 		if atom[0] == "KR":
 			return set(called.get(idx, ())) if called is not None else set()
 		if idx >= len(args):

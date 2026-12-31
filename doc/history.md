@@ -1686,7 +1686,10 @@ block, and `*out = Optional::Some(&h)`, `xs.push(p)`, `mem.replace(o, ..)` and
   `conc.channel<type Optional<&Handle>>()`, is itself an error, in a check-only run, in a
   build from source and in a build against the stdlib package alike.
 - A borrowed view that keeps a raw pointer instead of a `&T` (`std.runtime.ScopeGuard<T>`
-  and similar): the analysis treats a raw pointer as an alias, not as a borrow.  A
+  and similar): the analysis treats a raw pointer as an alias, not as a borrow.  (A store
+  by safe code of such a guard in a place that lives longer than its stack is now rejected,
+  see "A value with a destructor cannot reach a local that is destroyed before it" below,
+  which also lists what is not: a guard that is returned, for one.)  A
   reference result built from a raw pointer of unknown provenance is accepted in `unsafe`
   code and in the standard library, and rejected elsewhere as before.
 - A closure that has left the function it was written in (returned, kept in a struct, or
@@ -1695,8 +1698,8 @@ block, and `*out = Optional::Some(&h)`, `xs.push(p)`, `mem.replace(o, ..)` and
   that call.  A closure with a borrowed capture cannot leave its function, so only a
   by-value capture of a `&mut` reference is affected.
 - A destructor that reads a reference field re-pointed at a local declared later in the
-  same scope (`var g = Guard(a = &a); val b = ..; g.a = &b;`) reads `b` after it is gone:
-  the store rule compares scopes, not the order of declarations in one scope.
+  same scope (`var g = Guard(a = &a); val b = ..; g.a = &b;`): now rejected, see "A value
+  with a destructor cannot reach a local that is destroyed before it" below.
 - The implementations an interface method call may reach are those declared in the
   program being compiled.  For a generic function of a package this is the program the
   package was built from: its summary was computed there and the consumer reads it as it
@@ -2502,3 +2505,84 @@ Tests: `lang/tests/driver/test_std_io_file_shared_close.py`,
 `lang/tests/driver/test_fs_abandoned_open.py`,
 `lang/tests/driver/test_abi_version_stamp.py`,
 `lang/tests/memcheck/test_std_io_file_shared_close_memcheck.py`.
+
+### A value with a destructor cannot reach a local that is destroyed before it
+
+**LANGUAGE_BUG: a destructor read a local of its own scope that was already destroyed (use
+after free in safe code).**  The locals of a scope are destroyed in reverse order of
+declaration.  In `var g = Guard(a = &a); val b = [42, 1, 2]; g.a = &b;`, where `Guard` has a
+destructor that reads `self.a`, `b` is destroyed first and the destructor of `g` then read
+the freed array.  The store rule of the origin analysis compared scopes only, so a referent
+in the scope of the variable counted as living long enough.
+
+- **Rule.**  Everything that a variable or temporary with a destructor that can read a
+  reference reaches must outlive it, also what it reaches through other variables.  Of two
+  locals of one scope, the one declared first lives longer; a temporary counts from its
+  expression to the end of the block.  The store of the later one is rejected:
+  `cannot store a reference to 'b' in 'g': 'b' does not live as long as 'g'`, or, when the
+  variable written to is only on the way (`var r = &a; val f = Far(r = &r); val b = ..; r = &b;`),
+  `cannot store a reference to 'b' in 'r': 'f' has a destructor that can read it through 'r', and 'b' does not live as long as 'f'`.
+- A type counts when it, or a field, arm or element of it at any depth, has a destructor and
+  can hold a reference.  An interface value and a value whose type is a type variable hide
+  what they hold: they count.
+- **Without such a destructor the store stays valid**: `var r = &a; val b = ..; r = &b;`
+  compiles.  Once `b` is destroyed no statement of the scope runs any more, only destructors.
+- It holds for an assignment to the variable or to a part of it, a store made by a callee, a
+  method or a lambda, the binder of a `match` arm and a local of the arm, and parameters:
+  they are declared in order, before every local (`fn f(var g: Guard, b: Array<Int>) { g.a = &b; }`
+  read `b` after it was gone); and for every way out of the scope (its end, `return`,
+  `throw`, `break`, `continue`).
+- **`std.runtime.ScopeGuard<T>`.**  A guard reads its stack through a raw pointer when it is
+  destroyed.  Safe code may not store a guard in a place that lives longer than the local the
+  stack is in: a variable declared before that local or in an outer scope (first message), or
+  anything reached through a parameter
+  (`cannot store a reference to 't' through parameter 'o': 't' does not outlive the call`).
+  The stack may be the local itself or a part of it (a field, an arm, an element, a value a
+  container owns).  The guard may be stored on its own, in another value or container, behind
+  an interface value or a callback, by a callee or by a lambda.  The same holds for any type
+  with a destructor and a `Ptr<X>`, for a local that is or owns an `X`; `unsafe` code vouches
+  for the raw pointers it stores itself.
+- **A value that refers to itself.**  A value is moved out of its place before its destructor
+  runs.  `s.g.a = &s.arr;`, where `s.g` is a `Guard`, made the destructor read what was left
+  in the place.  Rejected when destroying the value can read the reference:
+  `cannot store a reference to 's' in 's': 's' has a destructor that can read the reference, and it runs after the value has left its place`.
+- **A temporary with a destructor that outlives the block of its referent.**  A temporary made
+  by the value of a `catch` arm or of an `unsafe` expression lives on in the surrounding
+  scope.  In `try f() catch { val a = ..; keep(o, Guard(a = &a)) }` the destructor of the
+  `Guard` temporary read `a` after the block had ended.  Rejected at the temporary:
+  `this temporary holds a reference to 'a', which does not live as long as the temporary, and has a destructor that can read it`.
+  A temporary without such a destructor stays valid there.
+- **A lambda that stores one captured variable in another.**  Whether the one outlives the
+  other was not checked at all, also for different scopes:
+  `var r = &a; if c { val b = ..; (| | captures(&mut r, &b) => { r = &b; return 0; })(); }`
+  left `r` dangling.  The place that calls the lambda now applies the store rule to the two
+  variables.  A variable captured by value (`captures(&mut r, move b)`) is storage of the
+  closure and ends with it: a reference to it stored in a variable of the enclosing function
+  is rejected inside the lambda.  The result of a method called on a variable captured by
+  borrow (`r = b.view();`) counts as a reference to that variable; it was not seen before.
+- Pinned by `lang/tests/driver/test_store_declaration_order.py` (each rejected shape with its
+  message and position, valid companions compiled and run).
+
+**Not covered.**
+- A `std.runtime.ScopeGuard<T>` that outlives its stack without a store: it is returned
+  (`return s.push(x);`), it is the value of a block the stack is local to
+  (`val g = unsafe { var s = ..; s.push(x) };`, the same for a `match` or `catch` arm), or the
+  stack is moved away or destroyed while the guard is alive.  The raw pointer is not a borrow.
+  See the item on borrowed views under "A value that holds a reference cannot be returned or
+  stored past its referent".
+- Raw pointers in other types with a destructor: a `Ptr<Byte>` does not say what it points at
+  and is not held against the local.  Behind an interface value, a callback or a type variable
+  the local must have the pointee type inside it by value: a guard of a stack that a container
+  or a shared handle owns, and a pointer to a scalar, are accepted there.
+- The rule is not flow-sensitive and does not follow moves: a variable that is moved away or
+  re-pointed before the scope ends is judged like one that is not, and a `match` on a
+  temporary keeps the temporary to the end of the block.  A value is one place: a
+  reference from one field to another counts as a reference to the value itself.
+- A generic function that does this with a value of type-variable type is rejected for every
+  type argument that holds a reference, also one without a destructor: its summary does not
+  tell them apart.
+
+**Migration.**  Declare the referent before the variable that has the destructor
+(`val b = ..;` above `var g = ..;`; bind a temporary to a `val` first).  No in-tree Drift
+source needed a change.  A package needs a rebuild only if it does not compile any more; the
+payload format and the runtime boundary are unchanged (ABI 23).
