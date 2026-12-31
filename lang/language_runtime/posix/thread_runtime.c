@@ -99,6 +99,12 @@ typedef struct DriftIoReg {
 	struct DriftIoReg *next;
 } DriftIoReg;
 
+/* One entry of an executor's run queue. */
+typedef struct ExecNode {
+	struct DriftVt *vt;
+	struct ExecNode *next;
+} ExecNode;
+
 typedef struct DriftVt {
 	DriftIface cb;
 	pthread_t thread;
@@ -164,6 +170,10 @@ typedef struct DriftVt {
 	atomic_uint_fast64_t submitter_vtid;
 	atomic_uint_fast64_t exec_id_word;
 	_Atomic(const DriftFfiSite *) ffi_site;
+	/* The run queue entry for when there is no memory for another one, so that a
+	 * wake is never lost for lack of it.  In use while its vt is set; guarded by
+	 * exec->mu. */
+	ExecNode queue_node;
 } DriftVt;
 
 typedef enum DriftVtState {
@@ -549,8 +559,11 @@ static void drift_vt_fiber_entry(uintptr_t arg);
 #endif
 void drift_thread_unpark(uint64_t vt);
 void drift_thread_park(uint64_t reason);
-void drift_blocking_pool_quiesce(void);  /* defined below; called in teardown (Finding 1) */
+/* The two steps of the blocking pool's teardown, defined below. */
+void drift_blocking_pool_quiesce(void);
+void drift_blocking_pool_finish(void);
 void drift_reactor_register_timer(uint64_t deadline_ms, uint64_t vt);
+static int drift_reactor_try_register_timer(uint64_t deadline_ms, uint64_t vt);
 /* drift_reactor_cancel_vt_timers is declared in posix/blocking_pool.h (shared
  * with fs_runtime.c, the second blocking-pool consumer). */
 uint64_t drift_exec_default_get(void);
@@ -592,11 +605,6 @@ static void drift_reactor_drain_signal_fd(int fd) {
 	}
 }
 #endif
-
-typedef struct ExecNode {
-	DriftVt *vt;
-	struct ExecNode *next;
-} ExecNode;
 
 #define EXEC_NODE_FREELIST_CAP 16
 
@@ -676,18 +684,29 @@ typedef struct ExecWaiter {
 	struct ExecWaiter *next;
 } ExecWaiter;
 
-/* ExecNode freelist helpers.  Caller must hold exec->mu. */
-static ExecNode *exec_node_alloc(DriftExec *exec) {
+/* ExecNode helpers.  Caller must hold exec->mu.  The node for `vt`: from the
+ * freelist, from malloc or, without memory, the one in the VT itself.  NULL if
+ * that one is in use: the VT is in the queue already. */
+static ExecNode *exec_node_alloc(DriftExec *exec, DriftVt *vt) {
 	if (exec->node_freelist) {
 		ExecNode *n = exec->node_freelist;
 		exec->node_freelist = n->next;
 		exec->node_freelist_len--;
 		return n;
 	}
-	return (ExecNode *)malloc(sizeof(ExecNode));
+	ExecNode *n = (ExecNode *)malloc(sizeof(ExecNode));
+	if (n) {
+		return n;
+	}
+	return vt->queue_node.vt == NULL ? &vt->queue_node : NULL;
 }
 
+/* `node` was taken out of the queue and still names its VT. */
 static void exec_node_release(DriftExec *exec, ExecNode *node) {
+	if (node->vt && node == &node->vt->queue_node) {
+		node->vt = NULL;
+		return;
+	}
 	if (exec->node_freelist_len < EXEC_NODE_FREELIST_CAP) {
 		node->next = exec->node_freelist;
 		exec->node_freelist = node;
@@ -1470,10 +1489,11 @@ static ReactorWatch *drift_reactor_take_watch(Reactor *r, int fd) {
 	return NULL;
 }
 
-static void drift_reactor_add_timer(Reactor *r, int64_t deadline_ms, uint64_t vt) {
+/* Returns 0 if there is no memory for the timer: it will never fire. */
+static int drift_reactor_add_timer(Reactor *r, int64_t deadline_ms, uint64_t vt) {
 	ReactorTimer *t = (ReactorTimer *)malloc(sizeof(ReactorTimer));
 	if (!t) {
-		return;
+		return 0;
 	}
 	t->deadline_ms = deadline_ms;
 	t->vt = vt;
@@ -1481,16 +1501,18 @@ static void drift_reactor_add_timer(Reactor *r, int64_t deadline_ms, uint64_t vt
 	t->wait_set = 0;
 	t->next = r->timers;
 	r->timers = t;
+	return 1;
 }
 
 /* F3: a wait-set deadline timer, stamped with the VT's wait epoch so a late
  * expiry from a prior episode is dropped, and flagged so expiry uses the
- * no-token claim path instead of drift_thread_unpark.  Caller holds r->mu. */
-static void drift_reactor_add_wait_timer(Reactor *r, int64_t deadline_ms,
-                                         uint64_t vt, uint64_t epoch) {
+ * no-token claim path instead of drift_thread_unpark.  Returns 0 if there is no
+ * memory for the timer: it will never fire.  Caller holds r->mu. */
+static int drift_reactor_add_wait_timer(Reactor *r, int64_t deadline_ms,
+                                        uint64_t vt, uint64_t epoch) {
 	ReactorTimer *t = (ReactorTimer *)malloc(sizeof(ReactorTimer));
 	if (!t) {
-		return;
+		return 0;
 	}
 	t->deadline_ms = deadline_ms;
 	t->vt = vt;
@@ -1498,6 +1520,7 @@ static void drift_reactor_add_wait_timer(Reactor *r, int64_t deadline_ms,
 	t->wait_set = 1;
 	t->next = r->timers;
 	r->timers = t;
+	return 1;
 }
 
 /* Remove (and free) every timer registered for `vt`.  Caller holds r->mu.
@@ -1992,6 +2015,9 @@ static void drift_exec_destroy_internal(DriftExec *exec) {
 	while (node) {
 		ExecNode *next = node->next;
 		DriftVt *vt = node->vt;
+		if (!vt || node != &vt->queue_node) {
+			free(node);
+		}
 		if (vt) {
 			if (!atomic_load(&vt->started)) {
 				atomic_store(&vt->state, DRIFT_VT_CANCELLED);
@@ -2010,7 +2036,6 @@ static void drift_exec_destroy_internal(DriftExec *exec) {
 			 * vt->exec stays set: the record outlives the VT, and a concurrent
 			 * resumer reads vt->exec without a lock. */
 		}
-		free(node);
 		node = next;
 	}
 	/* Drain the ExecNode freelist. */
@@ -2205,7 +2230,7 @@ static void drift_exec_enqueue(DriftExec *exec, DriftVt *vt) {
 	if (exec->retired) {
 		return;
 	}
-	ExecNode *node = exec_node_alloc(exec);
+	ExecNode *node = exec_node_alloc(exec, vt);
 	if (!node) {
 		return;
 	}
@@ -2417,6 +2442,8 @@ uint64_t drift_thread_spawn(DriftIface *cb_ptr, uint64_t exec) {
 	lv_set_u(&vt->last_progress, 0);
 	atomic_store(&vt->wait_epoch, 0);
 	vt->io_regs = NULL;
+	vt->queue_node.vt = NULL;
+	vt->queue_node.next = NULL;
 	drift_vt_registry_add(vt);
 	return (uint64_t)vt;
 }
@@ -2860,7 +2887,13 @@ void drift_thread_park_until(int64_t deadline_ms) {
 		}
 		lv_set_t(&vt->state_since_ms, drift_now_ms());
 		atomic_store(&vt->state, DRIFT_VT_PARKED);
-		drift_reactor_register_timer((uint64_t)deadline_ms, (uint64_t)vt);
+		if (!drift_reactor_try_register_timer((uint64_t)deadline_ms, (uint64_t)vt)) {
+			/* Nothing would wake us at the deadline.  Wake now: a spurious wake,
+			 * after which the caller looks at the clock and parks again.  The run
+			 * queue takes us without memory too (exec_node_alloc), and a resumer
+			 * that was faster has queued us itself. */
+			drift_thread_unpark((uint64_t)vt);
+		}
 		drift_test_park_pause();  /* test-only window widener (Finding 1) */
 		if (drift_vt_take_wake_after_parked(vt)) {
 			return;
@@ -3182,8 +3215,15 @@ int64_t drift_reactor_wait_park(uint64_t vt, int64_t deadline_ms) {
 	if (drift_wait_any_ready(r, h))                 { pthread_mutex_unlock(&r->mu); return 0; }
 	if (atomic_load(&h->cancelled))                 { pthread_mutex_unlock(&r->mu); return 2; }
 	if (deadline_ms > 0 && drift_now_ms() >= deadline_ms) { pthread_mutex_unlock(&r->mu); return 1; }
-	if (deadline_ms > 0)
-		drift_reactor_add_wait_timer(r, deadline_ms, vt, (uint64_t)atomic_load(&h->wait_epoch));
+	if (deadline_ms > 0 && !drift_reactor_add_wait_timer(r, deadline_ms, vt, (uint64_t)atomic_load(&h->wait_epoch))) {
+		/* Nothing would wake us at the deadline, and another waiter on the same
+		 * fd may have taken our slot in its watch.  So do not park: let the
+		 * other VTs of this carrier run, then a spurious WOKEN, after which the
+		 * caller looks again. */
+		pthread_mutex_unlock(&r->mu);
+		drift_thread_yield();
+		return 0;
+	}
 	lv_set_i(&h->wait_kind, DRIFT_WAIT_IO);
 	lv_set_t(&h->state_since_ms, drift_now_ms());
 	atomic_store(&h->state, DRIFT_VT_PARKED);       /* publish PARKED under r->mu */
@@ -3953,8 +3993,13 @@ int64_t drift_run_main_on_vt(int64_t (*user_main)(void)) {
 	 * atexit handler — which runs AFTER this teardown — would otherwise be too late.
 	 * Idempotent: the atexit fallback no-ops. */
 	drift_blocking_pool_quiesce();
+	/* Joins every carrier of every executor.  A carrier may still drop an open
+	 * file here (the captures of a virtual thread that never ran); the workers
+	 * outlive the carriers, so its close runs on a worker, not on the carrier. */
 	drift_reactor_shutdown_default_atexit();
 	drift_exec_shutdown_default_atexit();
+	/* Run the closes that are still queued and join the workers. */
+	drift_blocking_pool_finish();
 
 	return drift_root_vt_result;
 }
@@ -4190,22 +4235,28 @@ int64_t drift_reactor_io_charge(int64_t fd, int64_t direction, int64_t bytes) {
 #endif
 }
 
-void drift_reactor_register_timer(uint64_t deadline_ms, uint64_t vt) {
+/* Returns 0 if the timer will never fire. */
+static int drift_reactor_try_register_timer(uint64_t deadline_ms, uint64_t vt) {
 	Reactor *r = (Reactor *)drift_reactor_default_get();
 	if (vt != 0) {
 		DriftVt *h = (DriftVt *)vt;
 		int st = atomic_load(&h->state);
 		if (st == DRIFT_VT_FINISHED || st == DRIFT_VT_CANCELLED) {
-			return;
+			return 0;
 		}
 	}
 	if (!r) {
-		return;
+		return 0;
 	}
 	pthread_mutex_lock(&r->mu);
-	drift_reactor_add_timer(r, (int64_t)deadline_ms, vt);
+	int added = drift_reactor_add_timer(r, (int64_t)deadline_ms, vt);
 	pthread_mutex_unlock(&r->mu);
 	drift_reactor_wake(r);
+	return added;
+}
+
+void drift_reactor_register_timer(uint64_t deadline_ms, uint64_t vt) {
+	(void)drift_reactor_try_register_timer(deadline_ms, vt);
 }
 
 uint64_t drift_test_eventfd_create(void) {
@@ -4464,14 +4515,28 @@ void drift_reactor_cancel_vt_timers(uint64_t vt_id) {
 /* DriftBlockingJob is defined in posix/blocking_pool.h (shared with the
  * fs_runtime.c read_dir consumer). */
 
+typedef struct DriftJobQueue {
+	DriftBlockingJob *head;
+	DriftBlockingJob *tail;
+	int len;
+} DriftJobQueue;
+
+#define DRIFT_BLOCKING_POOL_WORKERS 4
+#define DRIFT_BLOCKING_POOL_QUEUE_LIMIT 64
+
 typedef struct DriftBlockingPool {
 	pthread_mutex_t mu;
 	pthread_cond_t cv;
-	DriftBlockingJob *queue_head;
-	DriftBlockingJob *queue_tail;
-	int queue_len;
-	int queue_limit;
-	atomic_int stopping;  /* set at shutdown; gates post-shutdown worker unparks */
+	DriftJobQueue queue;   /* drift_blocking_submit: FIFO, at most QUEUE_LIMIT jobs */
+	/* drift_blocking_submit_release: closes of descriptors that lost their last
+	 * owner.  Counted apart from `queue`.  Every one of them was allocated with
+	 * its descriptor, which stays open until the job runs, so there are never more
+	 * than the process may have open descriptors.  Workers take them first: that
+	 * frees descriptors soonest, cannot starve `queue` (each needs an earlier open,
+	 * which came through it) and at exit puts them ahead of abandoned work. */
+	DriftJobQueue releases;
+	atomic_int stopping;  /* set at shutdown; gates submissions and worker unparks */
+	int finishing;        /* the workers exit once both queues are empty */
 	/* Number of worker unparks currently authorized/in-flight.  A worker takes a
 	 * stake (under mu, only if !stopping) before calling drift_thread_unpark and
 	 * drops it after; shutdown waits (on drain_cv) until this reaches 0 before
@@ -4479,35 +4544,62 @@ typedef struct DriftBlockingPool {
 	 * teardown.  A second atomic stopping check alone is insufficient. */
 	int inflight_unparks;
 	pthread_cond_t drain_cv;
-	int worker_count;
-	pthread_t *workers;
+	int worker_count;     /* workers that were started */
+	pthread_t workers[DRIFT_BLOCKING_POOL_WORKERS];
 } DriftBlockingPool;
 
-#define DRIFT_BLOCKING_POOL_WORKERS 4
-#define DRIFT_BLOCKING_POOL_QUEUE_LIMIT 64
-
-static DriftBlockingPool *drift_blocking_pool_ptr = NULL;
+/* Static and never destroyed: a close may arrive at any point of the teardown,
+ * and a worker stuck in a syscall may outlive it. */
+static DriftBlockingPool drift_blocking_pool = {
+	.mu = PTHREAD_MUTEX_INITIALIZER,
+	.cv = PTHREAD_COND_INITIALIZER,
+	.drain_cv = PTHREAD_COND_INITIALIZER,
+};
 static pthread_once_t drift_blocking_pool_once = PTHREAD_ONCE_INIT;
+
+static void drift_job_queue_push(DriftJobQueue *q, DriftBlockingJob *job) {
+	job->next = NULL;
+	if (q->tail) {
+		q->tail->next = job;
+	} else {
+		q->head = job;
+	}
+	q->tail = job;
+	q->len++;
+}
+
+static DriftBlockingJob *drift_job_queue_pop(DriftJobQueue *q) {
+	DriftBlockingJob *job = q->head;
+	if (job != NULL) {
+		q->head = job->next;
+		if (q->head == NULL) {
+			q->tail = NULL;
+		}
+		q->len--;
+		job->next = NULL;
+	}
+	return job;
+}
 
 static void *drift_blocking_worker(void *arg) {
 	DriftBlockingPool *pool = (DriftBlockingPool *)arg;
 	while (1) {
 		pthread_mutex_lock(&pool->mu);
-		while (!atomic_load(&pool->stopping) && pool->queue_head == NULL) {
+		DriftBlockingJob *job;
+		while (1) {
+			job = drift_job_queue_pop(&pool->releases);
+			if (job == NULL) {
+				job = drift_job_queue_pop(&pool->queue);
+			}
+			if (job != NULL || pool->finishing) {
+				break;
+			}
 			pthread_cond_wait(&pool->cv, &pool->mu);
 		}
-		if (atomic_load(&pool->stopping) && pool->queue_head == NULL) {
-			pthread_mutex_unlock(&pool->mu);
+		pthread_mutex_unlock(&pool->mu);
+		if (job == NULL) {
 			return NULL;
 		}
-		DriftBlockingJob *job = pool->queue_head;
-		pool->queue_head = job->next;
-		if (pool->queue_head == NULL) {
-			pool->queue_tail = NULL;
-		}
-		pool->queue_len--;
-		job->next = NULL;
-		pthread_mutex_unlock(&pool->mu);
 
 		job->job_fn(job);
 		atomic_store(&job->completed, 1);
@@ -4568,16 +4660,20 @@ void drift_blocking_job_release(DriftBlockingJob *job) {
 
 /* Total wall-clock budget for joining blocking workers at shutdown.  Workers
  * that finish their current job within this window are joined cleanly (so an
- * abandoned job's snapshot is freed by the worker); a worker still stuck in an
- * uninterruptible filesystem syscall (e.g. a hung NFS mount) is NOT waited on —
- * the process exits promptly and the OS reaps the thread.  An abandoned NFS
- * operation must never block process exit indefinitely. */
+ * abandoned job's snapshot is freed by the worker, and every queued close has
+ * run); a worker still stuck in an uninterruptible filesystem syscall (e.g. a
+ * hung NFS mount) is NOT waited on — the process exits promptly and the OS reaps
+ * the thread.  An abandoned NFS operation must never block process exit
+ * indefinitely.  A close that is still queued then (all workers stuck) is left to
+ * the process exit. */
 #define DRIFT_BLOCKING_SHUTDOWN_BUDGET_MS 2000
 
 static atomic_int drift_blocking_pool_quiesced;
+static atomic_int drift_blocking_pool_finished;
 
-/* Stop + drain the blocking pool: set stopping, WAIT for any authorized in-flight
- * unpark to finish, then bounded-join the workers.  Idempotent (runs once).
+/* First step of the teardown: refuse new submissions and WAIT for any authorized
+ * in-flight unpark to finish.  Idempotent (runs once).  The workers stay, and
+ * drift_blocking_submit_release still reaches them.
  *
  * This MUST be called synchronously during runtime teardown — after the registry
  * cleanup but BEFORE the reactor/executor are shut down (drift_run_main_on_vt) —
@@ -4588,18 +4684,30 @@ void drift_blocking_pool_quiesce(void) {
 	if (atomic_exchange(&drift_blocking_pool_quiesced, 1)) {
 		return;  /* already quiesced (e.g. explicit teardown ran; atexit no-ops) */
 	}
-	DriftBlockingPool *pool = drift_blocking_pool_ptr;
-	if (!pool) return;
+	DriftBlockingPool *pool = &drift_blocking_pool;
 	/* No new submissions can race shutdown: any concurrent drift_blocking_submit
 	 * sees `stopping` and is rejected. */
 	pthread_mutex_lock(&pool->mu);
 	atomic_store(&pool->stopping, 1);
-	pthread_cond_broadcast(&pool->cv);
 	/* Wait for any unpark authorized before `stopping` was set to finish, so no
 	 * worker is mid-drift_thread_unpark when later atexit handlers destroy VTs. */
 	while (pool->inflight_unparks > 0) {
 		pthread_cond_wait(&pool->drain_cv, &pool->mu);
 	}
+	pthread_mutex_unlock(&pool->mu);
+}
+
+/* Second step, once no carrier is left: let the workers empty both queues and
+ * bounded-join them.  Idempotent.  A release submitted from now on is refused and
+ * its caller closes inline. */
+void drift_blocking_pool_finish(void) {
+	if (atomic_exchange(&drift_blocking_pool_finished, 1)) {
+		return;
+	}
+	DriftBlockingPool *pool = &drift_blocking_pool;
+	pthread_mutex_lock(&pool->mu);
+	pool->finishing = 1;
+	pthread_cond_broadcast(&pool->cv);
 	pthread_mutex_unlock(&pool->mu);
 
 	/* Bounded join: absolute CLOCK_REALTIME deadline shared across all workers,
@@ -4612,81 +4720,67 @@ void drift_blocking_pool_quiesce(void) {
 		deadline.tv_sec += 1;
 		deadline.tv_nsec -= 1000000000L;
 	}
-	int all_joined = 1;
 	for (int i = 0; i < pool->worker_count; i++) {
 		if (pthread_timedjoin_np(pool->workers[i], NULL, &deadline) != 0) {
 			/* This worker (and, conservatively, any after it) is stuck in a
-			 * syscall past the budget — stop waiting and let the process exit. */
-			all_joined = 0;
+			 * syscall past the budget — stop waiting and let the process exit.
+			 * If it wakes late it finishes its job against the static pool. */
 			break;
 		}
 	}
-
-	if (!all_joined) {
-		/* A worker is still running and may still touch pool->mu / its job, so it
-		 * is NOT safe to free the pool here.  Leak the pool struct + workers
-		 * (the process is exiting; the OS reclaims everything).  A late-waking
-		 * worker safely finishes, frees its job, and exits via the stopping
-		 * flag against the still-valid pool. */
-		return;
-	}
-
-	/* All workers joined: drain any remaining queued jobs and free the pool. */
-	DriftBlockingJob *j = pool->queue_head;
-	while (j) {
-		DriftBlockingJob *next = j->next;
-		j->destroy_fn(j);
-		j = next;
-	}
-	free(pool->workers);
-	pthread_mutex_destroy(&pool->mu);
-	pthread_cond_destroy(&pool->cv);
-	pthread_cond_destroy(&pool->drain_cv);
-	free(pool);
-	drift_blocking_pool_ptr = NULL;
 }
 
-/* atexit fallback: idempotent via drift_blocking_pool_quiesce's once-flag.  In a
- * normal shutdown the explicit drift_blocking_pool_quiesce() in
- * drift_run_main_on_vt has already drained the pool while the executor/reactor
- * were still alive, so this no-ops. */
+/* atexit fallback: idempotent via the once-flags.  In a normal shutdown the
+ * explicit calls in drift_run_main_on_vt have already drained the pool, so this
+ * no-ops. */
 static void drift_blocking_pool_shutdown(void) {
 	drift_blocking_pool_quiesce();
+	drift_blocking_pool_finish();
 }
 
 static void drift_blocking_pool_init(void) {
-	DriftBlockingPool *pool = calloc(1, sizeof(DriftBlockingPool));
-	if (!pool) return;
-	pthread_mutex_init(&pool->mu, NULL);
-	pthread_cond_init(&pool->cv, NULL);
-	pthread_cond_init(&pool->drain_cv, NULL);
-	pool->queue_limit = DRIFT_BLOCKING_POOL_QUEUE_LIMIT;
-	pool->worker_count = DRIFT_BLOCKING_POOL_WORKERS;
-	pool->workers = calloc((size_t)pool->worker_count, sizeof(pthread_t));
-	for (int i = 0; i < pool->worker_count; i++) {
-		pthread_create(&pool->workers[i], NULL, drift_blocking_worker, pool);
+	DriftBlockingPool *pool = &drift_blocking_pool;
+	pthread_mutex_lock(&pool->mu);
+	for (int i = 0; i < DRIFT_BLOCKING_POOL_WORKERS; i++) {
+		if (pthread_create(&pool->workers[pool->worker_count], NULL, drift_blocking_worker, pool) == 0) {
+			pool->worker_count++;
+		}
 	}
-	drift_blocking_pool_ptr = pool;
+	pthread_mutex_unlock(&pool->mu);
 	atexit(drift_blocking_pool_shutdown);
 }
 
 int64_t drift_blocking_submit(DriftBlockingJob *job) {
 	pthread_once(&drift_blocking_pool_once, drift_blocking_pool_init);
-	DriftBlockingPool *pool = drift_blocking_pool_ptr;
-	if (!pool) return -1;
+	DriftBlockingPool *pool = &drift_blocking_pool;
 	pthread_mutex_lock(&pool->mu);
-	if (pool->queue_len >= pool->queue_limit || atomic_load(&pool->stopping)) {
+	if (pool->worker_count == 0 || pool->queue.len >= DRIFT_BLOCKING_POOL_QUEUE_LIMIT || atomic_load(&pool->stopping)) {
 		pthread_mutex_unlock(&pool->mu);
 		return -1;
 	}
-	job->next = NULL;
-	if (pool->queue_tail) {
-		pool->queue_tail->next = job;
-	} else {
-		pool->queue_head = job;
+	drift_job_queue_push(&pool->queue, job);
+	pthread_cond_signal(&pool->cv);
+	pthread_mutex_unlock(&pool->mu);
+	return 0;
+}
+
+int drift_blocking_release_ready(void) {
+	if (atomic_load(&drift_blocking_pool_finished)) {
+		return 1;  /* no carrier is left: its closes may run inline */
 	}
-	pool->queue_tail = job;
-	pool->queue_len++;
+	pthread_once(&drift_blocking_pool_once, drift_blocking_pool_init);
+	/* Set once, by the init; the workers stay until drift_blocking_pool_finish. */
+	return drift_blocking_pool.worker_count > 0;
+}
+
+int64_t drift_blocking_submit_release(DriftBlockingJob *job) {
+	DriftBlockingPool *pool = &drift_blocking_pool;
+	pthread_mutex_lock(&pool->mu);
+	if (pool->worker_count == 0 || pool->finishing) {
+		pthread_mutex_unlock(&pool->mu);
+		return -1;
+	}
+	drift_job_queue_push(&pool->releases, job);
 	pthread_cond_signal(&pool->cv);
 	pthread_mutex_unlock(&pool->mu);
 	return 0;

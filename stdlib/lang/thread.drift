@@ -262,7 +262,8 @@ pub type ReactorHandle = Int;
 // (fd, len; pooled into a job-owned buffer), 3 WRITE (fd, buf, len; pooled; the
 // bytes are copied at submit), 4 CLOSE (fd; pooled), 5 FIFO_OPEN (inline
 // nonblocking open), 6 FIFO_PROBE (fd; inline zero-timeout poll), 7 CLASSIFY
-// (fd; inline).  READ/WRITE run on the job's own dup of `fd`.  Same handle /
+// (fd; inline), 8 RELEASE (fd; the runtime takes over the close; never waits;
+// returns 0, or -6 if the fd did not come from 1, 5 or 7).  READ/WRITE run on the job's own dup of `fd`.  Same handle /
 // sentinel contract as `fs_read_dir`; read the outcome with `fs_result_status`,
 // `fs_result_errno`, `fs_result_value` (fd, byte count or probe mask),
 // `fs_result_class` (0 pool, 1 reactor, 2 FIFO) and `fs_result_copy_into` (READ

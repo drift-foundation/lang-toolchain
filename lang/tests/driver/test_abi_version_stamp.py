@@ -875,20 +875,20 @@ pub fn main() nothrow -> Int {
 	)
 
 
-def test_abi_mismatch_bidirectional_22_23(tmp_path: Path) -> None:
-	"""std.io file IO off the carrier (0.37.0): the ABI 22→23 boundary
-	(new `drift_fs_file_op` file-operation boundary and result accessors,
-	`drift_io_open` deleted, `std.io.File` layout gains its class field)
-	is enforced in BOTH directions by the link stamp:
+def test_abi_mismatch_bidirectional_23_24(tmp_path: Path) -> None:
+	"""The runtime closes a std.io file that lost its last handle (0.41.0): the
+	ABI 23→24 boundary (`drift_fs_file_op` gains RELEASE, which takes over the
+	ownership of a descriptor; an older runtime refuses it and the descriptor
+	leaks) is enforced in BOTH directions by the link stamp:
 
-	  (a) an ABI-22 object (IR referencing __drift_rt_abi_version_22)
-	      cannot link against the ABI-23 runtime archive — the linker
-	      error names the v22 symbol (the driver-hint predicate fires);
-	  (b) an ABI-23 object cannot link against an ABI-22 runtime
-	      (facsimile: the real archive with its v23 stamp member swapped
-	      for a v22 stamp) — the error names the v23 symbol.
+	  (a) an ABI-23 object (IR referencing __drift_rt_abi_version_23)
+	      cannot link against the ABI-24 runtime archive — the linker
+	      error names the v23 symbol (the driver-hint predicate fires);
+	  (b) an ABI-24 object cannot link against an ABI-23 runtime
+	      (facsimile: the real archive with its v24 stamp member swapped
+	      for a v23 stamp) — the error names the v24 symbol.
 	"""
-	assert DRIFT_RT_ABI_VERSION == 23, "test written at the 22→23 boundary"
+	assert DRIFT_RT_ABI_VERSION == 24, "test written at the 23→24 boundary"
 	ir = _compile_simple_program(tmp_path, enforce_entrypoint=True)
 	abi_sym = f"__drift_rt_abi_version_{DRIFT_RT_ABI_VERSION}"
 	assert abi_sym in ir
@@ -909,28 +909,28 @@ def test_abi_mismatch_bidirectional_22_23(tmp_path: Path) -> None:
 		)
 
 	# (a) old object x new runtime
-	old_ir = re.sub(re.escape(abi_sym) + r'(?=[\s()\"])', "__drift_rt_abi_version_22", ir)
-	assert "__drift_rt_abi_version_22" in old_ir
+	old_ir = re.sub(re.escape(abi_sym) + r'(?=[\s()\"])', "__drift_rt_abi_version_23", ir)
+	assert "__drift_rt_abi_version_23" in old_ir
 	result_a = _link(old_ir, archive, "old_obj_new_rt")
-	assert result_a.returncode != 0, "ABI-22 object must not link against the ABI-23 runtime"
-	assert "__drift_rt_abi_version_22" in result_a.stderr, result_a.stderr[:500]
+	assert result_a.returncode != 0, "ABI-23 object must not link against the ABI-24 runtime"
+	assert "__drift_rt_abi_version_23" in result_a.stderr, result_a.stderr[:500]
 	assert "__drift_rt_abi_version_" in result_a.stderr  # driver-hint predicate
 
-	# (b) new object x old runtime (archive copy with the stamp swapped to v22)
-	old_rt = tmp_path / "libdrift_rt_abi22_facsimile.a"
+	# (b) new object x old runtime (archive copy with the stamp swapped to v23)
+	old_rt = tmp_path / "libdrift_rt_abi23_facsimile.a"
 	shutil.copyfile(archive, old_rt)
 	members = subprocess.run(["ar", "t", str(old_rt)], capture_output=True, text=True)
 	stamp_members = [m for m in members.stdout.split() if "abi_version_stamp" in m]
 	assert stamp_members, f"stamp member not found in archive: {members.stdout[:400]}"
 	for m in stamp_members:
 		subprocess.run(["ar", "d", str(old_rt), m], check=True, capture_output=True)
-	stamp22_c = tmp_path / "stamp22.c"
-	stamp22_c.write_text('void __drift_rt_abi_version_22(void) {}\n')
-	stamp22_o = tmp_path / "stamp22.o"
-	subprocess.run([clang, "-c", str(stamp22_c), "-o", str(stamp22_o)], check=True, capture_output=True)
-	subprocess.run(["ar", "q", str(old_rt), str(stamp22_o)], check=True, capture_output=True)
+	stamp23_c = tmp_path / "stamp23.c"
+	stamp23_c.write_text('void __drift_rt_abi_version_23(void) {}\n')
+	stamp23_o = tmp_path / "stamp23.o"
+	subprocess.run([clang, "-c", str(stamp23_c), "-o", str(stamp23_o)], check=True, capture_output=True)
+	subprocess.run(["ar", "q", str(old_rt), str(stamp23_o)], check=True, capture_output=True)
 
 	result_b = _link(ir, old_rt, "new_obj_old_rt")
-	assert result_b.returncode != 0, "ABI-23 object must not link against an ABI-22 runtime"
+	assert result_b.returncode != 0, "ABI-24 object must not link against an ABI-23 runtime"
 	assert abi_sym in result_b.stderr, result_b.stderr[:500]
 	assert "__drift_rt_abi_version_" in result_b.stderr  # driver-hint predicate

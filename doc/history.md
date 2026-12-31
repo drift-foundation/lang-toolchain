@@ -2436,6 +2436,71 @@ rejected when references in structs take loans.  No in-tree caller changed.
 Tests: `lang/tests/driver/test_scope_guard_borrows_stack.py` and the e2e case
 `scope_guard_nested_push`.
 
+### std.io: every handle of a file shares one closed state, and a dropped file is closed
+
+`io.configure_file` is documented to return a handle that shares the descriptor and the
+closed state of its `File`, but each handle had a closed state of its own.  After one
+handle was closed, the others still counted as open: their reads, writes and closes went
+to whatever file had received the same descriptor number since.  A `File` comes only
+from `file_from_fd`, which test builds alone export, so released programs could not
+reach this part.
+
+The handles share one owner of the descriptor now.  Closing any of them closes the file
+for all: reads and writes on the others fail with `"errno"` / EBADF, also a read that is
+waiting for a pipe, and a second `close` returns `Ok` whichever handle it is called on.
+A close waits, within its timeout, for a system call or pool job that another handle has
+begun, so an operation can never reach a file that was given the same number.
+
+**Behavior changes (`std.io`, all users).**
+
+- A file that was opened with `file_builder(..).build()` and never closed kept its
+  descriptor until the process ended, although the documentation said that it is closed
+  when the file is dropped.  It is closed now when the last handle is dropped.  The drop
+  never waits: a worker of the blocking pool closes a regular file soon after, also when the
+  pool's queue is full, on a cancelled virtual thread, or while the process exits (it waits
+  up to 2 s for workers that are stuck in a filesystem call).  An error of that close is lost.
+- After a `close` that returned `"saturated"` the file counts as closed (reads fail with
+  EBADF); before, it was open again.  Calling `close` again still releases the descriptor,
+  and so does dropping the file.
+- A `close` no longer fails for lack of memory (`"errno"` / ENOMEM, which lost the
+  descriptor): what it needs, a pool worker included, is there when the file is opened, and
+  `build()` fails with that error instead.  `file_from_fd` (test builds only) then returns a
+  closed `File` and leaves the descriptor, unchanged, to the caller, who must close it.  The
+  new `file_took_fd` (test builds only) tells whether the file took the descriptor.
+- `ConfiguredInputStream` is no longer `Copy`.  A stream made from a file
+  (`configured_input_from_file`, test builds only) shares the ownership of the file: it
+  keeps the file open, and its reads see a close.  It read by descriptor number before.
+
+**Migration.**
+
+| Rejected | Write |
+|---|---|
+| `val b = a;` and then using `a`, with `a: ConfiguredInputStream` | pass `&ConfiguredInputStream`, or call `build()` on the builder again |
+
+Call `close` where its error matters, as before.
+
+**ABI 24: every artifact built against ABI 23 must be rebuilt.**  The runtime takes over the
+last close of a file: `drift_fs_file_op` has a new operation, RELEASE, which moves the
+ownership of a descriptor to the runtime, and an open reserves the job that will close its
+descriptor.  A runtime of ABI 23 refuses RELEASE and the descriptor would leak, so
+`DRIFT_RT_ABI_VERSION` goes from 23 to 24 and the link stamp rejects a mix of the two in both
+directions.  The sections of this entry that say it stays 23 speak of their own change.
+
+The blocking pool counts these closes apart from its queue of 64 jobs, whose limit and
+`"saturated"` error are unchanged.  There are never more of them than open descriptors.  At
+exit the workers stay until every executor has stopped, so a file dropped by the executor
+shutdown is not closed on a carrier either.
+
+A wait on a descriptor (`std.io`, `std.net`) that finds no memory for its timer no longer parks
+without one: it lets the other virtual threads run and tries again, so a read whose place in the
+reactor another read took still sees the close.  A virtual thread that is woken no longer needs
+memory for its entry in the run queue; without memory the wake was lost.
+
+Tests: `lang/tests/driver/test_std_io_file_shared_close.py`,
+`lang/tests/driver/test_fs_abandoned_open.py`,
+`lang/tests/driver/test_abi_version_stamp.py`,
+`lang/tests/memcheck/test_std_io_file_shared_close_memcheck.py`.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

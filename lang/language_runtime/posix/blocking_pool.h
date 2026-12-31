@@ -8,7 +8,7 @@
  *
  * Runs syscalls that may block (DNS getaddrinfo, std.fs directory walks, …)
  * on a small fixed set of worker threads so a virtual-thread carrier is never
- * blocked.  4 workers, bounded FIFO queue of 64; submission past the bound
+ * blocked.  4 workers, bounded FIFO queue of 64; drift_blocking_submit past the bound
  * returns -1 (backpressure).  Consumers embed DriftBlockingJob as the first
  * member of their own job struct, park the calling VT after submit, and resume
  * when the worker unparks them.  See drift_net_connect (DNS) and fs_runtime.c
@@ -45,6 +45,27 @@ typedef struct DriftBlockingJob {
  * Off-VT (main-thread) callers run the job inline with refcount = 1 and no
  * worker stake. */
 int64_t drift_blocking_submit(DriftBlockingJob *job);
+
+/* Submit the close of a descriptor that lost its last owner.  Nobody waits for
+ * it: the caller sets refcount = 1 (the worker's stake) and expired = 1.
+ *
+ * Not subject to the 64-job bound, and counted apart from it, so it is neither
+ * refused by nor adds to the saturation of drift_blocking_submit.  The caller
+ * must have allocated the job together with the descriptor: that bounds these
+ * jobs by the open descriptors of the process.  And it must have checked
+ * drift_blocking_release_ready() before it took the descriptor.
+ *
+ * Accepted (0) from any thread, also while the process tears down, until every
+ * carrier has been joined.  After that it returns -1 and the caller, which is no
+ * carrier (the main thread, or a worker finishing its last jobs), runs the job
+ * inline.  An
+ * accepted job runs before the process exits unless all workers stay stuck in a
+ * syscall for the whole shutdown budget (2 s). */
+int64_t drift_blocking_submit_release(DriftBlockingJob *job);
+
+/* Start the pool if need be.  1 if a later drift_blocking_submit_release is sure
+ * not to need a carrier; 0 if no worker thread could be started. */
+int drift_blocking_release_ready(void);
 
 /* Drop one stake on a job; frees it (destroy_fn) when the last stake goes. */
 void drift_blocking_job_release(DriftBlockingJob *job);

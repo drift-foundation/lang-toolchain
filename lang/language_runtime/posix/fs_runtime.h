@@ -67,8 +67,10 @@ int64_t drift_fs_test_walk_entries(void);
  *                 buffer; copy out with drift_fs_result_copy_into.
  *   3 WRITE       fd, buf, len.  The len bytes at buf are copied into the job
  *                 at submit; one write() of them.  Value = bytes written.
- *   4 CLOSE       fd.  Pool job closing fd (EINTR counts as closed).  The
+ *   4 CLOSE       fd.  Pool job closing fd (EINTR counts as closed); inline
+ *                 for an fd of class 1 or 2, whose close does not wait.  The
  *                 reactor watch, if any, is dropped first, on the caller.
+ *                 Uses the fd's close reservation (below).
  *   5 FIFO_OPEN   path, flags, mode.  Inline (never pooled): open() with
  *                 O_NONBLOCK added.  A FIFO write end with no reader fails with
  *                 ENXIO; the caller retries with timed parks.
@@ -77,6 +79,23 @@ int64_t drift_fs_test_walk_entries(void);
  *                 "no writer has come yet" after read() returned 0).
  *   7 CLASSIFY    fd.  Inline classification of an fd the caller already
  *                 holds (value = fd).
+ *   8 RELEASE     fd.  Closes fd for a caller that wants no result: the
+ *                 runtime takes over the descriptor and the caller must not
+ *                 use the number again.  Never parks, allocates or waits, and
+ *                 is never refused for a full pool, so it may be called from a
+ *                 destructor on any thread, a carrier included.  Uses the fd's
+ *                 close reservation.  The error of the close is lost.  Returns
+ *                 0 (taken over) or -6 (no reservation: nothing was done).
+ *                 Only when the process exits and no carrier is left does it
+ *                 close inline.
+ *
+ * Close reservation.  A successful OPEN, FIFO_OPEN or CLASSIFY that returns an
+ * fd has already allocated the job that will close it, and keeps it until CLOSE
+ * or RELEASE takes it; and it has made sure that the pool has a worker to run it.
+ * So a lack of memory or threads fails the open (-1; CLASSIFY then leaves the fd
+ * to the caller, its flags included) and never the close.
+ * There is one reservation per fd number; a refused CLOSE (-2) puts it back.
+ *
  * READ and WRITE run on a dup of fd taken at submit (the job owns its fd and
  * its buffers), so an operation that runs after its caller abandoned it can
  * never touch the caller's memory or a file that later reuses the number.
@@ -86,6 +105,11 @@ int64_t drift_fs_test_walk_entries(void);
  * _value / _class / _copy_into, release with drift_fs_result_free) or the same
  * negative sentinels as drift_fs_read_dir (-1 ENOMEM, -2 saturated, -4 timed
  * out, -5 cancelled).  deadline_ms is absolute monotonic ms, 0 = none.
+ * CLOSE differs in two ways.  It returns 0, without a handle, if it closed the fd
+ * but no result slot was free.  And for a reserved fd it is certain whether the
+ * number is still the caller's: only after -2; after any other result it must not
+ * be closed again.  (Without a reservation -1 can also mean that no job could be
+ * allocated and nothing was closed.)
  *
  * File class (OPEN, FIFO_OPEN, CLASSIFY): 0 pool (regular files, block
  * devices, directories, character devices epoll refuses; every fd off Linux),

@@ -430,9 +430,9 @@ pub fn void_value() nothrow -> Void {
 /// Interior-mutability cell for a `T`.
 ///
 /// `Cell<T>` lets a value be mutated through a `&Cell<T>` shared
-/// reference without `&mut`.  Used by single-threaded state-tracking
-/// internals (e.g. `io.File.closed`).  Not thread-safe — see
-/// `conc.AtomicBool` / `conc.Mutex` for cross-thread cells.
+/// reference without `&mut`.  For state that a single thread tracks.
+/// Not thread-safe — see `conc.AtomicBool` / `conc.Mutex` for
+/// cross-thread cells.
 ///
 /// **See also:** `cell`, `Cell.get`, `Cell.set`.
 pub struct Cell<T> {
