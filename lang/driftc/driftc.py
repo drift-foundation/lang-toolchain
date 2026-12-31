@@ -6147,7 +6147,14 @@ def compile_stubbed_funcs(
 		check runs on the instance's body, with the same non-retaining proofs as a source body. Only if that rejects are
 		the parameters of the instances proven too, and the instance checked again with those proofs: they are complete
 		where a helper is a template from a package. An error in one template is reported once, followed by the notes of
-		every instance that has it."""
+		every instance that has it.
+
+		The origin analysis (`stage1/ref_origins.py`) runs before any instance exists and reports a callback returned or
+		stored past the scope of what it refers to, so such a program does not get here. It does not replace this check:
+		it compares scopes only, and accepts a callback that is kept while its referent is moved or assigned, or that is
+		sent through a channel to a receiver that outlives the referent. Such a callback takes no loan, so a capture of
+		a reference is refused wherever the callback is kept, as in plain code. The shapes only this check rejects are
+		pinned in `lang/tests/driver/test_generic_capture_held_callback.py`."""
 		found: dict[tuple, list[Diagnostic]] = {}
 		proofs: tuple[dict[FunctionId, FnSignature], dict[FunctionId, dict[int, object]]] | None = None
 		for instance in pending_capture_checks:

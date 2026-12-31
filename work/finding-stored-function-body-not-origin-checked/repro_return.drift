@@ -1,0 +1,11 @@
+module main;
+
+fn clobber(n: Int) nothrow -> Int { val x = [n, n + 1, n + 2, n + 3]; return x[1]; }
+
+// Expected: rejected in the lambda body, "returned value holds a reference to 'h', which does not outlive the function".
+// Observed: compiles; aborts reading the freed array (IndexError, exit by SIGABRT).
+fn make() nothrow -> Optional<&Array<Int> > {
+	val f: Fn(Int) nothrow -> Optional<&Array<Int> > = |n: Int| nothrow => { val h = [n, 1, 2]; return Optional::Some(&h); };
+	return f(42);
+}
+pub fn main() nothrow -> Int { val o = make(); val _c = clobber(7); match o { Some(a) => { return a[0]; }, None => { return 1; } } }

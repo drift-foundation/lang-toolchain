@@ -1,0 +1,12 @@
+module main;
+
+fn clobber(n: Int) nothrow -> Int { val x = [n, n + 1, n + 2, n + 3]; return x[1]; }
+
+// Expected: rejected in the lambda body, "reference return must be derived from a reference parameter".
+// Observed: compiles; segmentation fault.
+pub fn main() nothrow -> Int {
+	val f: Fn(Int) nothrow -> &Array<Int> = |n: Int| nothrow => { val h = [n, 1, 2]; return &h; };
+	val r = f(42);
+	val _c = clobber(7);
+	return r[0];
+}

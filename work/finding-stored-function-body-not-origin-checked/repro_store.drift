@@ -1,0 +1,14 @@
+module main;
+
+fn clobber(n: Int) nothrow -> Int { val x = [n, n + 1, n + 2, n + 3]; return x[1]; }
+fn show(o: Optional<&Array<Int> >) nothrow -> Int { match o { Some(a) => { return a[0]; }, None => { return 1; } } }
+
+// Expected: rejected in the lambda body, "cannot store a reference to 'h' through parameter 'out'".
+// Observed: compiles; aborts reading the freed array (IndexError, exit by SIGABRT).
+pub fn main() nothrow -> Int {
+	val f: Fn(&mut Optional<&Array<Int> >) nothrow -> Int = |out: &mut Optional<&Array<Int> >| nothrow => { val h = [42, 1, 2]; *out = Optional::Some(&h); return 0; };
+	var o: Optional<&Array<Int> > = Optional::None();
+	val _ = f(o);
+	val _c = clobber(7);
+	return show(o);
+}
