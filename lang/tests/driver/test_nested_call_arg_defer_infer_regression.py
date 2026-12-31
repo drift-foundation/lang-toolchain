@@ -198,8 +198,7 @@ pub fn main() nothrow -> Int {
 	// INVALID nested call in INTERFACE-method argument position: the
 	// probe classifies this as HARD_ERROR (invalid regardless of any
 	// expected type), COMMITS the live resolution with its REAL
-	// diagnostic naming make_ptr — exactly once, no duplication — and
-	// the interface arg check additionally reports the mismatch.
+	// diagnostic naming make_ptr — exactly once, no duplication.
 	return cb.call(make_ptr(42));
 }
 """
@@ -248,13 +247,15 @@ def test_invalid_nested_call_keeps_diagnostic_iface_arg(tmp_path: Path) -> None:
 	"""(4b) an INVALID nested call in interface-method argument position
 	is a HARD_ERROR probe outcome: its REAL diagnostic (naming make_ptr)
 	is committed exactly once — never swallowed, never duplicated — and
-	the compile fails."""
+	the compile fails.  The argument's type is Unknown because of that
+	error, so the interface argument check reports nothing more (one
+	error per cause)."""
 	res, _ = _compile(tmp_path, SRC_INVALID_IFACE)
 	assert res.returncode != 0, "invalid nested call must fail to compile"
 	err = res.stdout + res.stderr
 	assert err.count("no matching overload for function 'make_ptr'") == 1, (
 		f"the nested call's real diagnostic must appear exactly once:\n{err[:1500]}"
 	)
-	assert "Callback1.call argument 1 type mismatch" in err, (
-		f"interface arg mismatch diagnostic must also be reported:\n{err[:1500]}"
+	assert "Callback1.call argument 1 type mismatch" not in err, (
+		f"the failed call's Unknown result must not be reported again:\n{err[:1500]}"
 	)

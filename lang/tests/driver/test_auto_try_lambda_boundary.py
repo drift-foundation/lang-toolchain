@@ -145,8 +145,8 @@ fn outer_throws() throws -> Int {
 pub fn main() nothrow -> Int { return 0; }
 """)
 	assert rc != 0, "throws-lambda (via CallbackThrow0 expected-type) auto-try should still unwrap r → Int → match rejects"
-	assert any("variant" in m for m in errs), (
-		f"expected 'must be a variant type' diagnostic to confirm auto-try fired in throws lambda; got: {errs}"
+	assert any("variant" in m or "`or_throw()` requires" in m for m in errs), (
+		f"expected a diagnostic confirming auto-try fired in throws lambda ('must be a variant type' or the `or_throw()` Err-type rule); got: {errs}"
 	)
 
 
