@@ -58,7 +58,7 @@ implement text.TokenConsumer<String, Int> for S {
 
 pub fn main() nothrow -> Int {
 	var s = S(count = 0);
-	val c: text.TokenConsumer<String, Int> = s;
+	var c: text.TokenConsumer<String, Int> = s;
 	val sp = text.TokenSpan(start = 0, end = 1);
 	val _ = c.on_token("x", sp);
 	return 0;
