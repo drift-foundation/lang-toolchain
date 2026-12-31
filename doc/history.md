@@ -2359,6 +2359,47 @@ Tests: `lang/tests/driver/test_use_after_move_of_self.py` (rejected uses, each b
 same code with another name; valid ones compiled and run) and the Valgrind lane over the
 same program, `lang/tests/memcheck/test_use_after_move_of_self.py`.
 
+### An interface method signature names types through the import aliases of its module
+
+**LANGUAGE_BUG.**  With `import std.core as core`, this was rejected in a module that also
+declares a type `Callback0`:
+
+```drift
+pub interface Mk { fn mk(self: &Self) nothrow -> core.Callback0<Int> }
+```
+
+The alias in an interface method signature was not resolved and then dropped, so the return
+type was read as an unqualified `Callback0`: a call had the type `main.Callback0<Int>`, or the
+implementation was rejected with `E_INTERFACE_METHOD_RETURN_MISMATCH` or
+`E_INTERFACE_METHOD_PARAM_MISMATCH`.  The same happened when two other modules both have a
+type of that name.  Aliases are now resolved as in functions and trait methods, for return and
+parameter types and for type arguments, always with the aliases of the module that declares
+the interface, also for an interface from another module or package.
+
+**An unqualified name is a type of the interface's own module, or of the type prelude**
+(spec §3.4, §7.1: an import binds a module, not its types).  An interface method accepted
+`P` for `l.P` when no type `P` was declared in its module, and picked one when several modules
+have it.  Functions, trait methods and fields of structs that are not generic never did.
+
+**Migration.**
+- A qualified type in an interface method signature that its module does not export, or an unknown
+  alias, is an error at the type now, as in a function: "module 'std.core' does not export type
+  'Nope'".  It was reported without a position, or not at all for a parameter.
+- An unqualified type of another module in an interface method signature no longer matches: the
+  implementation is rejected with one of the two codes above.  Write `l.P`.
+- A package that exports an interface with an aliased type in a method signature may have recorded no
+  module for that type: rebuild it.  The package format is unchanged, and no runtime boundary changed,
+  so `DRIFT_RT_ABI_VERSION` stays 23.
+
+**Not covered.**
+- The parent of an interface from another module (`interface J : l.I`) is still rejected
+  ("unknown nominal type").
+- An unqualified type name that nothing declares is still not reported at the signature, in
+  functions, traits and interfaces alike.
+
+Tests: `lang/tests/driver/test_interface_method_alias_types.py` (compiled and run, also with
+the interface from a package; also the rejected signatures).
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

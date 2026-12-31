@@ -338,6 +338,34 @@ def _generic_type_expr_from_parser(
 	)
 
 
+# Names a schema evaluation takes by themselves, in whatever module they stand: the type prelude (spec 3.4), the
+# fixed-width types and the raw-pointer constructors.
+_UNSCOPED_TYPE_NAMES = frozenset({
+	"Int", "Uint", "Byte", "Bool", "Float", "String", "Void", "Error", "Array", "Optional", "FnResult", "&", "&mut", "fn", "Self",
+	"Int32", "Uint32", "Uint64", "u64", "Ptr", "RawPtr",
+})
+
+
+def _interface_method_type_expr(typ: parser_ast.TypeExpr, *, module_id: str, type_params: list[str]) -> GenericTypeExpr:
+	"""
+	The schema form of a type in an interface method signature.
+
+	An unqualified name is a type of the interface's module (spec 7.1: an import
+	binds a module, not its types), and the schema says so. Without a module,
+	`TypeTable._eval_generic_type_expr` takes a type of that name from any other
+	module that has one.
+	"""
+	def _pin(expr: GenericTypeExpr) -> GenericTypeExpr:
+		if expr.param_index is not None:
+			return expr
+		mod = expr.module_id
+		if mod is None and expr.name not in _UNSCOPED_TYPE_NAMES:
+			mod = module_id
+		return replace(expr, args=[_pin(a) for a in expr.args], module_id=mod)
+
+	return _pin(_generic_type_expr_from_parser(typ, type_params=type_params))
+
+
 def _build_interface_method_schemas(
 	interface_def: parser_ast.InterfaceDef,
 	*,
@@ -392,7 +420,7 @@ def _build_interface_method_schemas(
 			method_param_schemas.append(
 				InterfaceParamSchema(
 					name=p.name,
-					type_expr=_generic_type_expr_from_parser(p.type_expr, type_params=combined_type_params),
+					type_expr=_interface_method_type_expr(p.type_expr, module_id=module_id, type_params=combined_type_params),
 				)
 			)
 		# Phase 1 v3 of terminal-`throws`: interface methods may use any of
@@ -408,7 +436,7 @@ def _build_interface_method_schemas(
 		if method_declared_terminal_throws:
 			method_return_type: Optional[GenericTypeExpr] = None
 		else:
-			method_return_type = _generic_type_expr_from_parser(m.return_type, type_params=combined_type_params)
+			method_return_type = _interface_method_type_expr(m.return_type, module_id=module_id, type_params=combined_type_params)
 		method_schema = InterfaceMethodSchema(
 			name=m.name,
 			params=method_param_schemas,
@@ -4180,6 +4208,13 @@ def parse_drift_workspace_to_hir(
 				# Method signatures as well: the impl-conformance check, trait calls and
 				# the package encoder read them in modules that have other aliases.
 				for msig in getattr(tr, "methods", []) or []:
+					for p in getattr(msig, "params", []) or []:
+						_resolve_type_expr_in_file(path, file_aliases, p.type_expr)
+					_resolve_type_expr_in_file(path, file_aliases, getattr(msig, "return_type", None))
+			for iface in getattr(prog, "interfaces", []) or []:
+				# The method schemas keep only the resolved module of a type, so an alias
+				# left here is lost (`_generic_type_expr_from_parser`).
+				for msig in getattr(iface, "methods", []) or []:
 					for p in getattr(msig, "params", []) or []:
 						_resolve_type_expr_in_file(path, file_aliases, p.type_expr)
 					_resolve_type_expr_in_file(path, file_aliases, getattr(msig, "return_type", None))

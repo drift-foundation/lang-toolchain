@@ -1,0 +1,4 @@
+// Expected: "unknown type 'Nope'" at the parameter.  Observed: NotImplementedError "LLVM codegen v1: unsupported param type id".
+module main;
+fn mk(i: Optional<Nope>) nothrow -> Int { return 1; }
+pub fn main() nothrow -> Int { return 42; }

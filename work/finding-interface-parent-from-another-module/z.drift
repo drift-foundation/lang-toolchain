@@ -1,0 +1,3 @@
+module z;
+export { I };
+pub interface I { fn i(self: &Self) nothrow -> Int }
