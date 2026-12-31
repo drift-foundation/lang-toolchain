@@ -4514,6 +4514,7 @@ def parse_drift_workspace_to_hir(
 					_mid,
 					_i.name,
 					list(getattr(_i, "type_params", []) or []),
+					decl_loc=getattr(_i, "loc", None),
 				)
 				interface_type_params = list(getattr(_i, "type_params", []) or [])
 				parent_exprs = [
@@ -6140,6 +6141,7 @@ def _lower_parsed_program_to_hir(
 				module_id,
 				i.name,
 				list(getattr(i, "type_params", []) or []),
+				decl_loc=getattr(i, "loc", None),
 			)
 			interface_type_params = list(getattr(i, "type_params", []) or [])
 			parent_exprs = [

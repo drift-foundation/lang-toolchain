@@ -350,14 +350,22 @@ def analyze_non_retaining_params(
 				if idx is not None:
 					_mark_retain(idx)
 				return
-			for field_name in getattr(expr, "__dataclass_fields__", {}) or {}:
-				val = getattr(expr, field_name, None)
-				if isinstance(val, H.HExpr):
-					_walk_expr(val)
-				elif isinstance(val, list):
-					for item in val:
-						if isinstance(item, H.HExpr):
-							_walk_expr(item)
+			_walk_children(expr)
+
+		def _walk_children(node: object) -> None:
+			"""Every expression and statement directly in a node that has no case of its own.
+
+			A use that this walk does not see would count as no use, and prove the param non-retaining. So a form without
+			a case is walked field by field, through the parts that are neither (an f-string hole, a map entry)."""
+			for field_name in getattr(node, "__dataclass_fields__", {}) or {}:
+				val = getattr(node, field_name, None)
+				for item in val if isinstance(val, (list, tuple)) else [val]:
+					if isinstance(item, H.HExpr):
+						_walk_expr(item)
+					elif isinstance(item, H.HStmt):
+						_walk_stmt(item)
+					elif type(item).__module__ == H.__name__ and hasattr(item, "__dataclass_fields__"):
+						_walk_children(item)
 
 		def _walk_stmt(stmt: H.HStmt) -> None:
 			if isinstance(stmt, H.HBlock):
@@ -397,10 +405,11 @@ def analyze_non_retaining_params(
 						_walk_stmt(st)
 			elif isinstance(stmt, H.HThrow):
 				_walk_expr(stmt.value)
-			elif isinstance(stmt, H.HMatchExpr):
+			elif isinstance(stmt, H.HExpr):
 				_walk_expr(stmt)
-			elif isinstance(stmt, H.HTryExpr):
-				_walk_expr(stmt)
+			else:
+				# `assert` and whatever statement is added later.
+				_walk_children(stmt)
 
 		body = getattr(typed_fn, "body", None)
 		if body is not None:

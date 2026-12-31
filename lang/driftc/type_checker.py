@@ -14805,6 +14805,9 @@ class TypeChecker:
 				return
 			if not _is_borrowed_aggregate_type(arg_ty):
 				return
+			if (target_module, target_name) in (("std.core.arc", "arc"), ("std.runtime", "type_box")):
+				# The shared-storage check rejects this with the path to the reference, whatever the depth.
+				return
 			param_td = self.type_table.get(param_ty)
 			if param_td.kind is TypeKind.REF:
 				return

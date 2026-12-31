@@ -225,9 +225,10 @@ class ConstructIfaceBorrowed(MInstr):
 	caller keeps owning; the fat value's flag byte carries the BORROWED bit
 	so its drop is a complete no-op (no payload destroy, no free). Emitted
 	only for checker-recorded `borrowed_iface_coercions` — the view temp is
-	compiler-synthesized and used exclusively in `&temp` argument position,
-	so it can never escape its constructing frame as an owned value
-	(interfaces are non-Copy; no move-through-ref)."""
+	compiler-synthesized and used exclusively in `&temp` argument position.
+	Interfaces are non-Copy, so only a `&mut` parameter could move it out
+	(`mem.replace`); `stage1/shared_storage.py` rejects handing a view to a
+	parameter that lets the value out."""
 	dest: ValueId
 	iface_ty: TypeId
 	data_ref: ValueId

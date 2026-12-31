@@ -1674,25 +1674,15 @@ block, and `*out = Optional::Some(&h)`, `xs.push(p)`, `mem.replace(o, ..)` and
   programs and the rest of the file are unchanged.
 
 **Not covered.**
-- Shared ownership.  A store through one handle to shared storage is not seen through a
-  second handle when a callee made the second handle and handed it out some other way
-  than as its result for that argument (a struct that holds an `Arc` and a clone of it,
-  the two halves of a channel): the analysis does not know that the two handles reach the
-  same storage.  Both programs below are accepted, and each reads `h` after its scope has
-  ended.  With a channel:
-  `var halves = conc.channel<type Optional<&Handle>>(); if true { val h = Handle(tag = 42); val tx = halves.take_sender(); val _ = tx.send(Optional::Some(&h)); } var rx = halves.take_receiver();`
-  followed by `rx.recv()`.  With `core.Arc`, where `pair()` returns a struct with an
-  `Arc<Cell<Optional<&Handle>>>` in `keep` and a clone of it in `spare`, and `take_spare`
-  moves the clone out:
-  `var p = pair(); if true { val h = Handle(tag = 42); val b = take_spare(p); b.get().set(Optional::Some(&h)); }`
-  followed by a read through `p.keep`.  A clone that the function itself makes, or that a
-  callee makes from its parameter (`val b = dup(a);`), is seen: the store through `b` is
-  reported as a store in `a`.
-  For the same reason one program gets different answers in different modes:
-  `fn make() nothrow -> conc.Receiver<Optional<&Handle>> { var halves = conc.channel<type Optional<&Handle>>(); val tx = halves.take_sender(); val h = Handle(tag = 42); val _ = tx.send(Optional::Some(&h)); return halves.take_receiver(); }`
-  is rejected by a build from source (through the summaries of the instances, not by
-  design) and accepted by a check-only run and by a build against the stdlib package.
-  It must be rejected in all three; that needs the handles to be known as one storage.
+- Shared ownership (known as H1): **closed by the rule that shared storage holds no
+  reference**, see "An `Arc` can no longer hold a reference" below.  This analysis does
+  not know that two handles reach the same storage when a callee made the second handle
+  and handed it out some other way than as its result for that argument (a struct that
+  holds an `Arc` and a clone of it, the two halves of a channel), so a store through one
+  handle is not seen through the other.  No such store can be written any more: an `Arc`
+  over a type that stores a reference, `Arc<Cell<Optional<&Handle>>>` or
+  `conc.channel<type Optional<&Handle>>()`, is itself an error, in a check-only run, in a
+  build from source and in a build against the stdlib package alike.
 - A borrowed view that keeps a raw pointer instead of a `&T` (`std.runtime.ScopeGuard<T>`
   and similar): the analysis treats a raw pointer as an alias, not as a borrow.  A
   reference result built from a raw pointer of unknown provenance is accepted in `unsafe`
@@ -2233,6 +2223,103 @@ what they expect is unchanged.  `stage1/test_ast_to_hir_try_throw.py` pins a bar
 as a read and an explicit `move` as the move.  The tests that pin the payload version
 (`driver/test_package_payload_version.py`, `driver/test_driftc_package_v0.py`,
 `packages/test_package_v0_determinism.py`) have 4, and version 3 is among the refused.
+
+### An `Arc` can no longer hold a reference
+
+**LANGUAGE_BUG: safe code could read freed memory through shared storage.**  An `Arc` can
+outlive any one scope and its owners see each other's writes.  A reference that one owner
+put in could be read by another after its referent was gone, and nothing tied the two
+handles together:
+
+```drift
+var halves = conc.channel<type Optional<&Array<Int>>>();
+var rx = halves.take_receiver();
+{ val tx = halves.take_sender(); val b = [42, 1, 2]; val _ = tx.send(Optional::Some(&b)); }
+match rx.recv() { .. }		// read `b` after it was destroyed: abort (rc 134)
+```
+
+The value in shared storage must now be `Unborrowed` (spec §5.14.1, §5.10.1): it stores
+no reference.  All of these report `E_SHARED_HOLDS_REFERENCE`:
+
+- **`Arc<T>` and `ConstArc<T>`**, wherever the type appears, also inside another type:
+  `Sender`, `Receiver`, `VirtualThread`, `Future`, a struct of the program or of a
+  package.  The message names the library type and leads to the reference:
+  `'ChannelHalves<Optional<&Array<Int>>>' keeps its value in shared storage (Arc), and that value holds a reference: Optional<&Array<Int>> -> &Array<Int>. Shared storage can outlive the scope the reference points into. Keep the owned value there (Array<Int>, or Arc<Array<Int>>), or an index or a key`,
+  `'Arc<Slot>' cannot hold a reference: Slot -> field 'v' -> Optional<&Array<Int>> -> &Array<Int>. ..`.
+- **`std.runtime`'s `type_box<T>` and `set<T>` of the global and the thread registry**,
+  which hide the type of what they keep.
+- **An interface value made from a value that stores a reference** (spec §6.9).  Its type
+  does not show the reference, so it does not escape: it may be used where it is made,
+  moved to another local, borrowed, and passed to a parameter that does not keep it, but
+  not returned or stored.  The error is at the conversion.  A parameter of an interface
+  type is known not to keep its argument if the function only calls its methods, moves it
+  to a local, borrows it, or passes it on to such a parameter; an interface method called
+  through an interface value, a function value and a constructor keep it.
+- **`&mut Concrete` passed for a `&mut Interface` parameter that lets the value out**, by
+  `mem.replace` for example.  The argument becomes a view of the caller's storage, so this
+  read freed memory whatever `Concrete` stores.  A parameter that only calls methods takes
+  such a view as before.
+
+The analysis that tells whether a function keeps a callback parameter now sees one kept
+in a map literal, in an `assert` or in an f-string hole.  Before, such a function was
+taken not to keep it, and a callback that captured a reference by `copy` could be handed
+to it.
+
+What a type only *names* does not count.  A callback, a function type or an interface
+whose parameters are references stores none, so an `Arc<App>` whose `App` holds
+`Callback2<&Request, &mut Context, R>` values works as before, and so does
+`Arc<Router<&Request>>` with only callbacks inside.  A raw pointer does not count;
+`std.mem.RawBuffer<T>` and `std.mem.MaybeUninit<T>` count their `T`.  `MutexGuard`,
+`JsonCursor` and the borrowing iterators hold a reference.  The test is the one that
+`captures(share x)` uses (`TypeTable.stores_ref`).
+
+Where it is checked (`lang/driftc/stage1/shared_storage.py`): the signatures and bodies of
+functions as written; the declarations, so that an unused struct field, variant field or
+interface method signature is an error too and a package that declares one is not written;
+and each instance of a generic function, where the error is in the generic function and
+notes lead to the call.  One error per distinct `Arc` type in a function: a
+type with several gets one for each, as in `'Arc<Optional<&Int>>' in 'Pair<&Int>' cannot
+hold a reference: Optional<&Int> -> &Int`.  The check runs after the capture checks and the return and store rules, on a program that both accept, so
+those keep their messages (a `share` capture of an `Arc<Optional<&T>>` in a spawned
+callback is still `E_ESCAPE_REF_CAPTURE`).  Two errors of the type checker come first as
+well: `core.const_arc(v)` of a value with a reference is "not `Frozen`", and a struct with
+a direct `&T` field given to a registry is the
+`borrowed aggregate argument cannot flow through retaining parameter` error.  For
+`core.arc(view)` and `type_box(view)` the new error replaces that one.
+
+No `require` clause was added to `Arc`: generic code that makes an `Arc<T>` needs no
+change, and the package format is the same.  `Unborrowed` cannot be written in a
+`require` clause yet.
+
+**Migration.**  `Arc<T>` and the types built on it (`Sender`, `Receiver`,
+`VirtualThread`, `Future`), `type_box` and the global and thread registries reject a `T`
+that contains a `&` anywhere inside.  Callbacks that *take* references are not affected.
+An interface value made from a struct that holds a reference can no longer be returned or
+stored, nor can one be taken out of a `&mut Interface` parameter that was given a `&mut`
+to a concrete value.  If you get `E_SHARED_HOLDS_REFERENCE`, share the owned value (`Arc<Config>` or
+`ConstArc<Config>` instead of a `&Config` field), send it with `move`, or keep an index or
+a key.  A program that was sound because the `Arc` never left the scope of the referent is
+rejected as well; so is an `Arc` that holds a reference to an entry of the global
+registry, although such an entry is never removed: register an `Arc<Cfg>` and share that.
+Nothing in this repository had to change.
+
+**Not covered.**  A type alias or a trait method signature that names such an `Arc` and
+that nothing uses is accepted; a function that uses it, or implements the method, is
+rejected.  Unsafe code that keeps values behind a raw pointer must itself see to it that
+they do not outlive what they borrow from.  A function that gets `&Concrete`, passes it
+for a `&Interface` parameter and returns the `&Interface` it gets back returns a reference
+to a temporary view: accepted, as before this change, and it crashes.
+
+Refactor-triggers scan (`doc/refactor_triggers.md`): no entry fires.  The nearest,
+"Consolidate borrow-checker walkers", is about the walkers of `borrow_checker_pass.py`;
+the new rule judges types and has no walker there.
+
+No runtime boundary changed, so `DRIFT_RT_ABI_VERSION` stays 23.
+
+Tests: `lang/tests/driver/test_shared_storage_holds_no_reference.py` (rejected programs,
+accepted ones compiled and run, generic instances, packages),
+`lang/tests/stage1/test_shared_storage.py` (each kind of type) and the Valgrind lane over
+accepted programs, `lang/tests/memcheck/test_shared_storage_holds_no_reference.py`.
 
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 

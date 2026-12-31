@@ -135,6 +135,7 @@ from lang.driftc.call_contract import intrinsic_call_issues
 from lang.driftc.stage1.lambda_validate import validate_lambdas_non_retaining
 from lang.driftc.stage1.non_retaining_analysis import analyze_non_retaining_params
 from lang.driftc.stage1.ref_origins import TOOLCHAIN_PACKAGES, analyze_ref_origins, origin_summaries_problem, package_functions_to_check_again
+from lang.driftc.stage1.shared_storage import ProgramView, SharedStorageChecker, check_shared_storage
 from lang.driftc.stage2 import HIRToMIR, make_builder, mir_nodes as M
 from lang.driftc.stage2.mir_lowering_error import MirLoweringError
 from lang.driftc.stage2.ownership_normalization import normalize_ownership_mir
@@ -4300,6 +4301,7 @@ def compile_stubbed_funcs(
 			# type with a primary `Arc<...>` (or `Optional<Arc<...>>`)
 			# suggestion.
 			type_checker.validate_no_recursive_value_types(diagnostics=type_diags)
+			type_diags.extend(SharedStorageChecker(shared_type_table).check_declarations())
 		if module_exports is not None:
 			interface_impls: list[ImplMeta] = []
 			for exp in module_exports.values():
@@ -5114,6 +5116,7 @@ def compile_stubbed_funcs(
 						if _is_fat_arc_intrinsic_type_args(type_args):
 							continue
 						_helper_handle = _request_instantiation(_helper_key, type_args)
+						inst_requested_by.setdefault(_helper_handle.fn_id, (_helper_handle, caller_fn_id, csid, None))
 						if isinstance(csid, int):
 							arc_helper_inst_fn_by_callsite[(caller_fn_id, csid)] = _helper_handle.fn_id
 					continue
@@ -5136,7 +5139,8 @@ def compile_stubbed_funcs(
 						# Mirror the callsite-keyed fat-Arc skip.
 						if _is_fat_arc_intrinsic_type_args(type_args):
 							continue
-						_request_instantiation(_helper_key, type_args)
+						_helper_handle = _request_instantiation(_helper_key, type_args)
+						inst_requested_by.setdefault(_helper_handle.fn_id, (_helper_handle, caller_fn_id, None, node_id))
 					continue
 				_inst_handle = _request_instantiation(template_key, type_args)
 				inst_requested_by.setdefault(_inst_handle.fn_id, (_inst_handle, caller_fn_id, None, node_id))
@@ -6147,6 +6151,32 @@ def compile_stubbed_funcs(
 			fn_id = caller_id
 		return notes
 
+	def _validate_instance_storage(instances: list[TypedFn], diags: list[Diagnostic]) -> None:
+		"""Check that shared storage holds no reference in these instances (`stage1/shared_storage.py`).
+
+		This finds what no source function shows: an `Arc` that only the body of a generic function makes. The error is
+		reported where the reference first meets the storage; what the instance goes on to call with it is not."""
+		checker = SharedStorageChecker(shared_type_table)
+		by_id = {typed_fn.fn_id: typed_fn for typed_fn in instances}
+		found = {fn_id: checker.check_function(typed_fn, signatures_by_id.get(fn_id)) for fn_id, typed_fn in by_id.items()}
+		for fn_id, value_diags in checker.check_interface_values(by_id, lambda: ProgramView(typed_fns_by_id, *_prove_instance_params())).items():
+			found[fn_id].extend(value_diags)
+		def _explained_by_a_caller(fn_id: FunctionId) -> bool:
+			seen: set[FunctionId] = set()
+			while fn_id in inst_requested_by and fn_id not in seen:
+				seen.add(fn_id)
+				fn_id = inst_requested_by[fn_id][1]
+				if found.get(fn_id):
+					return True
+			return False
+
+		first = [fn_id for fn_id, fn_diags in found.items() if fn_diags and not _explained_by_a_caller(fn_id)]
+		# What destroys a value is instantiated for its type, not for a call: some other instance made that value.
+		for fn_id in [fn_id for fn_id in first if fn_id in inst_requested_by] or first:
+			for diag in found[fn_id]:
+				diags.append(diag)
+				diags.extend(_instantiation_notes(fn_id))
+
 	def _validate_instance_captures(diags: list[Diagnostic]) -> None:
 		"""Check the captures of boxed callbacks in the instances type-checked since the last call.
 
@@ -6190,10 +6220,17 @@ def compile_stubbed_funcs(
 				if key not in reported:
 					reported.add(key)
 					group.extend(_instantiation_notes(instance.fn_id))
-		pending_capture_checks.clear()
 		for group in found.values():
 			diags.extend(group)
+		if not found:
+			_validate_instance_storage(pending_capture_checks, diags)
+		pending_capture_checks.clear()
 
+	if pass1_state is None and not _has_error(checked.diagnostics):
+		# The driver's Pass 1 has done this when it hands over its typed functions.
+		instance_ids = {handle.fn_id for handle in inst_cache.values()}
+		source_fns = {fn_id: typed_fn for fn_id, typed_fn in typed_fns_by_id.items() if fn_id not in instance_ids}
+		checked.diagnostics.extend(check_shared_storage(source_fns, signatures_by_id, type_table=shared_type_table, semantic_world=semantic_world))
 	if not _has_error(checked.diagnostics):
 		_validate_instance_captures(checked.diagnostics)
 	if any(d.severity == "error" for d in checked.diagnostics):
@@ -12605,6 +12642,8 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 		# and before the emit/consumer branches; errors below abort the build
 		# (the `if type_diags:` gate) so it never double-runs with the helper path.
 		type_checker.validate_no_recursive_value_types(diagnostics=type_diags)
+		# Declarations that put a reference into an `Arc`. Here a package producer gets the error too, before it writes the package.
+		type_diags.extend(SharedStorageChecker(type_table).check_declarations())
 	module_ids: dict[object, int] = {None: 0}
 	signatures_by_id_all: Mapping[FunctionId, FnSignature] = ChainMap(
 		external_signatures_by_id,
@@ -13306,6 +13345,13 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 				_code_suffix = f" [{d.code}]" if getattr(d, "code", None) else ""
 				print(f"{_diag_label(d, source_path)}:{loc}: {d.severity}: {d.message}{_code_suffix}", file=sys.stderr)
 		return 1
+
+	# Shared storage holds no reference (`stage1/shared_storage.py`): the value in an `Arc`, a registry or a `TypeBox`,
+	# and an interface value that leaves the function it is made in. Instances of generic functions follow below.
+	shared_diags = check_shared_storage(typed_fns, signatures_by_id_all, type_table=type_table, semantic_world=semantic_world)
+	if shared_diags:
+		type_diags.extend(shared_diags)
+		return _report_type_diags()
 
 	# `--emit-package` serializes `_pre_typecheck_hirs`, a deep-copy of the
 	# HIR taken BEFORE type-checking (see the snapshot site above). The

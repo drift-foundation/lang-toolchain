@@ -13,6 +13,61 @@ class LambdaValidationResult:
 	diagnostics: list
 
 
+def callee_param(call: object, *, arg_index: int | None = None, kw_name: str | None = None, signatures_by_id, call_resolutions) -> tuple[object, int] | None:
+	"""The function a call resolves to and the index of the param this
+	argument lands in; None if either is not known. The callee is found
+	via call_resolutions, mirroring
+	`non_retaining_analysis._resolve_sig_for_call`."""
+	from lang.driftc.method_registry import CallableDecl
+	from lang.driftc.method_resolver import MethodResolution
+
+	if signatures_by_id is None or call_resolutions is None:
+		return None
+	res = call_resolutions.get(getattr(call, "node_id", -1))
+	decl = res.decl if isinstance(res, MethodResolution) else res
+	if not isinstance(decl, CallableDecl) or decl.fn_id is None:
+		return None
+	sig = signatures_by_id.get(decl.fn_id)
+	if sig is None:
+		return None
+	if kw_name is not None:
+		if not sig.param_names or kw_name not in sig.param_names:
+			return None
+		return decl.fn_id, sig.param_names.index(kw_name)
+	if arg_index is None:
+		return None
+	return decl.fn_id, arg_index + 1 if getattr(sig, "is_method", False) else arg_index
+
+
+def param_level_local(fn_id: object, idx: int, *, signatures_by_id, semantic_world=None) -> bool:
+	"""True iff the param is PROVEN LOCAL/IMMEDIATE by the non-retaining
+	analysis.
+
+	Production writes the analysis results to the SemanticWorld
+	OVERLAY only (`analyze_non_retaining_params` does not mutate
+	FnSignature objects when a world is present), so the overlay is
+	the authority when available — same split as
+	`borrow_checker_pass._effective_escape_level`."""
+	from lang.driftc.borrow_checker import EscapeLevel
+
+	try:
+		if semantic_world is not None:
+			lvl = semantic_world.effective_param_escape_level(fn_id, idx)
+		else:
+			lvl = signatures_by_id[fn_id].effective_param_escape_level(idx)
+	except Exception:
+		return False
+	return lvl in (EscapeLevel.IMMEDIATE, EscapeLevel.LOCAL)
+
+
+def param_proved_local(call: object, *, arg_index: int | None = None, kw_name: str | None = None, signatures_by_id, call_resolutions, semantic_world=None) -> bool:
+	"""True iff the callee param this argument lands in is PROVEN
+	LOCAL/IMMEDIATE. Any resolution failure means unproven —
+	conservative reject."""
+	param = callee_param(call, arg_index=arg_index, kw_name=kw_name, signatures_by_id=signatures_by_id, call_resolutions=call_resolutions)
+	return param is not None and param_level_local(*param, signatures_by_id=signatures_by_id, semantic_world=semantic_world)
+
+
 def validate_lambdas_non_retaining(
 	node: H.HNode,
 	*,
@@ -172,10 +227,6 @@ def validate_lambdas_non_retaining(
 		leave the frame, which is exactly the use-after-scope this gate
 		exists to stop.
 		"""
-		from lang.driftc.borrow_checker import EscapeLevel as _EL
-		from lang.driftc.method_registry import CallableDecl as _CDecl
-		from lang.driftc.method_resolver import MethodResolution as _MRes
-
 		wrapper_nodes: list[tuple[H.HCall, H.HLambda]] = []
 		receiver_wrap_ids: set[int] = set()
 		local_arg_wrap_ids: set[int] = set()
@@ -195,51 +246,8 @@ def validate_lambdas_non_retaining(
 				inner = call.kwargs[0].value
 			return inner
 
-		def _fn_and_sig_for_call(call: object):
-			"""Callee (FunctionId, FnSignature) via call_resolutions, mirroring
-			`non_retaining_analysis._resolve_sig_for_call`. (None, None) → unproven."""
-			if signatures_by_id is None or call_resolutions is None:
-				return None, None
-			res = call_resolutions.get(getattr(call, "node_id", -1))
-			if isinstance(res, _CDecl):
-				if res.fn_id is None:
-					return None, None
-				return res.fn_id, signatures_by_id.get(res.fn_id)
-			if isinstance(res, _MRes):
-				if res.decl.fn_id is not None:
-					return res.decl.fn_id, signatures_by_id.get(res.decl.fn_id)
-				return None, None
-			return None, None
-
 		def _param_proved_local(call: object, *, arg_index: int | None = None, kw_name: str | None = None) -> bool:
-			"""True iff the callee param this argument lands in is PROVEN
-			LOCAL/IMMEDIATE by the non-retaining analysis. Any resolution
-			failure means unproven — conservative reject.
-
-			Production writes the analysis results to the SemanticWorld
-			OVERLAY only (`analyze_non_retaining_params` does not mutate
-			FnSignature objects when a world is present), so the overlay is
-			the authority when available — same split as
-			`borrow_checker_pass._effective_escape_level`."""
-			fn_id, sig = _fn_and_sig_for_call(call)
-			if sig is None:
-				return False
-			if kw_name is not None:
-				if not sig.param_names or kw_name not in sig.param_names:
-					return False
-				idx = sig.param_names.index(kw_name)
-			elif arg_index is not None:
-				idx = arg_index + 1 if getattr(sig, "is_method", False) else arg_index
-			else:
-				return False
-			try:
-				if semantic_world is not None and fn_id is not None:
-					lvl = semantic_world.effective_param_escape_level(fn_id, idx)
-				else:
-					lvl = sig.effective_param_escape_level(idx)
-			except Exception:
-				return False
-			return lvl in (_EL.IMMEDIATE, _EL.LOCAL)
+			return param_proved_local(call, arg_index=arg_index, kw_name=kw_name, signatures_by_id=signatures_by_id, call_resolutions=call_resolutions, semantic_world=semantic_world)
 
 		def _scan_call_arg(call: object, arg: object, *, arg_index: int | None = None, kw_name: str | None = None) -> None:
 			"""Classify one argument of a non-wrapper call, then descend."""

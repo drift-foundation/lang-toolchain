@@ -175,11 +175,11 @@ analysis neither accepts what it did not follow nor goes on without end.
 
 Not followed, and accepted: a callee that cannot be looked into is taken to
 call a closure it is handed with what it was handed, not with a local of its
-own; storage that two handles share
-(a clone of an `Arc` that a callee made and handed out some other way than
-as its result for that argument, the two halves of a channel) is not known
-to be one storage, so a store through one handle is not seen through the
-other.
+own. Storage that two handles share (a clone of an `Arc` that a callee made
+and handed out some other way than as its result for that argument, the two
+halves of a channel) is not known to be one storage, but no reference can be
+stored through either handle: `shared_storage.py` rejects an `Arc` over a type
+that stores one.
 """
 from __future__ import annotations
 

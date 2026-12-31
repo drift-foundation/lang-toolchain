@@ -9,6 +9,7 @@ small and extensible; TypeDef carries kind/name/params for inspection.
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, replace
 from enum import Enum, auto
 import sys
@@ -182,6 +183,8 @@ class InterfaceSchema:
 	parents: list[GenericTypeExpr]
 	parent_base_ids: list[TypeId]
 	methods: list["InterfaceMethodSchema"]
+	# Location of the declaration, as in `StructSchema.decl_loc`.
+	decl_loc: object | None = None
 
 
 @dataclass(frozen=True)
@@ -756,7 +759,7 @@ class TypeTable:
 				self.ensure_typevar(self.struct_type_param_ids[ty_id][idx], name=_tp_name)
 		return ty_id
 
-	def declare_interface(self, module_id: str, name: str, type_params: list[str] | None = None) -> TypeId:
+	def declare_interface(self, module_id: str, name: str, type_params: list[str] | None = None, *, decl_loc: object | None = None) -> TypeId:
 		"""Declare an interface nominal type."""
 		self._assert_not_frozen("declare_interface")
 		type_params = list(type_params or [])
@@ -786,6 +789,7 @@ class TypeTable:
 				parents=[],
 				parent_base_ids=[],
 				methods=[],
+				decl_loc=decl_loc,
 			)
 			if ty_id not in self.interface_type_param_ids:
 				owner = FunctionId(module="lang.__internal", name=f"__interface_{module_id}::{name}", ordinal=0)
@@ -815,6 +819,7 @@ class TypeTable:
 			parents=[],
 			parent_base_ids=[],
 			methods=[],
+			decl_loc=decl_loc,
 		)
 		if ty_id not in self.interface_type_param_ids:
 			owner = FunctionId(module="lang.__internal", name=f"__interface_{module_id}::{name}", ordinal=0)
@@ -1051,6 +1056,7 @@ class TypeTable:
 			parents=list(parents or []),
 			parent_base_ids=list(parent_base_ids or []),
 			methods=list(methods),
+			decl_loc=schema.decl_loc,
 		)
 		# Reject ambiguous method names across parents (and parent vs child).
 		base_schema = self.interface_bases.get(interface_id)
@@ -2576,6 +2582,14 @@ class TypeTable:
 		"""Return True if `ty` is Copy under MVP structural rules."""
 		status = self.copy_status(ty)
 		return bool(status)
+
+	def scratch_copy(self) -> "TypeTable":
+		"""A table with the same types under the same ids. Types made in the copy do not appear in this table."""
+		scratch = copy.copy(self)
+		for name, value in vars(self).items():
+			if isinstance(value, (dict, list, set)):
+				setattr(scratch, name, copy.copy(value))
+		return scratch
 
 	def contains_ref(self, ty: TypeId) -> ContainsRef:
 		"""

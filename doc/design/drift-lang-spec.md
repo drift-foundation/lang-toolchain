@@ -1395,6 +1395,8 @@ not abuse `share`.
   a new `Arc<T>` pointing to the same `ArcBox<T>`. `Arc.clone()`
   remains available as a method; `share` is the language-level
   spelling preferred for capture syntax (see §22.2.4).
+
+  `T` must be `Unborrowed` (§5.14.1). An `Arc` can outlive any one scope and its owners observe each other's writes, so a reference inside could be read after its referent is gone. The rule applies wherever `Arc<T>` is formed, also inside another type such as `Sender<T>`. To share data that is now borrowed, share its owner: `Arc<Config>`, not a struct with a `&Config` in an `Arc`.
 - **`String` is intentionally NOT `Share`.** Even though its
   representation uses shared backing under the hood, the user-facing
   semantic is value-like duplication. Forcing `String` into `Share`
@@ -1665,13 +1667,15 @@ Structural rules (compiler-known, auto-impl):
 - Borrowed view types (for example `ByteSlice`, `MutByteSlice`) are never `Unborrowed`.
 - Structs/variants/tuples/arrays are `Unborrowed` iff all field/element types
   are `Unborrowed`.
-- Generic containers are `Unborrowed` iff the container does not embed borrows
-  and all type arguments are `Unborrowed`.
+- A generic type is `Unborrowed` iff everything it stores is `Unborrowed`. A type argument that no part of the type stores does not matter.
+- A raw pointer (`Ptr<T>`, `RawPtr<T>`) is `Unborrowed` whatever `T` is. Unsafe code that keeps values of `T` behind one must itself ensure that they do not outlive what they borrow from.
+- `RawBuffer<T>` and `MaybeUninit<T>` store a `T`: they are `Unborrowed` iff `T` is.
+- A function type or interface type is `Unborrowed` whatever its parameter and result types are: they name what a call receives, not what the value holds. `Callback1<&Request, Int>` is `Unborrowed`. §6.9 governs an interface value made from a value that is not `Unborrowed`.
 - Function pointers are `Unborrowed` when non-capturing.
 - Closures are `Unborrowed` iff they capture no borrows and all by-value
   captures are `Unborrowed`.
 
-> **v1 status:** `Unborrowed` is spec-defined but not compiler-enforced in v1. No structural auto-impl checking is performed.
+> **Status:** the compiler enforces `Unborrowed` for the value in an `Arc<T>` (§5.10.1), for a value given to `std.runtime`'s registries, and for a value given to `type_box`. It cannot yet be written in a `require` clause.
 
 ---
 
@@ -1941,6 +1945,8 @@ all.push(Rect(w = 3.0, h = 5.0));
 ### 6.9. Ownership & RAII
 
 Interface values follow Drift ownership and move semantics.
+
+An interface value made from a value that is not `Unborrowed` is non-escaping, like a closure with borrowed captures (§22.2.3): it may be used where it is made or passed to a parameter that does not keep it, but not returned or stored.
 
 ### 6.10. Moving
 
@@ -4171,6 +4177,8 @@ This pattern mirrors `try/finally`: if any child throws, the scope cancels the r
 - Destructors run deterministically when each virtual thread ends, preserving RAII guarantees.
 - Containers backed by `RawBuffer` (`Array`, `Map`, etc.) behave identically on all threads.
 
+A channel's element type and a virtual thread's result type must be `Unborrowed`: both are kept in an `Arc`.
+
 #### 19.9.1. `Arc` / `Mutex` memory-order contract (`std.concurrent`)
 
 For shared-state primitives in `std.concurrent`, memory orders are pinned as:
@@ -4649,6 +4657,8 @@ captures:
    **Exception:** generic parameters bounded by `Fn1`/`FnN` traits infer `SCOPED`
    escape level, so borrowed-capture closures passed to Fn-bounded params are
    accepted without an explicit escape annotation.
+
+A closure that captures a value that is not `Unborrowed`, by `move`, `copy` or `share`, is non-escaping in the same way.
 
 Escape-level metadata is inferred from available bodies for same-unit calls and
 may be supplied by compiler metadata for separately compiled units.
