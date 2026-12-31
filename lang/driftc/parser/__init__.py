@@ -4177,6 +4177,12 @@ def parse_drift_workspace_to_hir(
 				_resolve_types_in_block(path, file_aliases, fn.body)
 			for tr in getattr(prog, "traits", []) or []:
 				_resolve_trait_expr_in_file(path, file_aliases, getattr(tr, "require", None).expr if getattr(tr, "require", None) is not None else None)
+				# Method signatures as well: the impl-conformance check, trait calls and
+				# the package encoder read them in modules that have other aliases.
+				for msig in getattr(tr, "methods", []) or []:
+					for p in getattr(msig, "params", []) or []:
+						_resolve_type_expr_in_file(path, file_aliases, p.type_expr)
+					_resolve_type_expr_in_file(path, file_aliases, getattr(msig, "return_type", None))
 			for impl in getattr(prog, "implements", []) or []:
 				_resolve_type_expr_in_file(path, file_aliases, impl.target)
 				_resolve_type_expr_in_file(path, file_aliases, getattr(impl, "trait", None), allow_traits=True)

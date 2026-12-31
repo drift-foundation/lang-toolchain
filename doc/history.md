@@ -2125,6 +2125,37 @@ Tests: `lang/tests/driver/test_local_callback_borrow_loans.py` (rejected uses; v
 compiled and run) and the Valgrind lane over the same program,
 `lang/tests/memcheck/test_local_callback_borrow_loans.py`.
 
+### A trait method signature names types through the import aliases of its module
+
+**LANGUAGE_BUG.**  With `import std.core as core`, this was rejected:
+
+```drift
+trait Mk { fn mk(self: Self) nothrow -> core.Callback0<Int> }
+implement Mk for W { fn mk(self: W) nothrow -> core.Callback0<Int> { ... } }
+```
+
+with `E_TRAIT_METHOD_RETURN_MISMATCH`, "expects core.Callback0<Int> but got
+std.core.Callback0<Int>", and a call of the method had a result type `main.Callback0<Int>`
+that does not exist.  Aliases were resolved in function and implementation signatures and in
+the `require` clause of a trait, but not in the signatures of its methods.  They are now, for
+return and parameter types and for type arguments (`Array<core.X>`, `&core.X`), always with
+the aliases of the module that declares the trait.  This covers a call through a type
+parameter bounded by the trait, and a trait from another module or package.
+
+The check of an implementation against its trait also read an unqualified type argument of an
+imported generic in the generic's module: in `trait Echo { fn echo(self: &Self) nothrow -> l.Box<S> }`
+it took `S` for `l.S` when `l` has a type of that name.  `S` is the type of the trait's module,
+as in any other signature.
+
+**Migration.**  A type in a trait method signature that its module does not export, or an
+unknown alias, is an error at the trait now, also when nothing implements the trait; it was
+accepted silently.  A package that exports a trait with an aliased type in a method signature
+recorded the wrong module for that type: rebuild it.  The package format is unchanged, and no runtime boundary changed, so
+`DRIFT_RT_ABI_VERSION` stays 23.
+
+Tests: `lang/tests/driver/test_trait_method_alias_types.py` (compiled and run; also the
+rejected signatures).
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

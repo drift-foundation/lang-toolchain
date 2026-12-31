@@ -2369,17 +2369,13 @@ class TypeChecker:
 					if idx < len(trait_args):
 						type_params[tp_name] = trait_args[idx]
 				def _resolve_trait_method_type(raw_expr: object) -> TypeId:
-					expr_mod = getattr(raw_expr, "module_id", None)
-					expr_alias = getattr(raw_expr, "module_alias", None)
-					resolve_mod = expr_mod
-					if resolve_mod is None and isinstance(expr_alias, str) and expr_alias:
-						resolve_mod = expr_alias
-					if resolve_mod is None:
-						resolve_mod = trait_module_for_types
+					# The trait's module is the context of the whole signature. A qualified
+					# name carries its own `module_id`; an unqualified type argument of it
+					# (`l.Box<S>`) still names a type of the trait's module.
 					return resolve_opaque_type(
 						raw_expr,
 						self.type_table,
-						module_id=resolve_mod,
+						module_id=trait_module_for_types,
 						type_params=type_params,
 					)
 				expected_params: list[TypeId] = []
