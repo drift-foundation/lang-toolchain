@@ -218,7 +218,6 @@ class BorrowChecker:
 	binding_types: Optional[Dict[int, TypeId]] = None
 	binding_mutable: Optional[Dict[int, bool]] = None
 	binding_names: Optional[Dict[int, str]] = None
-	module_id: Optional[str] = None
 	signatures_by_id: Optional[Mapping[FunctionId, FnSignature]] = None
 	semantic_world: Optional[Any] = None
 	call_resolutions: Optional[Mapping[int, object]] = None
@@ -954,10 +953,6 @@ class BorrowChecker:
 		# - diagnostics/readability (param vs local),
 		# - avoiding accidental overlaps if/when we introduce nested binding scopes.
 		param_ids = set(getattr(typed_fn, "param_bindings", []) or [])
-		if hasattr(typed_fn, "binding_names"):
-			for bid, name in typed_fn.binding_names.items():
-				if name == "self" and bid not in param_ids:
-					param_ids.add(bid)
 		binding_place_kind = getattr(typed_fn, "binding_place_kind", None)
 		fn_types = {}
 		for bid, ty in typed_fn.binding_types.items():
@@ -999,7 +994,6 @@ class BorrowChecker:
 			call_info_by_callsite_id=getattr(typed_fn, "call_info_by_callsite_id", None),
 			expr_types=getattr(typed_fn, "expr_types", None),
 			base_lookup=base_lookup,
-			module_id=getattr(getattr(typed_fn, "fn_id", None), "module", None),
 			fn_name=function_symbol(typed_fn.fn_id) if isinstance(getattr(typed_fn, "fn_id", None), FunctionId) else None,
 			enable_auto_borrow=enable_auto_borrow,
 			local_const_binding_ids=local_const_bids,
@@ -1056,12 +1050,6 @@ class BorrowChecker:
 		if place.base.kind is PlaceKind.GLOBAL:
 			return PlaceState.VALID
 		if place.base.local_id in self.local_const_binding_ids:
-			return PlaceState.VALID
-		if self.module_id is not None:
-			const_sym = f"{self.module_id}::{place.base.name}"
-			if self.type_table.lookup_const(const_sym) is not None:
-				return PlaceState.VALID
-		if place.base.name == "self":
 			return PlaceState.VALID
 		if place in state.place_states:
 			return state.place_states[place]
@@ -3380,7 +3368,7 @@ class BorrowChecker:
 		# Parameters are initialized at function entry, and so is what a lambda body captured.
 		entry_state = _FlowState()
 		for base in self.fn_types.keys():
-			if base.kind in (PlaceKind.PARAM, PlaceKind.CAPTURE) or base.name == "self":
+			if base.kind in (PlaceKind.PARAM, PlaceKind.CAPTURE):
 				entry_state.place_states[Place(base)] = PlaceState.VALID
 		for cap in self.lambda_captures:
 			# A place captured `&` stays borrowed by the enclosing function for the whole body: the body may read and

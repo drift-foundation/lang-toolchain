@@ -1,0 +1,5 @@
+module main;
+const n: Int = 3;
+fn f(n: Int) nothrow -> Int { return n; }
+fn g() nothrow -> Int { val n = 7; return n; }
+pub fn main() nothrow -> Int { return f(7) * 10 + g(); }

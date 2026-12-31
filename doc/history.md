@@ -2321,6 +2321,44 @@ accepted ones compiled and run, generic instances, packages),
 `lang/tests/stage1/test_shared_storage.py` (each kind of type) and the Valgrind lane over
 accepted programs, `lang/tests/memcheck/test_shared_storage_holds_no_reference.py`.
 
+### `self` is checked for use after move like any other name
+
+**LANGUAGE_BUG (use after move from safe code).**  The borrow checker took every place
+rooted in a binding named `self` for valid, whatever had happened to it.  A method could
+move its receiver and go on using it:
+
+```drift
+implement D { pub fn twice(self: D) nothrow -> Int { val a = eat(move self); return a * 10 + self.s.byte_length(); } }
+```
+
+This compiled and aborted (`String tombstone observed`).  It is
+`cannot borrow from moved or uninitialized 'self'` now, or `use after move of 'self'` where
+the later use is a read, a write or a second move: the errors that a parameter of any other
+name always got.  The name has no special meaning to the check any more; `self` starts out
+initialized because it is a parameter, or because a lambda captured it.
+
+- **By-value receiver**: any use after `move self`, on every path that can reach it (a loop,
+  a `catch` arm, one side of an `if`), and in a lambda body that owns `self`.
+- **Reference receiver**: a boxed lambda without a `captures(...)` list that uses `self` as a
+  whole (`run(| | => peek(self))`, `inc(self)`) moves the reference into the callback, for
+  `&self` as for `&mut self`.  A later `self.n`, `self.n = 3` or a second such lambda went
+  through an emptied reference and crashed; it is `use after move of 'self'`.
+- **Names of module constants**: a local or parameter with the name of a `const` of the same
+  module was exempt in the same way, and is checked now.
+
+**Migration.**  Use `self` before the move, or assign it again (`var self: D`) first.  For a
+`&self` method that uses `self` after a boxed lambda did, write
+`captures(copy self)` in the lambda.  For `&mut self`, do what needs `self` before the
+callback takes it, or use an immediately invoked lambda, which only borrows it.
+No `.drift` file in the tree needed a change.
+
+No runtime boundary or package format changed, so `DRIFT_RT_ABI_VERSION` stays 23 and
+`PAYLOAD_VERSION` stays 4.
+
+Tests: `lang/tests/driver/test_use_after_move_of_self.py` (rejected uses, each beside the
+same code with another name; valid ones compiled and run) and the Valgrind lane over the
+same program, `lang/tests/memcheck/test_use_after_move_of_self.py`.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`
