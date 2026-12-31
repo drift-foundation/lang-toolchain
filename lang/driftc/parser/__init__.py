@@ -2372,6 +2372,7 @@ def parse_drift_files_to_hir(
 		package_id=package_id,
 	)
 	_reject_non_trait_requires(prog, module_id=module_id, type_table=table, diagnostics=diags)
+	_settle_impl_aliases(table, diags)
 	requires_by_fn, requires_by_struct = _collect_requires_for_module(table, module_id)
 	origins = {fn_id: path for fn_id in func_hirs.keys()}
 	module = ModuleLowered(
@@ -4702,6 +4703,7 @@ def parse_drift_workspace_to_hir(
 
 	for mid, prog in merged_programs.items():
 		_reject_non_trait_requires(prog, module_id=mid, type_table=shared_type_table, diagnostics=diagnostics)
+	_settle_impl_aliases(shared_type_table, diagnostics)
 
 	# Attach impl metadata after lowering so downstream phases can build
 	# the global impl index without rescanning signatures.
@@ -4929,6 +4931,7 @@ def parse_drift_workspace_to_hir(
 			args: list[H.HExpr],
 			kwargs: list[H.HKwArg],
 			type_args: list[object] | None,
+			loc: Span,
 		) -> H.HExpr | None:
 			"""
 			Rewrite a syntactic member call `x.member(...)` when `x` is a module alias.
@@ -4946,6 +4949,7 @@ def parse_drift_workspace_to_hir(
 			represented as `HMethodCall(receiver=x, method_name=\"foo\", ...)` (method
 			sugar). We reuse that syntactic form for module-qualified access and
 			rewrite it here into a plain `HCall` once we confirm `x` is a module alias.
+			`loc` is the position of the call as written; a constructor call keeps it, for the diagnostics about it.
 			"""
 			if not isinstance(receiver, H.HVar):
 				return None
@@ -5009,6 +5013,7 @@ def parse_drift_workspace_to_hir(
 					args=args,
 					kwargs=kwargs,
 					type_args=type_args,
+					loc=loc,
 				)
 			ext_vals = exported_value_names(mod)
 			ext_types = exported_type_names(mod)
@@ -5112,6 +5117,7 @@ def parse_drift_workspace_to_hir(
 					args=expr.args,
 					kwargs=getattr(expr, "kwargs", []) or [],
 					type_args=getattr(expr, "type_args", None),
+					loc=expr.loc,
 				)
 				if rewritten is not None:
 					return rewritten
@@ -5142,6 +5148,7 @@ def parse_drift_workspace_to_hir(
 						args=expr.args,
 						kwargs=getattr(expr, "kwargs", []) or [],
 						type_args=getattr(expr, "type_args", None),
+						loc=expr.loc,
 					)
 					if isinstance(q, H.HCall):
 						# Preserve the rewritten call and ignore the original callee expression.
@@ -5160,6 +5167,7 @@ def parse_drift_workspace_to_hir(
 						args=expr.args,
 						kwargs=getattr(expr, "kwargs", []) or [],
 						type_args=getattr(expr, "type_args", None),
+						loc=expr.loc,
 					)
 					if isinstance(q, H.HCall):
 						return q
@@ -5436,6 +5444,13 @@ def parse_drift_workspace_to_hir(
 	shared_type_table.set_source_manager(source_manager)
 	_set_active_source_manager(prev_source_manager)
 	return modules, shared_type_table, exc_catalog, module_exports, deps, diagnostics
+
+
+def _settle_impl_aliases(type_table: TypeTable, diagnostics: list[Diagnostic]) -> None:
+	"""Runs once every module is lowered, when the type aliases of all of them are known."""
+	from lang.driftc.traits.world import settle_impl_aliases
+
+	settle_impl_aliases(getattr(type_table, "trait_worlds", None) or {}, type_table, diagnostics=diagnostics, diag_phase="parser")
 
 
 def _reject_non_trait_requires(
@@ -5948,6 +5963,7 @@ def _lower_parsed_program_to_hir(
 		package_id=package_id,
 		module_packages=getattr(type_table, "module_packages", None),
 		diag_phase="parser",
+		type_table=type_table,
 	)
 	trait_worlds = getattr(type_table, "trait_worlds", None)
 	if not isinstance(trait_worlds, dict):
@@ -6845,6 +6861,7 @@ def parse_drift_to_hir(
 	)
 	module_id = getattr(prog, "module", None) or "main"
 	_reject_non_trait_requires(prog, module_id=module_id, type_table=table, diagnostics=diags)
+	_settle_impl_aliases(table, diags)
 	requires_by_fn, requires_by_struct = _collect_requires_for_module(table, module_id)
 	module = ModuleLowered(
 		module_id=module_id,

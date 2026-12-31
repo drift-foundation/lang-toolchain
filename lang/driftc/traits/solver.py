@@ -7,7 +7,7 @@ from typing import Dict, List, Optional, Set, Tuple, Mapping
 
 from lang.driftc.parser import ast as parser_ast
 from lang.driftc.core.types_core import TypeTable, TypeKind
-from .world import TraitWorld, TraitKey, TypeKey, ImplDef, trait_key_from_expr, type_key_from_expr, type_key_from_typeid
+from .world import TraitWorld, TraitKey, TypeKey, ImplDef, expand_type_aliases, trait_key_from_expr, type_key_from_expr, type_key_from_typeid
 
 
 class ProofStatus(Enum):
@@ -331,6 +331,9 @@ def prove_is(
 ) -> ProofResult:
 	cache = _cache if _cache is not None else {}
 	in_progress = _in_progress if _in_progress is not None else set()
+	if trait_args and env.type_table is not None:
+		# The impls name no aliases any more (`settle_impl_aliases`).
+		trait_args = tuple(expand_type_aliases(a, env.type_table) for a in trait_args)
 	subj_key = _subject_key(subject)
 	subject_ty = subst.get(subj_key)
 	if subject_ty is None and isinstance(subject, TypeKey):

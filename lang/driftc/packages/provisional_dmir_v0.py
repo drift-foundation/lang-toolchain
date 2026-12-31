@@ -32,7 +32,7 @@ from lang.driftc.core.types_core import TypeDef, TypeId, TypeParamId, TypeTable
 from lang.driftc.parser import ast as parser_ast
 from lang.driftc.packages.dmir_pkg_v0 import canonical_json_bytes, sha256_hex
 from lang.driftc.core.function_key import FunctionKey, function_key_to_obj
-from lang.driftc.traits.world import TraitKey
+from lang.driftc.traits.world import TraitKey, TypeKey, names_type_param, resolve_trait_subjects
 
 
 # The one payload format this compiler writes and reads.  The manifest writer
@@ -48,8 +48,13 @@ from lang.driftc.traits.world import TraitKey
 #    `__match_binder_.<N>_<source>` (`core/internal_names.py`).  A version-2
 #    payload has them as `__match_binder_<N>_<source>`, which this compiler
 #    takes for source names.
+# 4: `struct_requires`, the `require` clauses of the module's structs, and
+#    `private_traits`, the traits the module declares and does not export (a
+#    clause may name one).  A version-3 payload says nothing about either: a
+#    consumer accepted type arguments the declaring module rejects.  The target
+#    of a type alias says whether a function type in it can throw.
 PAYLOAD_KIND: str = "provisional-dmir"
-PAYLOAD_VERSION: int = 3
+PAYLOAD_VERSION: int = 4
 
 
 def payload_refusal(payload_kind: object, payload_version: object) -> str | None:
@@ -262,6 +267,7 @@ _BUILTIN_TYPE_NAMES = {
 	# canonicalized as one in package type-key serialization.
 	"Array",
 	"FnResult",
+	"fn",
 	"&",
 	"&mut",
 }
@@ -487,7 +493,9 @@ def encode_type_expr(
 	name = getattr(expr, "name", None)
 	if not isinstance(name, str) or not name:
 		return None
-	if name == "Self" or (type_param_names and name in type_param_names):
+	# Only a bare name can be a type parameter: with a parameter called `Frozen`, `shareable.Frozen` is still the trait.
+	# The same goes for `Self`: `Self<Bool>` names a trait that is called so.
+	if names_type_param(expr, {"Self", *(type_param_names or ())}):
 		return {"param": name}
 	module_id = getattr(expr, "module_id", None)
 	if module_id is None:
@@ -637,6 +645,99 @@ def decode_trait_expr(obj: Any) -> parser_ast.TraitExpr | None:
 			return None
 		return parser_ast.TraitNot(loc=None, expr=inner)
 	return None
+
+
+def encode_struct_requires(
+	requires_by_struct: Mapping[TypeKey, parser_ast.TraitExpr],
+	*,
+	module_id: str,
+	type_table: TypeTable,
+) -> list[dict[str, Any]]:
+	"""The `struct_requires` list of a module payload: the `require` clause of every struct the module declares, private
+	ones included (a generic function of the package may use one with the type arguments of its caller). Structs are the
+	only types with such a clause; the grammar has none for variants and interfaces."""
+	out: list[dict[str, Any]] = []
+	for key, req in sorted(requires_by_struct.items(), key=lambda kv: kv[0].name):
+		if key.module != module_id:
+			raise ValueError(f"internal: module '{module_id}' holds the require clause of '{key.module}.{key.name}'")
+		schema = type_table.get_struct_schema(type_table.require_nominal(kind=TypeKind.STRUCT, module_id=module_id, name=key.name))
+		type_params = list(schema.type_params) if schema is not None else []
+		encoded = encode_trait_expr(req, default_module=module_id, type_param_names=type_params)
+		if encoded is None:
+			raise ValueError(f"internal: cannot encode the require clause of struct '{module_id}.{key.name}'")
+		out.append({"name": key.name, "require": encoded})
+	return out
+
+
+def _private_trait_is_readable(entry: Any, *, package_id: str, module_id: str) -> bool:
+	"""True when a `private_traits` entry has everything `_encode_trait_metadata_for_module` (driftc.py) writes for a trait
+	of this module. The reader of trait metadata skips what it does not know; here that would drop a requirement."""
+
+	def is_name(value: Any) -> bool:
+		return isinstance(value, str) and bool(value)
+
+	def are_names(value: Any) -> bool:
+		return isinstance(value, list) and all(is_name(v) for v in value)
+
+	def require_ok(owner: dict[str, Any]) -> bool:
+		return "require" in owner and (owner["require"] is None or decode_trait_expr(owner["require"]) is not None)
+
+	def param_ok(param: Any) -> bool:
+		return isinstance(param, dict) and is_name(param.get("name")) and "type" in param and (param["type"] is None or decode_type_expr(param["type"]) is not None)
+
+	def method_ok(method: Any) -> bool:
+		if not isinstance(method, dict) or not is_name(method.get("name")) or not are_names(method.get("type_params")) or not require_ok(method):
+			return False
+		if not isinstance(method.get("params"), list) or not all(param_ok(p) for p in method["params"]):
+			return False
+		if not all(isinstance(method.get(flag), bool) for flag in ("declared_nothrow", "declared_throws", "declared_terminal_throws")):
+			return False
+		# A method that only throws has no return type.
+		if method.get("return_type") is None:
+			return method["declared_terminal_throws"]
+		return decode_type_expr(method["return_type"]) is not None
+
+	if not isinstance(entry, dict) or not is_name(entry.get("name")) or not are_names(entry.get("type_params")) or not require_ok(entry):
+		return False
+	if entry.get("trait_id") != {"package_id": package_id, "module": module_id, "name": entry["name"]}:
+		return False
+	return isinstance(entry.get("methods"), list) and all(method_ok(m) for m in entry["methods"])
+
+
+def requirements_problem(payload: Mapping[str, Any], *, package_id: str, module_id: str) -> str | None:
+	"""What is wrong with the lists of a module payload that say what its declarations require (`struct_requires`,
+	`private_traits`); None when they can be read in full."""
+	for field_name in ("struct_requires", "private_traits"):
+		if not isinstance(payload.get(field_name), list):
+			return f"has no `{field_name}` list"
+	seen: set[str] = set()
+	for entry in payload["struct_requires"]:
+		name = entry.get("name") if isinstance(entry, dict) else None
+		if not isinstance(name, str) or not name or name in seen or decode_trait_expr(entry.get("require")) is None:
+			return "has a `struct_requires` entry this compiler cannot read"
+		seen.add(name)
+	seen_traits: set[str] = set()
+	for entry in payload["private_traits"]:
+		if not _private_trait_is_readable(entry, package_id=package_id, module_id=module_id) or entry["name"] in seen_traits:
+			return "has a `private_traits` entry this compiler cannot read"
+		seen_traits.add(entry["name"])
+	return None
+
+
+def decode_struct_requires(entries: list[dict[str, Any]], *, module_id: str, type_table: TypeTable) -> dict[str, parser_ast.TraitExpr]:
+	"""Struct name -> `require` clause, with the struct's type parameters as `TypeParamId`s: the form the clause of a
+	struct declared in this compilation has. `type_table` must already hold the types of the package."""
+	out: dict[str, parser_ast.TraitExpr] = {}
+	for entry in entries:
+		name = entry["name"]
+		req = decode_trait_expr(entry["require"])
+		assert req is not None, "requirements_problem has checked the entry"
+		base_id = type_table.get_nominal(kind=TypeKind.STRUCT, module_id=module_id, name=name)
+		schema = type_table.get_struct_schema(base_id) if base_id is not None else None
+		if schema is not None:
+			req = resolve_trait_subjects(req, dict(zip(schema.type_params, type_table.get_struct_type_param_ids(base_id) or [])))
+		out[name] = req
+	return out
 
 
 def _collect_mir_type_ids(mir_funcs: Mapping[str, Any]) -> set[int]:
@@ -808,6 +909,8 @@ def encode_type_table(table: TypeTable, *, package_id: str, canonical_keys: dict
 			"name": name,
 			"args": [_encode_alias_target(a) for a in args],
 			"module_id": module_id,
+			# As in a `GenericTypeExpr`: a bool for a function type, else None.
+			"fn_throws": bool(expr.can_throw()) if name == "fn" else None,
 		}
 
 	def _encode_variant_schema(schema: Any) -> dict[str, Any]:
@@ -1800,6 +1903,8 @@ def encode_module_payload_v0(
 	generic_templates: list[dict[str, Any]] | None = None,
 	hir_funcs: dict[str, Any] | None = None,
 	origin_summaries: list[dict[str, Any]],
+	struct_requires: list[dict[str, Any]],
+	private_traits: list[dict[str, Any]],
 	exported_values: list[str],
 	exported_types: dict[str, list[str]],
 	exported_traits: list[str] | None = None,
@@ -1883,6 +1988,11 @@ def encode_module_payload_v0(
 		# Per function of the module: what a call does to references (`stage1/ref_origins.py`). A consumer has no
 		# type-checked body for a generic function of a package and reads the summary instead.
 		"origin_summaries": _to_jsonable(list(origin_summaries)),
+		# The `require` clauses of the module's structs. The consumer enforces them at its own uses.
+		"struct_requires": struct_requires,
+		# The traits the module does not export, in the form of `trait_metadata`. A `require` clause may name one, and
+		# the consumer cannot decide the clause without the declaration. They are not part of the module's interface.
+		"private_traits": private_traits,
 		"trait_scope": list(trait_scope) if trait_scope is not None else [],
 	}
 

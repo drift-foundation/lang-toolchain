@@ -189,7 +189,7 @@ from lang.driftc.core.function_id import (
 )
 from lang.driftc.traits.enforce import collect_used_type_keys, enforce_struct_requires, enforce_fn_requires
 from lang.driftc.traits.linked_world import build_require_env, link_trait_worlds, LinkedWorld, RequireEnv
-from lang.driftc.traits.world import TypeKey, TraitKey, type_key_from_typeid
+from lang.driftc.traits.world import TraitWorld, TypeKey, TraitKey, type_key_from_typeid
 from lang.driftc.traits.solver import Env as TraitEnv, ProofStatus, prove_is
 from lang.codegen.llvm import lower_module_to_llvm, ENTRY_WRAPPER_IMPLICIT_DEPS
 from lang.codegen.llvm.test_utils import host_word_bits
@@ -216,9 +216,11 @@ from lang.driftc.packages.provisional_dmir_v0 import (
 	PAYLOAD_KIND,
 	PAYLOAD_VERSION,
 	payload_refusal,
+	requirements_problem,
 	decode_declared_throws_event_fqns,
 	decode_hir_funcs,
 	decode_generic_templates,
+	decode_struct_requires,
 	decode_trait_expr,
 	decode_type_expr,
 	compute_template_decl_fingerprint,
@@ -228,6 +230,7 @@ from lang.driftc.packages.provisional_dmir_v0 import (
 	encode_hir_funcs,
 	encode_module_payload_v0,
 	encode_span,
+	encode_struct_requires,
 	encode_trait_expr,
 	encode_type_expr,
 	type_table_fingerprint,
@@ -2596,9 +2599,12 @@ def _collect_external_trait_and_impl_metadata(
 								exported_traits.add(nm)
 
 			trait_meta = iface.get("trait_metadata")
+			# The traits the module does not export are in the payload only: a `require` clause of the package may name
+			# one. The caller has checked with `requirements_problem` that every entry can be read.
+			private_traits = mod.payload.get("private_traits") if isinstance(getattr(mod, "payload", None), dict) else None
 			seen_trait_names: set[str] = set()
-			if isinstance(trait_meta, list):
-				for entry in trait_meta:
+			if isinstance(trait_meta, list) or isinstance(private_traits, list):
+				for entry in [*(trait_meta if isinstance(trait_meta, list) else []), *(private_traits if isinstance(private_traits, list) else [])]:
 					if not isinstance(entry, dict):
 						continue
 					trait_id_obj = entry.get("trait_id")
@@ -11162,6 +11168,28 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 						if isinstance(schema, (list, tuple)) and len(schema) == 2:
 							external_exception_schemas.setdefault(fqn, (str(schema[0]), [str(f) for f in schema[1]]))
 
+	if loaded_pkgs:
+		# The one check of the payload format (kind and version); the text comes from the same place as the number the
+		# writers use. The lists of requirements are required and must be readable in full; there is no fallback. This
+		# comes before anything reads the payloads: another version may lack what the readers below expect.
+		for pkg in loaded_pkgs:
+			for mid, mod in pkg.modules_by_id.items():
+				payload = mod.payload
+				if not isinstance(payload, dict):
+					continue
+				_pv_pkg_id = pkg.manifest.get("package_id") if isinstance(getattr(pkg, "manifest", None), dict) else None
+				_payload_problem = payload_refusal(payload.get("payload_kind"), payload.get("payload_version"))
+				if _payload_problem is None:
+					_sr_problem = requirements_problem(payload, package_id=_pv_pkg_id, module_id=mid)
+					_payload_problem = f"{_sr_problem}; rebuild the package with this compiler" if _sr_problem is not None else None
+				if _payload_problem is not None:
+					msg = f"package {_pv_pkg_id!r}, module {mid!r} ({pkg.path}): {_payload_problem}"
+					if args.json:
+						_emit_compile_json({"exit_code": 1, "diagnostics": [{"phase": "package", "message": msg, "severity": "error", "file": "<package>", "line": None, "column": None}]})
+					else:
+						print(f"{_package_label()}:?:?: error: {msg}", file=sys.stderr)
+					return 1
+
 	# ── Early type-table linking ────────────────────────────────────
 	# Import package type definitions into a fresh TypeTable BEFORE
 	# the parser runs.  This eliminates the temporal split where the
@@ -12174,7 +12202,7 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 		# Merge external trait metadata and function require clauses into trait worlds
 		# so requirement enforcement can operate across package boundaries.
 		if type_table is not None:
-			from lang.driftc.traits.world import TraitWorld, ImplDef, external_impl_type_keys
+			from lang.driftc.traits.world import ImplDef, external_impl_type_keys
 
 			trait_worlds = getattr(type_table, "trait_worlds", None)
 			if not isinstance(trait_worlds, dict):
@@ -12416,6 +12444,18 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 					)
 			return 1
 
+	# Take the `require` clauses of the structs of the packages. This comes before the linked world is built: the checker
+	# finds a package's clause where it finds the clause of a struct in source.
+	for pkg in loaded_pkgs or []:
+		for mid, mod in pkg.modules_by_id.items():
+			if not isinstance(mod.payload, dict):
+				continue
+			_sr_decoded = decode_struct_requires(mod.payload["struct_requires"], module_id=mid, type_table=type_table)
+			if _sr_decoded:
+				_sr_world = type_table.trait_worlds.setdefault(mid, TraitWorld())
+				for _sr_name, _sr_req in _sr_decoded.items():
+					_sr_world.requires_by_struct[TypeKey(package_id=(type_table.module_packages or {}).get(mid, type_table.package_id), module=mid, name=_sr_name, args=())] = _sr_req
+
 	# Build LinkedWorld BEFORE the _pre_typecheck_hirs snapshot so that
 	# ConstShare structural synthesis can run before snapshot capture.
 	# The synthesis call itself is placed below — after
@@ -12459,17 +12499,6 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 				payload = mod.payload
 				if not isinstance(payload, dict):
 					continue
-				# The one check of the payload format (kind and version); the
-				# text comes from the same place as the number the writers use.
-				_pv_refusal = payload_refusal(payload.get("payload_kind"), payload.get("payload_version"))
-				if _pv_refusal is not None:
-					_pv_pkg_id = pkg.manifest.get("package_id") if isinstance(getattr(pkg, "manifest", None), dict) else None
-					msg = f"package {_pv_pkg_id!r}, module {mid!r} ({pkg.path}): {_pv_refusal}"
-					if args.json:
-						_emit_compile_json({"exit_code": 1, "diagnostics": [{"phase": "package", "message": msg, "severity": "error", "file": "<package>", "line": None, "column": None}]})
-					else:
-						print(f"{_package_label()}:?:?: error: {msg}", file=sys.stderr)
-					return 1
 				# The list is required and must be readable in full: a package without it, or with an entry this compiler
 				# does not know, is refused. There is no fallback that judges the calls by their types instead.
 				_os_problem = origin_summaries_problem(payload.get("origin_summaries"))
@@ -13962,6 +13991,12 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 				trait_world=trait_world,
 				interface_schemas=module_iface_schemas,
 			)
+			private_traits = _encode_trait_metadata_for_module(
+				package_id=package_id,
+				module_id=mid,
+				exported_traits=[t.name for t in getattr(trait_world, "traits", {}).values() if t.name not in exported_dispatch_names],
+				trait_world=trait_world,
+			)
 			impl_headers = _encode_impl_headers_for_module(
 				module_id=mid,
 				impls=list(module_exports.get(mid, {}).get("impls", []))
@@ -14067,6 +14102,8 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 						hir_blocks=_module_hir_blocks,
 					),
 					origin_summaries=[{"fn_id": function_id_to_obj(_os_fn_id), **_os_obj} for _os_fn_id, _os_obj in sorted(_origin_summaries_out.items(), key=lambda kv: (kv[0].name, kv[0].ordinal)) if _os_fn_id.module == mid],
+					private_traits=private_traits,
+					struct_requires=encode_struct_requires(getattr(trait_world, "requires_by_struct", None) or {}, module_id=mid, type_table=type_table),
 					exported_values=exported_values,
 					exported_types=exported_types,
 					exported_traits=exported_traits,

@@ -4262,7 +4262,8 @@ class TypeChecker:
 				subj_name = _subject_name(subj)
 				if subj_name is None:
 					if isinstance(subj, TypeParamId):
-						subj_name = type_param_names.get(subj, "T")
+						# A parameter of another declaration (the struct whose clause this is) has its name in the type table.
+						subj_name = type_param_names.get(subj) or self.type_table.get(self.type_table.ensure_typevar(subj)).name
 					elif isinstance(subj, TypeKey):
 						subj_name = _type_key_label(subj)
 					else:

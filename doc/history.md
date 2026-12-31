@@ -1941,6 +1941,75 @@ No runtime boundary changed: `DRIFT_RT_ABI_VERSION` stays 23.
 Tests: `lang/tests/driver/test_visibility_independent_of_imports.py` (compiled and
 run with the stdlib as source and as a package; the errors, each reported once).
 
+### The `require` clause of a struct of a package is enforced in the consumer (LANGUAGE_BUG)
+
+A package declares `pub struct W<T> require T is shareable.Frozen { .. }`.  A program that
+uses the package could build `W<Array<Int>>`; the same struct declared in that program was
+rejected.  The clause was not written into the package, so the consumer had nothing to
+check.  The `require` clauses of functions and of `implement` blocks were written and
+enforced.
+
+- **Now** the consumer rejects it as the single program does, with the same message and
+  code, at the use in the consumer:
+  `main.drift:3:39: error: requirement not satisfied: .. Array<Int> is std.core.shareable.Frozen (required by struct 'W') [E_REQUIREMENT_NOT_SATISFIED]`.
+  This holds for a constructor call and for a struct named as the type of a parameter, of a
+  result or of a `val`, for structs of the stdlib loaded as a package (`ConstArc`,
+  `TokenStream`), and in a package that is built against another package.
+- **Only structs** have such a clause.  The grammar has none for a variant or an interface.
+  A struct inside a variant payload is checked where the struct is built.
+- **A clause that names a trait the package does not export.**  The consumer did not know
+  the trait and took every type for one that does not implement it: `fn f<T>(a: T) require
+  T is Tag`, with a private `Tag`, could not be called from a consumer at all.  The package
+  now carries the declaration of its private traits, for deciding such clauses.  The trait
+  stays private: the consumer can neither import it nor call its methods.
+- **A type parameter with the short name of a trait.**  In `struct W<Frozen> require Frozen is
+  shareable.Frozen` the package lost the module of the trait and the consumer looked for a
+  trait `Frozen` in the package's module; the same held for the clause of a function.  A
+  qualified name in a package now keeps its module: only a bare name is a type parameter.
+  The message for an unmet `not (..)` clause of a package's struct writes the parameter by its
+  declared name (it wrote `T` for every one).
+- **A type that belongs to no module is the same type everywhere.**  The implementation
+  `implement Accepts<Array<Int>> for S` of a package did not meet the clause `T is
+  Accepts<Array<Int>>` in the consumer, so `require not (..)` accepted `S`.  `Array`, `Fn`,
+  `FnResult`, `Int32` and `Uint32` took the module that named them.  They have none now.  An
+  implementation for such a type (`implement Mark for Array<Int>`) counts in every module,
+  also without a package; before, only the module that declared it saw it.
+- **A type alias in a clause or in an implementation stands for its target**, also when only
+  one of the two uses the alias.  A package now records whether the function type behind an
+  alias can throw: `pub type Handler = Fn(Int) nothrow -> Int` became a throwing function type
+  in the consumer.
+- **The orphan rule (spec 5.4) covers these types and aliases.**  `implement core.Destructible
+  for Array<Int>` outside the package of the trait is `E-IMPL-ORPHAN`, as it was for `Int`; the
+  same for `Fn`, `FnResult`, `Int32` and `Uint32`.  An alias of another package's type is no
+  type of your own: `type Other = lib.Two; implement lib.Marked for Other` is rejected too.
+- **Two implementations of a generic trait for one type** (`Into<Bool>` and `Into<Int>`) both
+  count in a clause.  The second one was ignored when their methods had the same shape, and
+  always when they came from a package.
+- **A trait named `Self`** keeps its arguments in a package.
+- **Positions.**  A constructor call through a module alias (`lib.W(..)`) keeps its source
+  position, so an unmet clause of its struct names file, line and column, also when the
+  modules are compiled together.  A call of a function through an alias still has none.
+- **Package format: `payload_version` 4.**  The module payload has two new required lists,
+  `struct_requires` and `private_traits`, and the target of a type alias has the throw mode of
+  its function types.  Payload version 4 refuses every earlier package, with the message of
+  `payload_refusal`: a compiler that reads version 3 ignores the lists
+  and accepts what the declaring module rejects.  This also covers the origin summaries of
+  the section on values that hold a reference: a version-3 package is refused whether it has
+  them or not.  A version-4 package in which a list is missing, or an entry of a list cannot be
+  read, is refused too.  There is no fallback.
+
+**Migration.**  Every 0.41 package built before this change must be rebuilt with this
+compiler.  A program that is now rejected used a package's struct with a type argument its
+declaration excludes: use a type that meets the clause.  An implementation that is now an
+orphan: declare a struct around the type and implement the trait for that.  No runtime
+boundary changed, so `DRIFT_RT_ABI_VERSION` stays 23.
+
+A generic function that builds `W<T>` for its own `T` without repeating the clause is
+rejected when the instance is compiled, in the function's body.  A check-only run
+(`--test-build-only`) does not report it, in one program and through a package alike.
+
+Pinned by `lang/tests/driver/test_package_struct_requires.py`.
+
 ## 2026-12-27 (0.40.0: soundness batch — `encode_canonical` and `clone_deep` no longer recurse per nesting level; a type with a destructor is never implicitly copied; a non-Copy field is never copied out of an owned value; a built-in array mutator needs exclusive access to the array; ABI 23; a finished virtual thread is never resumed; a value moved on some paths only is destroyed when its scope ends; a bare read of a Copy struct or variant holding a `String` duplicates it; lambda bodies are borrow-checked; an executor handle stays valid until the process has exited; a built-in array method reads the array after its arguments ran; an escaping callback cannot capture a value that holds a reference; a borrowed lambda capture is a reference, not a second value; test runners default to the CPUs they may use)
 
 **LANGUAGE_BUG (stdlib crash on accepted input).**  `std.json.encode_canonical`

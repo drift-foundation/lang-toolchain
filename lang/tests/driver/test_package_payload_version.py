@@ -1,5 +1,5 @@
 # vim: set noexpandtab: -*- indent-tabs-mode: t -*-
-"""The package payload format has one version number, 3, and the compiler reads that version only.
+"""The package payload format has one version number, 4, and the compiler reads that version only.
 
 A module payload carries HIR as it is (`hir_funcs`, generic templates).  Version 3 changed that HIR: catch arms of
 expression-form `try` carry `binder_id`, and `match` arm binders are named `__match_binder_.<N>_<source>`.  A version-2
@@ -137,7 +137,7 @@ def _package_with_version(tmp_path: Path, payload_version: object) -> Path:
 def test_writers_and_reader_use_one_payload_version(tmp_path: Path) -> None:
 	from lang.driftc.packages.provisional_dmir_v0 import PAYLOAD_KIND, PAYLOAD_VERSION, payload_refusal
 
-	assert PAYLOAD_VERSION == 3
+	assert PAYLOAD_VERSION == 4
 	emitted = tmp_path / "lib.dmp"
 	_emit_lib_pkg(tmp_path / "src", emitted)
 	pkg = load_package_v1(emitted)
@@ -155,16 +155,16 @@ def test_writers_and_reader_use_one_payload_version(tmp_path: Path) -> None:
 	assert payload_refusal("other-kind", PAYLOAD_VERSION) is not None
 
 
-def test_version_3_package_is_read(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_version_4_package_is_read(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
 	"""Control for the refusal below: the same rewritten package, with the number unchanged, compiles."""
-	pkg_root = _package_with_version(tmp_path, 3)
+	pkg_root = _package_with_version(tmp_path, 4)
 	rc = _consume(tmp_path, pkg_root, as_json=True)
 	out = capsys.readouterr().out
 	assert rc == 0, out
 	assert json.loads(out)["exit_code"] == 0
 
 
-@pytest.mark.parametrize("found", [2, 4])
+@pytest.mark.parametrize("found", [2, 3, 5])
 def test_other_payload_version_is_refused_naming_both_versions(tmp_path: Path, capsys: pytest.CaptureFixture[str], found: int) -> None:
 	pkg_root = _package_with_version(tmp_path, found)
 	rc = _consume(tmp_path, pkg_root, as_json=True)
@@ -176,7 +176,7 @@ def test_other_payload_version_is_refused_naming_both_versions(tmp_path: Path, c
 	assert diag["phase"] == "package" and diag["severity"] == "error"
 	msg = diag["message"]
 	assert f"payload_version {found}" in msg, msg
-	assert "reads only payload_kind 'provisional-dmir', payload_version 3" in msg, msg
+	assert "reads only payload_kind 'provisional-dmir', payload_version 4" in msg, msg
 	assert MODULE_ID in msg and "rebuild the package" in msg, msg
 
 
@@ -185,5 +185,5 @@ def test_version_2_refusal_on_stderr_without_json(tmp_path: Path, capsys: pytest
 	rc = _consume(tmp_path, pkg_root, as_json=False)
 	err = capsys.readouterr().err
 	assert rc == 1
-	assert "error: " in err and "payload_version 2" in err and "payload_version 3" in err, err
+	assert "error: " in err and "payload_version 2" in err and "payload_version 4" in err, err
 	assert "Traceback" not in err

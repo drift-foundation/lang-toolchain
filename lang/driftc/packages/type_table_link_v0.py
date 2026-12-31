@@ -156,7 +156,11 @@ def _decode_alias_target(obj: Any) -> GenericTypeExpr:
 		if not isinstance(args_obj, list):
 			raise ValueError("invalid type alias target args")
 		args = [_decode_alias_target(a) for a in args_obj]
-	fn_throws = name == "fn"
+	fn_throws = False
+	if name == "fn":
+		fn_throws = obj.get("fn_throws")
+		if not isinstance(fn_throws, bool):
+			raise ValueError("invalid type alias target fn_throws")
 	return GenericTypeExpr(name=name, args=args, param_index=None, module_id=module_id, fn_throws=fn_throws)
 
 

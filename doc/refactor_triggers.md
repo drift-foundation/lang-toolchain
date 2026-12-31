@@ -201,6 +201,15 @@ opportunistic uplifts)" for the full rule.
     the discriminator promotion (e.g., a versioned schema
     bump).  Bundling avoids a second back-compat window.
 
+- **Considered (2026-12-30, payload version 4: `struct_requires`
+  and `private_traits`): not bundled, owner may rule otherwise.**
+  The third trigger's wording matches, since the payload version was
+  raised.  Its reason does not apply: before 1.0 there is no
+  back-compat window (AGENTS.md, Pre-1.0 Compatibility Policy), so
+  doing the promotion later costs one more version number and a
+  rebuild.  The first two triggers do not match: the clauses were
+  never written; no field was dropped and no type name collided.
+
 - **Scope when triggered:** ~3-5 days.
   1. Switch `_to_jsonable` to emit
      `f"{type(obj).__module__}.{type(obj).__qualname__}"` as

@@ -290,7 +290,7 @@ def merge_trait_worlds(worlds: Iterable[TraitWorld]) -> TraitWorld:
 	world_list = list(worlds)
 	for world in world_list:
 		merged.diagnostics.extend(getattr(world, "diagnostics", []) or [])
-	seen_impls: dict[tuple[object, object, object], int] = {}
+	seen_impls: dict[tuple[object, ...], int] = {}
 	for world in world_list:
 		for key, tr in world.traits.items():
 			existing = merged.traits.get(key)
@@ -333,7 +333,8 @@ def merge_trait_worlds(worlds: Iterable[TraitWorld]) -> TraitWorld:
 					)
 				)
 		for impl in world.impls:
-			impl_key = (impl.trait, impl.target, _trait_expr_key(impl.require))
+			# `Into<Bool>` and `Into<Int>` for one type are two impls.
+			impl_key = (impl.trait, impl.trait_args, impl.target, _trait_expr_key(impl.require))
 			existing_id = seen_impls.get(impl_key)
 			if existing_id is not None:
 				existing_impl = merged.impls[existing_id]

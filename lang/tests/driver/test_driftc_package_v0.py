@@ -728,7 +728,7 @@ pub fn add(a: Int, b: Int) nothrow -> Int {
 
 	pkg = load_package_v1(out1)
 	assert pkg.manifest["payload_kind"] == "provisional-dmir"
-	assert pkg.manifest["payload_version"] == 3
+	assert pkg.manifest["payload_version"] == 4
 	assert pkg.manifest["unstable_format"] is True
 
 

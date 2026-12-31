@@ -1,7 +1,7 @@
 # vim: set noexpandtab: -*- indent-tabs-mode: t -*-
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Collection, Dict, List, Optional, Tuple, Mapping
 
 from lang.driftc.core.diagnostics import Diagnostic
@@ -159,6 +159,10 @@ def _qual_from_type_expr(typ: parser_ast.TypeExpr) -> Optional[str]:
 # deleted; the name is no longer a builtin type and must not be
 # treated as one for trait-impl key canonicalization.
 BUILTIN_TYPE_NAMES = {"Int", "Bool", "String", "Uint", "Uint64", "Byte", "Float", "Void", "Error"}
+# The other types the compiler provides.  Like the scalars above they belong to no module: a key must not take the module
+# that happens to name them, or `Array<Int>` in one module is not the `Array<Int>` of another, nor the one read from a
+# package.  `type_resolve_common.py` resolves these names before it looks at any module.
+MODULELESS_TYPE_NAMES = BUILTIN_TYPE_NAMES | {"Array", "FnResult", "fn", "Int32", "Uint32", "Ref", "RefMut"}
 BUILTIN_TRAIT_NAMES: set[str] = set()
 # Prelude-aliased nominal variants whose canonical type-table key
 # lives under `lang.core` rather than the source-file's module.  An
@@ -195,7 +199,7 @@ def type_key_from_expr(
 	qual = _qual_from_type_expr(typ)
 	if name in {"Ref", "RefMut"}:
 		mod = None
-	elif qual is None and name in BUILTIN_TYPE_NAMES:
+	elif qual is None and name in MODULELESS_TYPE_NAMES:
 		mod = None
 	elif qual is None and name in PRELUDE_LANG_CORE_NOMINAL_NAMES:
 		# Unqualified prelude-aliased nominal — canonicalize to lang.core
@@ -215,7 +219,7 @@ def type_key_from_expr(
 		pkg = "lang.core"
 	elif mod is not None:
 		pkg = (module_packages or {}).get(mod, default_package)
-	elif name not in BUILTIN_TYPE_NAMES and name not in {"Ref", "RefMut"}:
+	elif name not in MODULELESS_TYPE_NAMES:
 		# A reference belongs to no package, as `type_key_from_typeid` has it.  With the package being built in the
 		# key, `implement<T> Copy for &T` matched nothing there and `Optional<&T>` was not Copy.
 		pkg = default_package
@@ -235,6 +239,61 @@ def type_key_from_expr(
 		),
 		fn_throws=fn_throws,
 	)
+
+
+def expand_type_aliases(key: TypeKey, type_table: TypeTable, *, type_params: Collection[str] = (), _active: frozenset[tuple[str | None, str]] = frozenset()) -> TypeKey:
+	"""`key` with every type alias in it replaced by its target, as `resolve_opaque_type` does for a type: the body of an
+	alias is read in the module that declares it.  A key made from a type id never names an alias; one made from an
+	expression can, and the two must be equal for the same type.  `type_params` are bare names that are no aliases."""
+	if not type_table.type_aliases or (not key.args and key.module is None) or (not key.args and key.name in type_params):
+		return key
+	args = tuple(expand_type_aliases(a, type_table, type_params=type_params, _active=_active) for a in key.args)
+	alias_id = (key.module, key.name)
+	alias = type_table.lookup_type_alias(module_id=key.module, name=key.name)
+	if alias is None or alias[1] is None or alias_id in _active or len(alias[0]) != len(args):
+		return key if args == key.args else replace(key, args=args)
+	body = type_key_from_expr(alias[1], default_module=key.module, default_package=key.package_id, module_packages=getattr(type_table, "module_packages", None))
+	by_name = dict(zip(alias[0], args))
+
+	def substitute(k: TypeKey) -> TypeKey:
+		if not k.args and k.module == key.module and k.name in by_name:
+			return by_name[k.name]
+		return replace(k, args=tuple(substitute(a) for a in k.args)) if k.args else k
+
+	return expand_type_aliases(substitute(body), type_table, type_params=type_params, _active=_active | {alias_id})
+
+
+def _orphan_diag(trait_key: TraitKey, head: TypeHeadKey, loc: object | None, *, phase: str) -> Diagnostic:
+	return _diag(
+		f"orphan trait impl is not allowed: trait '{_trait_key_str(trait_key)}' and type '{_type_key_str(head)}' are outside the current package",
+		loc,
+		code="E-IMPL-ORPHAN",
+		phase=phase,
+	)
+
+
+def settle_impl_aliases(trait_worlds: Mapping[str, TraitWorld], type_table: TypeTable, *, diagnostics: List[Diagnostic], diag_phase: str) -> None:
+	"""Expand the type aliases in the targets and trait arguments of the impls of the source modules.  A world is built
+	module by module, before the aliases of the others are known, so this runs once every module is lowered.
+
+	The orphan rule (spec 5.4) asks who declares the type an impl is for, not who declares an alias of it: an impl whose
+	target was an alias is checked here."""
+	for module_id, world in trait_worlds.items():
+		local_pkg = type_table.module_packages.get(module_id, type_table.package_id)
+		for impl_id, impl in enumerate(world.impls):
+			target = expand_type_aliases(impl.target, type_table, type_params=impl.type_params)
+			trait_args = tuple(expand_type_aliases(a, type_table, type_params=impl.type_params) for a in impl.trait_args)
+			if target == impl.target and trait_args == impl.trait_args:
+				continue
+			head = target.head()
+			if head != impl.target_head:
+				if impl.trait.package_id != local_pkg and head.package_id != local_pkg:
+					diagnostics.append(_orphan_diag(impl.trait, head, impl.loc, phase=diag_phase))
+				world.impls_by_target_head[impl.target_head].remove(impl_id)
+				world.impls_by_target_head.setdefault(head, []).append(impl_id)
+				world.impls_by_trait_target[(impl.trait, impl.target_head)].remove(impl_id)
+				world.impls_by_trait_target.setdefault((impl.trait, head), []).append(impl_id)
+			world.impls[impl_id] = replace(impl, target=target, target_head=head, trait_args=trait_args)
 
 
 def _type_id_children(type_table: object, tid: int) -> list[int]:
@@ -331,9 +390,7 @@ def normalize_type_key(
 	If the key has no module id, it is resolved to the current module name.
 	"""
 	if key.module is None:
-		if key.name in BUILTIN_TYPE_NAMES:
-			return key
-		if key.name in ("Ref", "RefMut", "fn"):
+		if key.name in MODULELESS_TYPE_NAMES:
 			# Structural types have no home module: stamping the CALLER's
 			# module onto a reference/function type-arg made the call-side
 			# obligation key diverge from the impl-registration key, so
@@ -493,7 +550,10 @@ def build_trait_world(
 	package_id: Optional[str] = None,
 	module_packages: Mapping[str, str] | None = None,
 	diag_phase: str | None = None,
+	type_table: TypeTable | None = None,
 ) -> TraitWorld:
+	"""`type_table` tells which targets of impls are aliases of other packages; `settle_impl_aliases` checks who may
+	implement a trait for those."""
 	if diag_phase is None:
 		raise ValueError("build_trait_world requires an explicit diag_phase")
 	diags: List[Diagnostic] = diagnostics if diagnostics is not None else []
@@ -844,18 +904,9 @@ def build_trait_world(
 						getattr(impl, "loc", None),
 					)
 				)
-		if not _is_local(trait_pkg) and not _is_local(target_pkg):
-			world.diagnostics.append(
-				diag(
-					(
-						"orphan trait impl is not allowed: "
-						f"trait '{_trait_key_str(trait_key)}' and "
-						f"type '{_type_key_str(head_key)}' are outside the current package"
-					),
-					getattr(impl, "loc", None),
-					code="E-IMPL-ORPHAN",
-				)
-			)
+		target_is_alias = type_table is not None and type_table.lookup_type_alias(module_id=head_key.module, name=head_key.name) is not None
+		if not _is_local(trait_pkg) and not _is_local(target_pkg) and not target_is_alias:
+			world.diagnostics.append(_orphan_diag(trait_key, head_key, getattr(impl, "loc", None), phase=diag_phase))
 			continue
 		req_expr = impl.require.expr if getattr(impl, "require", None) is not None else None
 		impl_id = len(world.impls)
@@ -1066,6 +1117,8 @@ __all__ = [
 	"resolve_struct_require_subjects",
 	"resolve_trait_subjects",
 	"type_key_from_typeid",
+	"expand_type_aliases",
 	"normalize_type_key",
+	"settle_impl_aliases",
 	"type_key_str",
 ]
