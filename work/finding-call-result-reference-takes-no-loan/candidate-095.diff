@@ -1,0 +1,1983 @@
+diff --git a/doc/history.md b/doc/history.md
+index faf16ec8..ed86b0ba 100644
+--- a/doc/history.md
++++ b/doc/history.md
+@@ -2586,3 +2586,59 @@ in the scope of the variable counted as living long enough.
+ (`val b = ..;` above `var g = ..;`; bind a temporary to a `val` first).  No in-tree Drift
+ source needed a change.  A package needs a rebuild only if it does not compile any more; the
+ payload format and the runtime boundary are unchanged (ABI 23).
++
++### What a call returns keeps what it borrows borrowed
++
++**LANGUAGE_BUG: a value could be assigned, changed or moved while a reference returned by one of
++its methods was in use (use after free in safe code).**  With
++`fn text(self: &B) nothrow -> &String { return &self.s; }`, `val r = b.text(); b = make("2"); .. *r ..`
++printed the string of the new value, and `val q = p.text(); val z = move p; .. *q ..` aborted with
++`String tombstone observed`.  The borrow checker ended the loan of the auto-borrowed receiver with
++the call, although the result carries it.  Spec §1.3: the owner can be moved or changed again when
++the borrow ends.
++
++- **Rule.**  The result of a call borrows what the callee can return a reference into, or a
++  reference out of, for as long as the result is used.  A change or move of it before the last use
++  is rejected with the messages that `val r = &b.s;` already gave: `cannot write to 'b' while it is borrowed`,
++  `cannot move 'b' while borrowed`, `cannot take mutable borrow while borrow active on 'b'`.
++  The bodies decide, as for the return rule (`stage1/ref_origins.py`): a result that comes from
++  another parameter, or that is owned, does not borrow the receiver.
++- It holds for a receiver and for any other reference parameter, for methods, free functions,
++  generic functions, interface methods, function values and immediate lambdas, in lambda bodies, and
++  for a receiver that is a variable, a field, an element (`bs[i].text()`, then `bs.push(..)`) or a reference.
++- **`&mut` receivers.**  A result with an `&mut` in it keeps the receiver borrowed `&mut`: it cannot
++  be read either.  A result with shared references only keeps it borrowed `&`: after
++  `val r = b.touch();` (`&mut self -> &String`) `b` can be read, not changed.
++- **A value that holds a reference** (a struct, an `Optional` of one, an array, at any depth) now keeps
++  what it borrows borrowed like a plain `&T` does, also when no call is involved:
++  `val v = View(r = &b.s); b = ..; .. v.r ..` was accepted.  A reference read out of it (`v.r`, `v.name()`)
++  borrows what it points at, not `v`.
++- **Destructors.**  When the destructor of such a value can read the reference, the end of the scope
++  is its last use: `val g = b.guard(); val z = move b;` is rejected also when `g` is not used after it.
++  The borrow ends earlier when `g` is moved away or its block ends.
++- **Iterators.**  The iterators and ranges of `std.containers` check for a change of their container when they are
++  used (spec §8.3).  The methods of the container itself are left to that check, also in a `for` loop:
++  `var it = m.iter(); m.insert(..); it.next()` still compiles and stops at run time.  The check reads the
++  container, so everything that can move, replace or free it while `it` is in use is rejected: `move m`, `m = ..`,
++  passing it on as `&mut` (`refill(m)`, `val p = &mut m;`), and a change of a value around it
++  (`iter(&hs[0].xs)`, then `hs.push(..)` or `hs.pop()`).  An iterator that one of your own functions returned
++  borrows its receiver like any other result, because it may run over something inside it.  A change while an
++  item that the iterator handed out is in use is rejected as well.
++- **`for` loops.**  The same holds for what a `for` loop runs over.  `for x in &xs { xs = ..; }` and
++  `for x in &hs[0].xs { hs.push(..); }` were accepted.  When the loop runs over an iterator of your own, nothing it
++  borrows can change in the body.
++- `p = ..` for a reference `p` no longer counts as a change of what `p` pointed at:
++  `val r = &p.s; p = same(c); .. *r ..` was rejected.
++
++Not covered: a reference that a callee stores through an argument (`refs.push(b.text())`) or that is
++stored through a local reference; the variable that receives it does not keep `b` borrowed.
++Nor is a reference that only an interface value or a value of a type variable holds: its type does not show it.
++
++**Migration.**  Finish with the result before the change (a smaller block, or a copy: `val n = *b.num();`), or
++take an owned value.  A guard: put it in a block, or `move` it to its consumer, before its referent is
++changed or moved.  In a loop over `xs`, collect the changes and make them after it.  A `std.runtime.ScopeGuard` holds an `&mut` to its stack: while `val g = st.push(..)` is
++alive, write `g.push(..)`, `g.peek()` and `g.depth()` instead of calling `st`.  The same holds for any value with
++an `&mut` in it: what it borrows is read through it (`token.session.drops`, not `session.drops`).  The stdlib and
++the examples needed no change.  The package format and the runtime boundary are unchanged (ABI 24).
++
++Tests: `lang/tests/driver/test_call_result_holds_borrow.py`.
+diff --git a/lang/driftc/borrow_checker_pass.py b/lang/driftc/borrow_checker_pass.py
+index 28f696db..3aeeed59 100644
+--- a/lang/driftc/borrow_checker_pass.py
++++ b/lang/driftc/borrow_checker_pass.py
+@@ -12,9 +12,15 @@ Scope:
+ - Adds explicit borrow handling (& / &mut) with shared-vs-mut conflicts.
+ - Loan lifetimes: a reference held by a binding keeps its loans until the last
+   use of the binding (liveness); temporary borrows end with their call,
+-  condition or expression statement. A boxed callback (`core.callbackN`) that is
+-  bound by `val` holds the loans of its lambda as a reference does. Other forms
+-  (a reference inside a value) are function-wide or not tracked.
++  condition or expression statement. A binding whose type holds a reference (a
++  struct, an `Optional`, an array) keeps loans as a reference does, and so does a
++  boxed callback (`core.callbackN`) that is bound by `val`. When a destructor can
++  read the reference, the last use is the end of the scope.
++- What a call returns carries the loans of the operands it borrows from. Which
++  ones these are is the answer of the origin analysis (`stage1/ref_origins.py`,
++  `BorrowFacts`). Not tracked: a reference that a callee stores through an
++  argument (`refs.push(b.text())`), and one behind an interface value or a type
++  variable.
+ - A block nested in an expression (match arm, `try` expression arm, unsafe
+   expression) is checked as a flow of its own (`_run_flow`) whose exits join the
+   state of the enclosing block.
+@@ -60,6 +66,7 @@ from lang.driftc.checker import FnSignature, user_facing_binding_name
+ from lang.driftc.method_registry import CallableDecl
+ from lang.driftc.method_resolver import MethodResolution, SelfMode
+ from lang.driftc.stage1.call_info import CallInfo, CallTargetKind, IntrinsicKind
++from lang.driftc.stage1.ref_origins import INTRINSIC_METHOD_MODULE, BorrowFacts, CallSource
+ from lang.driftc.call_contract import explicit_arg_param_types
+ from collections import deque
+ from functools import cache, partial
+@@ -77,6 +84,17 @@ _CALLBACK_WRAPPER_NAMES: frozenset = frozenset({
+ })
+ 
+ 
++# The iterators and ranges of the standard library that compare the `gen` of their container with the one they were made
++# at, each time they are used.  A change of the container while one is in use is left to that check (spec 8.3).  The check
++# reads the container, so this holds only as long as the container itself stays where it is (`Loan.by_checked_iterator`).
++_CHECKED_ITERATOR_MODULE = "std.containers"
++_CHECKED_ITERATOR_NAMES: frozenset = frozenset({
++	"ArrayBorrowIter", "ArrayBorrowMutIter", "ArrayRange", "ArrayRangeMut",
++	"DequeRange", "DequeRangeMut",
++	"HashMapIter", "HashSetIter", "TreeMapIter", "TreeSetIter",
++})
++
++
+ def _is_callback_wrapper_call(expr: object) -> bool:
+ 	"""Return True iff expr is a std.core::callback0/1/2/throw0/1/2 call."""
+ 	if not isinstance(expr, H.HCall):
+@@ -193,9 +211,14 @@ class Loan:
+ 	ref_binding_id: Optional[int] = None
+ 	max_escape: EscapeLevel = EscapeLevel.LOCAL
+ 	inside: bool = False  # The reference points somewhere inside `place`, not at `place` itself.
+-	# Held by the iterator of a `for` loop, which itself checks for a change when it advances (spec 8.3): it conflicts with
+-	# nothing, but the items it hands out borrow the same places.
+-	by_iterator: bool = False
++	# Held by an iterator or a range of the standard library, also that of a `for` loop, and `place` is the container that it
++	# runs over.  It checks for a change when it is used (spec 8.3), so what the methods of the container do to it does not
++	# conflict, nor does a change of what the container holds.  Everything else does: the check reads the container, which
++	# must not be moved, replaced or freed with a value around it.
++	by_checked_iterator: bool = False
++	# The place is not where the references in the value point, but behind a reference stored there: with
++	# `val p = &view;`, `p` points at `view`, and the text that `view` borrows is behind it.
++	behind: bool = False
+ 
+ 
+ def _loan_source_order(loan: Loan) -> tuple[int, int, int, int, int]:
+@@ -251,8 +274,13 @@ class BorrowChecker:
+ 	# Bindings that are never used, with the blocks of their lexical scope; and those of the enclosing flows.
+ 	_unused_ref_scopes: Dict[int, frozenset[int]] = field(init=False, default_factory=dict, repr=False)
+ 	_outer_unused_refs: Set[int] = field(init=False, default_factory=set, repr=False)
++	# Bindings whose destructor reads what they borrow.  They are among the unused ones above, also when they are used: the
++	# last use is the end of the scope, unless the value is moved away before.
++	_read_when_destroyed: Set[int] = field(init=False, default_factory=set, repr=False)
+ 	# States that leave the current block before its end: (target block, state).
+ 	_early_exits: List[Tuple[int, "_FlowState"]] = field(init=False, default_factory=list, repr=False)
++	# The expressions that are statements of their own, by node identity: their value is dropped where it is made.
++	_discarded_values: Set[int] = field(init=False, default_factory=set, repr=False)
+ 	# The loans carried by the value of a match, `try`, unsafe or `replace` expression, by node identity.
+ 	_result_loans: Dict[int, Set["Loan"]] = field(init=False, default_factory=dict, repr=False)
+ 	# Reported once per lambda (its captures are cached), so kept when a block is checked again.
+@@ -270,7 +298,12 @@ class BorrowChecker:
+ 	copy_type_params: frozenset[TypeId] = frozenset()  # Type parameters that the function requires to be Copy.
+ 	# When the checked block is the body of a lambda: its captures, with the binding ids the body uses for their roots.
+ 	lambda_captures: Tuple[C.HCapture, ...] = ()
++	# What the origin analysis found: what the result of each call borrows, and which destructors read a reference.  A call
++	# that is not in it was not analysed (a unit test, or a body checked again after specialization): only the built-in
++	# shapes are followed there.
++	borrow_facts: BorrowFacts = field(default_factory=BorrowFacts)
+ 	_may_hold_ref_cache: Dict[TypeId, bool] = field(init=False, default_factory=dict, repr=False)
++	_visible_refs_cache: Dict[TypeId, Tuple[TypeId, ...]] = field(init=False, default_factory=dict, repr=False)
+ 
+ 	def __post_init__(self) -> None:
+ 		# Ensure we always have a binding_id -> TypeId mapping to avoid repeated scans.
+@@ -521,6 +554,16 @@ class BorrowChecker:
+ 		self._visit_expr(state, arg_expr, consume=False, escapes=False)
+ 		self._hold_operand(state, arg_expr, param_ty)
+ 
++	def _is_container_method(self, call: H.HMethodCall, receiver: Place) -> bool:
++		"""True if `call` runs a method that `std.containers` defines, or a built-in one of an array."""
++		info = self._call_info_for_expr(call)
++		if info is not None and info.target.symbol is not None and info.target.symbol.module == _CHECKED_ITERATOR_MODULE:
++			return True
++		ty = self._type_of_place(receiver)
++		if ty is not None and self.type_table.get(ty).kind is TypeKind.REF and self.type_table.get(ty).param_types:
++			ty = self.type_table.get(ty).param_types[0]
++		return call.mutates_receiver and ty is not None and self.type_table.get(ty).kind is TypeKind.ARRAY
++
+ 	def _method_call_param_layout(
+ 		self,
+ 		expr: H.HMethodCall,
+@@ -937,6 +980,7 @@ class BorrowChecker:
+ 		enable_auto_borrow: bool = True,
+ 		semantic_world: Optional[Any] = None,
+ 		lambda_captures: Sequence[C.HCapture] = (),
++		borrow_facts: Optional[BorrowFacts] = None,
+ 	) -> "BorrowChecker":
+ 		"""
+ 		Build a BorrowChecker from a TypedFn (binding-aware).
+@@ -999,6 +1043,7 @@ class BorrowChecker:
+ 			local_const_binding_ids=local_const_bids,
+ 			copy_type_params=getattr(typed_fn, "copy_type_params", frozenset()),
+ 			lambda_captures=tuple(lambda_captures),
++			borrow_facts=borrow_facts if borrow_facts is not None else BorrowFacts(),
+ 		)
+ 
+ 	def _is_copy(self, ty: Optional[TypeId]) -> bool:
+@@ -1035,8 +1080,45 @@ class BorrowChecker:
+ 		return ty is not None and self._is_ref_value_type(ty)
+ 
+ 	def _is_ref_value_type(self, ty: TypeId) -> bool:
+-		"""True for `&T`, `&mut T` and `Optional` of either."""
+-		return self.type_table.get(ty).kind is TypeKind.REF or self._is_optional_ref_type(ty, is_mut=True) or self._is_optional_ref_type(ty, is_mut=False)
++		"""True for a type whose values hold a reference: `&T`, `Optional<&T>`, a struct with a `&T` field at any depth."""
++		return self.type_table.contains_ref(ty) is ContainsRef.YES
++
++	def _visible_refs(self, ty: TypeId) -> Tuple[TypeId, ...]:
++		"""The reference types that a value of type `ty` stores itself, as far as its type shows; not those behind one of them."""
++		hit = self._visible_refs_cache.get(ty)
++		if hit is not None:
++			return hit
++		seen: Set[TypeId] = set()
++		pending = [ty]
++		found: List[TypeId] = []
++		while pending:
++			part = pending.pop()
++			if part in seen:
++				continue
++			seen.add(part)
++			td = self.type_table.get(part)
++			if td.kind is TypeKind.REF:
++				found.append(part)
++			elif td.kind is TypeKind.STRUCT:
++				inst = self.type_table.get_struct_instance(part)
++				pending.extend([*inst.type_args, *inst.field_types] if inst is not None else td.param_types or [])
++			elif td.kind is TypeKind.VARIANT:
++				variant = self.type_table.get_variant_instance(part)
++				if variant is not None:
++					pending.extend([*variant.type_args, *(f for arm in variant.arms for f in arm.field_types)])
++			elif td.kind is not TypeKind.FUNCTION:
++				pending.extend(td.param_types or [])
++		self._visible_refs_cache[ty] = tuple(found)
++		return self._visible_refs_cache[ty]
++
++	def _holds_mut_ref(self, ty: TypeId) -> bool:
++		"""True if a value of type `ty` stores a `&mut`."""
++		return any(self.type_table.get(ref).ref_mut for ref in self._visible_refs(ty))
++
++	def _refs_lead_to_refs(self, ty: TypeId) -> bool:
++		"""False only if what the references in a value of type `ty` point at cannot hold a reference itself."""
++		refs = self._visible_refs(ty)
++		return not refs or any(not self.type_table.get(ref).param_types or self._type_may_hold_ref(self.type_table.get(ref).param_types[0]) for ref in refs)
+ 
+ 	def _state_for(self, state: _FlowState, place: Place) -> PlaceState:
+ 		"""
+@@ -1241,7 +1323,7 @@ class BorrowChecker:
+ 			return
+ 		if self._reject_move_of_borrowed_capture(place, span):
+ 			return
+-		for loan in self._conflicting_loans(state, place):
++		for loan in self._conflicting_loans(state, place, replaced=True):
+ 			self._diagnostic(f"cannot move '{user_facing_binding_name(place.base.name)}' while borrowed", span)
+ 			self._emit_loan_notes(loan)
+ 			return
+@@ -1256,7 +1338,7 @@ class BorrowChecker:
+ 			return
+ 		if self._reject_move_of_borrowed_capture(place, span):
+ 			return
+-		for loan in self._conflicting_loans(state, place):
++		for loan in self._conflicting_loans(state, place, replaced=True):
+ 			self._diagnostic(f"cannot move '{user_facing_binding_name(place.base.name)}' while borrowed", span)
+ 			self._emit_loan_notes(loan)
+ 			return
+@@ -1275,9 +1357,22 @@ class BorrowChecker:
+ 			return True
+ 		return False
+ 
+-	def _conflicting_loans(self, state: _FlowState, place: Place) -> List[Loan]:
+-		"""The active loans that a use of `place` can conflict with, in source order: diagnostics report the first one."""
+-		return sorted((ln for ln in state.loans if not ln.by_iterator and self._places_overlap(place, ln.place)), key=_loan_source_order)
++	def _conflicting_loans(self, state: _FlowState, place: Place, *, replaced: bool = False) -> List[Loan]:
++		"""
++		The active loans that a use of `place` can conflict with, in source order: diagnostics report the first one.
++
++		`replaced`: the value of `place` is moved away or replaced as a whole, or may be, by whoever gets an `&mut` to it.
++		"""
++		def depth(p: Place) -> int:
++			# `p.push(1)` names the reference `p`, and its loan may name `*p`.
++			return sum(not isinstance(proj, DerefProj) for proj in p.projections)
++
++		def counts(ln: Loan) -> bool:
++			if ln.by_checked_iterator and (depth(place) > depth(ln.place) or (depth(place) == depth(ln.place) and not replaced)):
++				return False
++			return self._places_overlap(place, ln.place)
++
++		return sorted((ln for ln in state.loans if counts(ln)), key=_loan_source_order)
+ 
+ 	def _places_overlap(self, a: Place, b: Place) -> bool:
+ 		"""
+@@ -1419,10 +1514,13 @@ class BorrowChecker:
+ 		temporary: bool = False,
+ 		span: Span | None = None,
+ 		ref_binding_id: Optional[int] = None,
++		by_container_method: bool = False,
+ 	) -> None:
+ 		"""
+ 		Process a borrow of `place` with the given kind, enforcing lvalue validity
+ 		and active-loan conflict rules.
++
++		`by_container_method`: for the call of a method of a standard container on `place`, which does not replace it.
+ 		"""
+ 		if (span is None or span.line is None) and self._current_stmt_span is not None and self._current_stmt_span.line is not None:
+ 			span = self._current_stmt_span
+@@ -1453,7 +1551,7 @@ class BorrowChecker:
+ 			if self._leads_through_ref(place, shared_only=True):
+ 				self._diagnostic(f"cannot take mutable borrow through shared reference while accessing '{user_facing_binding_name(place.base.name)}'", span)
+ 				return
+-		for loan in self._conflicting_loans(state, place):
++		for loan in self._conflicting_loans(state, place, replaced=kind is LoanKind.MUT and not by_container_method):
+ 			if kind is LoanKind.SHARED and loan.kind is LoanKind.MUT:
+ 				self._diagnostic(
+ 					f"cannot take shared borrow while mutable borrow active on '{user_facing_binding_name(place.base.name)}'",
+@@ -1484,17 +1582,22 @@ class BorrowChecker:
+ 
+ 	def _reference_to_place(self, place: Place) -> Optional[Place]:
+ 		"""The last reference that is dereferenced to reach `place`, also implicitly (`p.n`); None if there is none."""
+-		ref: Optional[Place] = None
++		refs = self._references_to_place(place)
++		return refs[-1][0] if refs else None
++
++	def _references_to_place(self, place: Place) -> List[Tuple[Place, Optional[bool]]]:
++		"""The references that are dereferenced to reach `place`, in order, each with whether it is `&mut` (None: not known)."""
++		refs: List[Tuple[Place, Optional[bool]]] = []
+ 		ty = self.fn_types.get(place.base)
+ 		for i, proj in enumerate(place.projections):
+ 			td = self.type_table.get(ty) if ty is not None else None
+ 			is_ref = td is not None and td.kind is TypeKind.REF
+ 			if is_ref or isinstance(proj, DerefProj):
+-				ref = Place(place.base, place.projections[:i])
++				refs.append((Place(place.base, place.projections[:i]), bool(td.ref_mut) if is_ref else None))
+ 			if is_ref and not isinstance(proj, DerefProj):
+ 				ty = td.param_types[0] if td.param_types else None
+ 			ty = self._project_type(ty, proj) if ty is not None else None
+-		return ref
++		return refs
+ 
+ 	def _reject_write_through_moved_ref(self, state: _FlowState, place: Place, span: Span) -> bool:
+ 		"""
+@@ -1518,6 +1621,17 @@ class BorrowChecker:
+ 		if place in state.place_states or self._reference_to_place(place) is None:
+ 			self._set_state(state, place, PlaceState.VALID)
+ 
++	def _end_loans_behind_rebound_ref(self, state: _FlowState, place: Place) -> None:
++		"""
++		`p = ..` for a reference `p` changes where `p` points, not what it pointed at.
++
++		A reference made through the old value (`val r = p.text();`) does not conflict with that, nor with what is done
++		through `p` afterwards.  It holds the loans that `p` had itself (`_loans_through_ref`).
++		"""
++		ty = self.fn_types.get(place.base)
++		if not place.projections and ty is not None and self.type_table.get(ty).kind is TypeKind.REF:
++			state.loans = {ln for ln in state.loans if ln.place.base != place.base or not ln.place.projections}
++
+ 	def _reject_write_while_borrowed(self, state: _FlowState, place: Place, span: Span | None = None) -> bool:
+ 		"""
+ 		Enforce the MVP "freeze while borrowed" rule.
+@@ -1529,7 +1643,7 @@ class BorrowChecker:
+ 
+ 		Returns True when the write is permitted, False when rejected.
+ 		"""
+-		for loan in self._conflicting_loans(state, place):
++		for loan in self._conflicting_loans(state, place, replaced=True):
+ 			self._diagnostic(f"cannot write to '{user_facing_binding_name(place.base.name)}' while it is borrowed", span)
+ 			self._emit_loan_notes(loan)
+ 			return False
+@@ -1548,8 +1662,17 @@ class BorrowChecker:
+ 		"""Filter a loan set to those live at the given block."""
+ 		return {ln for ln in loans if self._loan_live_here(ln, block_id)}
+ 
++	def _destructor_reads_borrow(self, rid: int) -> bool:
++		"""True if destroying the value of `rid` can read a reference that it holds: `val g = b.guard();`."""
++		ty = self.binding_types.get(rid) if self.binding_types is not None else None
++		return ty is not None and self._is_ref_value_type(ty) and self.borrow_facts.destructor_reads(ty)
++
+ 	def _drop_dead_ref_bound_loans(self, state: _FlowState) -> None:
+ 		"""End the loans of refs that are not used after the current statement."""
++		if self._read_when_destroyed:
++			# Whoever got a value that was moved away destroys it.
++			moved = self._read_when_destroyed & self._moved_bindings(self._current_node)
++			state.loans = {ln for ln in state.loans if ln.ref_binding_id not in moved}
+ 		state.loans = {
+ 			ln
+ 			for ln in state.loans
+@@ -1560,9 +1683,36 @@ class BorrowChecker:
+ 			or ln.ref_binding_id in self._current_live_after
+ 		}
+ 
++	@staticmethod
++	def _moved_bindings(node: object) -> Set[int]:
++		"""
++		The bindings whose whole value is moved away whenever `node` is evaluated.
++
++		A move on one path only does not count here: on the other path the binding still has its value.  (A nested block
++		ends the loans for its own statements, and a `match` by value those of its scrutinee.)
++		"""
++		moved: Set[int] = set()
++
++		def always(o: object) -> bool:
++			if isinstance(o, (H.HBlock, H.HMatchArm, H.HTryExpr, H.HTernary, H.HLambda)) or (isinstance(o, H.HBinary) and o.op in (H.BinaryOp.AND, H.BinaryOp.OR)):
++				return False
++			return default_should_descend(o)
++
++		for obj in iter_hir_walk(node, should_descend=always):
++			taken: object = None
++			if isinstance(obj, H.HMove):
++				taken = obj.subject
++			elif isinstance(obj, H.HLambda):
++				moved.update(int(cap.key.root_local) for cap in obj.captures if cap.kind is C.HCaptureKind.MOVE and not cap.key.proj)
++			if isinstance(taken, H.HPlaceExpr) and not taken.projections:
++				taken = taken.base
++			if isinstance(taken, H.HVar) and taken.binding_id is not None:
++				moved.add(int(taken.binding_id))
++		return moved
++
+ 	def _loans_through_ref(self, state: _FlowState, place: Place, *, is_mut: bool) -> Set[Loan]:
+ 		"""
+-		The loans that a borrow of `place` keeps alive when `place` is reached through a ref binding.
++		The loans that a borrow of `place` keeps alive besides that of `place` itself, when the binding holds references.
+ 
+ 		With `p = &mut xs`, `&p[0]` points into `xs`: `xs` stays borrowed while the new reference is in use, even when `p`
+ 		is not used any more.
+@@ -1571,26 +1721,49 @@ class BorrowChecker:
+ 		if not self._is_ref_binding_id(rid):
+ 			return set()
+ 		projections = place.projections[1:] if place.projections and isinstance(place.projections[0], DerefProj) else place.projections
++		refs = self._references_to_place(place)
++		base_ty = self.fn_types.get(place.base)
++		starts_at_ref = base_ty is None or self.type_table.get(base_ty).kind is TypeKind.REF
++		place_ty = self._type_of_place(place)
++		flat = bool(place.projections) and place_ty is not None and not self._type_may_hold_ref(place_ty)
+ 		loans: Set[Loan] = set()
+ 		for ln in state.loans:
+ 			if ln.ref_binding_id != rid:
+ 				continue
+ 			# `&p` itself (a reference to the reference) and a long path are only known to lead into the place.
+-			exact = not ln.inside and bool(place.projections) and len(ln.place.projections) + len(projections) <= _MAX_REBORROW_PROJECTIONS
++			exact = starts_at_ref and not ln.behind and not ln.inside and bool(place.projections) and len(ln.place.projections) + len(projections) <= _MAX_REBORROW_PROJECTIONS
+ 			loans.add(replace(
+ 				ln,
+ 				place=Place(ln.place.base, ln.place.projections + projections) if exact else ln.place,
+ 				kind=ln.kind if is_mut else LoanKind.SHARED,
+ 				inside=not exact,
+ 			))
+-		return loans
++		if not refs and place.projections and starts_at_ref:
++			return loans  # A path whose types are not known.
++		if not refs:
++			# A reference to the storage of the binding: what the binding borrows is behind it.
++			return set() if flat else {replace(ln, behind=True) for ln in loans}
++		if len(refs) > 1:
++			loans = self._loans_behind(loans, keep=refs[-1][1] is not False)
++		return {ln for ln in loans if not (flat and ln.behind)}
++
++	@staticmethod
++	def _loans_behind(loans: Set[Loan], *, keep: bool) -> Set[Loan]:
++		"""
++		The loans of what is reached through a reference stored behind a value that has `loans`.
++
++		How far behind is not recorded, so what is found there may lead further.  A shared reference that was read out of a
++		place does not depend on the place any more; with `keep` the loans of the place itself stay.
++		"""
++		found = {replace(ln, behind=far) for ln in loans if ln.behind for far in (False, True)}
++		return found | {ln for ln in loans if keep and not ln.behind}
+ 
+ 	def _carried_loans(self, state: _FlowState, expr: Optional[H.HExpr]) -> Set[Loan]:
+ 		"""
+-		The loans that the reference (`&T` or `Optional<&T>`) produced by `expr` depends on.
++		The loans that the references in the value of `expr` depend on.
+ 
+-		A binding that receives the value takes them over (`_bind_loans`).  Called after `expr` was checked.  A reference
+-		returned by an ordinary call is not tracked, except `Optional<&mut T>`, which borrows the receiver or first argument.
++		A binding that receives the value takes them over (`_bind_loans`).  Called after `expr` was checked.  The result of
++		a call depends on what the callee returns (`_call_result_loans`).
+ 		"""
+ 		if expr is None:
+ 			return set()
+@@ -1607,19 +1780,26 @@ class BorrowChecker:
+ 			return self._carried_loans(state, expr.expr.subject)
+ 		place = place_from_expr(expr, base_lookup=self.base_lookup)
+ 		if place is not None:
+-			# Reading a reference: `r`, or `*rr` with `rr: & &T`.
+-			if not self._is_ref_binding_id(place.base.local_id) or any(not isinstance(p, DerefProj) for p in place.projections):
++			# Reading a reference, or a value that holds one: `r`, `*rr` with `rr: & &T`, `view.name`.
++			if not self._is_ref_binding_id(place.base.local_id):
+ 				return set()
+-			value_ty = self._type_of_place(place)
++			value_ty = self._type_of_expr(expr, place)
+ 			if value_ty is not None and not self._is_ref_value_type(value_ty):
+ 				return set()
+-			return {replace(ln, inside=ln.inside or bool(place.projections)) for ln in state.loans if ln.ref_binding_id == place.base.local_id}
++			loans = {replace(ln, inside=ln.inside or bool(place.projections)) for ln in state.loans if ln.ref_binding_id == place.base.local_id}
++			if self._references_to_place(place):
++				loans = self._loans_behind(loans, keep=value_ty is None or self._holds_mut_ref(value_ty))
++			return loans
+ 		if isinstance(expr, H.HTernary):
+ 			return self._carried_loans(state, expr.then_expr) | self._carried_loans(state, expr.else_expr)
+ 		if id(expr) in self._result_loans:
+ 			return self._result_loans[id(expr)] | (self._carried_loans(state, expr.attempt) if isinstance(expr, H.HTryExpr) else set())
+-		if isinstance(expr, (H.HField, H.HIndex)):
+-			return self._carried_loans(state, expr.subject)
++		if isinstance(expr, (H.HField, H.HIndex)) or (isinstance(expr, H.HUnary) and expr.op is H.UnaryOp.DEREF):
++			# Read out of a value that is not stored anywhere: `b.view().name`, `*b.view_ref()`.
++			value_ty = self._type_of_expr(expr, None)
++			if value_ty is not None and not self._is_ref_value_type(value_ty):
++				return set()
++			return self._carried_loans(state, expr.expr if isinstance(expr, H.HUnary) else expr.subject)
+ 		parts = self._literal_operands(expr)
+ 		if isinstance(expr, H.HCall) and self._call_info_is_constructor(expr):
+ 			parts = [*expr.args, *(kw.value for kw in expr.kwargs)]
+@@ -1628,12 +1808,14 @@ class BorrowChecker:
+ 		if self._boxed_borrows(expr):
+ 			return self._boxed_loans(state, expr)
+ 		if isinstance(expr, H.HCall) and expr.origin == "for_iter":
+-			return {replace(ln, inside=True, by_iterator=True) for ln in self._iterated_loans(state, expr.args[0])}
++			return {replace(ln, inside=True, by_checked_iterator=self._is_iterated_container(expr, ln)) for ln in self._iterated_loans(state, expr.args[0])}
+ 		if isinstance(expr, H.HCall) and expr.origin == "for_next":
+ 			# The item borrows what the loop runs over.
+ 			iterator = expr.args[0].subject if isinstance(expr.args[0], H.HBorrow) else expr.args[0]
+ 			place = place_from_expr(iterator, base_lookup=self.base_lookup)
+-			return {replace(ln, by_iterator=False) for ln in state.loans if place is not None and ln.ref_binding_id == place.base.local_id}
++			return {replace(ln, by_checked_iterator=False) for ln in state.loans if place is not None and ln.ref_binding_id == place.base.local_id}
++		if isinstance(expr, (H.HCall, H.HMethodCall, H.HInvoke)) and id(expr) in self.borrow_facts.call_sources:
++			return self._call_result_loans(state, expr)
+ 		source: Optional[H.HExpr] = None
+ 		is_mut = False
+ 		if isinstance(expr, H.HMethodCall) and expr.borrows_receiver:
+@@ -1649,6 +1831,87 @@ class BorrowChecker:
+ 		direct = Loan(place=place, kind=LoanKind.MUT if is_mut else LoanKind.SHARED, origin_span=self._best_effort_expr_span(expr), inside=True)
+ 		return {direct} | {replace(ln, inside=True) for ln in self._loans_through_ref(state, place, is_mut=is_mut)}
+ 
++	def _type_of_expr(self, expr: H.HExpr, place: Optional[Place]) -> Optional[TypeId]:
++		"""The type of an expression; `place` is the one it names, if any."""
++		if place is not None and not place.projections:
++			# The body of a lambda sees a variable captured by borrow as a reference; the place is the variable.
++			return self.fn_types.get(place.base)
++		ty = self.expr_types.get(expr.node_id) if self.expr_types else None
++		return ty if ty is not None or place is None else self._type_of_place(place)
++
++	def _call_result_loans(self, state: _FlowState, call: H.HExpr) -> Set[Loan]:
++		"""
++		The loans that the result of `call` depends on: `val r = b.text();` borrows `b` for as long as `r` is used.
++
++		The origin analysis says which operands the callee can return a reference into, or a reference out of
++		(`CallSource`); this finds the places behind them.  An `&mut` in the result keeps the place borrowed `&mut`, a
++		result with shared references only `&`, also when the callee took the operand by `&mut`.
++		"""
++		info = self._call_info_for_expr(call)
++		result_ty = info.sig.user_ret_type if info is not None else self._type_of_expr(call, None)
++		if result_ty is None or not self._is_ref_value_type(result_ty):
++			return set()
++		result_mut = self._holds_mut_ref(result_ty)
++		leads_further = self._refs_lead_to_refs(result_ty)
++		span = self._best_effort_expr_span(call)
++		loans: Set[Loan] = set()
++		for source in self.borrow_facts.call_sources[id(call)][1]:
++			given = self._operand_loans(state, source, span, is_mut=result_mut and source.by_mut)
++			if source.points:
++				loans |= given
++			if source.holds:
++				loans |= self._loans_behind(given, keep=False)
++		return {replace(ln, inside=True, origin_span=span, kind=ln.kind if result_mut else LoanKind.SHARED, by_checked_iterator=self._is_iterated_container(call, ln)) for ln in loans if leads_further or not ln.behind}
++
++	def _is_iterated_container(self, call: H.HExpr, loan: Loan) -> bool:
++		"""
++		True if `call` makes an iterator or a range of the standard library that runs over `loan.place` itself.
++
++		`loan` is that of the operand.  Only the functions of `std.containers` and the built-in `xs.range()` are known to run
++		over what they are given; another one may return an iterator over something inside it:
++		`fn names(self: &D) -> ArrayBorrowIter<String>`.
++		"""
++		if loan.inside or loan.behind:
++			return False
++		info = self._call_info_for_expr(call)
++		if info is None or info.target.symbol is None or info.target.symbol.module not in (_CHECKED_ITERATOR_MODULE, INTRINSIC_METHOD_MODULE):
++			return False
++		result = self.type_table.get(info.sig.user_ret_type)
++		return result.module_id == _CHECKED_ITERATOR_MODULE and result.name in _CHECKED_ITERATOR_NAMES
++
++	def _operand_loans(self, state: _FlowState, source: CallSource, span: Span, *, is_mut: bool) -> Set[Loan]:
++		"""The loans of the value that the callee gets for an operand: a place that is passed by reference is borrowed."""
++		operand = source.operand.subject if isinstance(source.operand, H.HBorrow) else source.operand
++		place = place_from_expr(operand, base_lookup=self.base_lookup)
++		ty = self._type_of_expr(operand, place)
++		is_ref = not isinstance(source.operand, H.HBorrow) and ty is not None and self.type_table.get(ty).kind is TypeKind.REF
++		if is_ref or not source.by_ref:
++			loans = self._carried_loans(state, source.operand)
++			if place is not None and is_ref and self.type_table.get(ty).ref_mut:
++				# `p.text()` with `p: &mut B`: no write through `p` while the result is used.
++				loans = loans | {Loan(place=place.with_projection(DerefProj()), kind=LoanKind.MUT if is_mut else LoanKind.SHARED, origin_span=span)}
++			return loans
++		if place is None:
++			# A temporary, or a place in what a temporary points at.
++			root = self._temporary_root(operand)
++			held = self._carried_loans(state, root)
++			return {replace(ln, behind=far) for ln in held for far in ((True,) if root is operand else (False, True))}
++		loans = self._loans_through_ref(state, place, is_mut=True)
++		if not self._leads_through_ref(place, shared_only=True):
++			loans = loans | {Loan(place=place, kind=LoanKind.MUT if is_mut else LoanKind.SHARED, origin_span=span)}
++		return loans
++
++	@staticmethod
++	def _temporary_root(expr: H.HExpr) -> H.HExpr:
++		"""The value that a field, an element or a dereference is read from: `f()` in `(*f()).name[0]`."""
++		while True:
++			if isinstance(expr, (H.HField, H.HIndex)):
++				expr = expr.subject
++			elif isinstance(expr, H.HUnary) and expr.op is H.UnaryOp.DEREF:
++				expr = expr.expr
++			else:
++				return expr
++
+ 	def _iterated_loans(self, state: _FlowState, source: H.HExpr) -> Set[Loan]:
+ 		"""The loans of what a `for` loop runs over; an iterable passed by value has none."""
+ 		if isinstance(source, H.HUnary) and source.op is H.UnaryOp.DEREF and isinstance(source.expr, H.HBorrow):
+@@ -1791,7 +2054,10 @@ class BorrowChecker:
+ 			# A binding without any use stays borrowed to the end of its lexical scope; `_`-prefixed names are treated as
+ 			# intentionally discarded and do not keep a borrow alive past the statement.
+ 			name = self.binding_names.get(rid) if self.binding_names is not None else None
+-			if rid not in used and not (isinstance(name, str) and name.startswith("_")):
++			if self._destructor_reads_borrow(rid):
++				self._read_when_destroyed.add(rid)
++				self._unused_ref_scopes[rid] = frozenset(min((s for s in scopes if def_block in s), key=len))
++			elif rid not in used and not (isinstance(name, str) and name.startswith("_")):
+ 				self._unused_ref_scopes[rid] = frozenset(min((s for s in scopes if def_block in s), key=len))
+ 
+ 	def _find_use(self, flow: _Flow, start: int, step: Optional[int], rid: int) -> Optional[Span]:
+@@ -2751,7 +3017,7 @@ class BorrowChecker:
+ 			if deferred_recv is not None:
+ 				recv_place, kind_to_use, span = deferred_recv
+ 				self._end_loans_of_read_arguments(state, expr)
+-				self._borrow_place(state, recv_place, kind_to_use, temporary=True, span=span)
++				self._borrow_place(state, recv_place, kind_to_use, temporary=True, span=span, by_container_method=self._is_container_method(expr, recv_place))
+ 			new_loans = state.loans - pre_loans
+ 			state.loans -= {ln for ln in new_loans if ln.temporary}
+ 			return
+@@ -2867,6 +3133,7 @@ class BorrowChecker:
+ 			# move, so the type checker rejects `match h.field` when the
+ 			# field is not Copy (`E_OWNED_FIELD_COPY`).
+ 			_scrut_place = place_from_expr(expr.scrutinee, base_lookup=self.base_lookup)
++			consumed: Optional[int] = None
+ 			if _scrut_place is not None and not _scrut_place.projections:
+ 				_scrut_ty = self._type_of_place(_scrut_place)
+ 				if _scrut_ty is not None:
+@@ -2875,8 +3142,12 @@ class BorrowChecker:
+ 						self._force_move_place_use_implicit(
+ 							state, _scrut_place, getattr(expr, "loc", Span())
+ 						)
++						consumed = _scrut_place.base.local_id
+ 			live_after_match = self._live_after_nested(expr)
+ 			carried_loans = self._carried_loans(state, expr.scrutinee)
++			if consumed is not None and consumed in self._read_when_destroyed:
++				# The arms have the value now.
++				state.loans = {ln for ln in state.loans if ln.ref_binding_id != consumed}
+ 			new_loans = set(state.loans) - pre_scrut_loans
+ 			any_mut_loan = any(ln.kind is LoanKind.MUT for ln in new_loans)
+ 			any_escape = False
+@@ -2974,6 +3245,11 @@ class BorrowChecker:
+ 		for operand in operands:
+ 			self._visit_expr(state, operand, consume=False, escapes=False)
+ 			held |= self._hold_operand(state, operand)
++			operand_ty = self._type_of_expr(operand, None)
++			if isinstance(expr, H.HFString) and isinstance(operand, (H.HCall, H.HMethodCall)) and operand_ty is not None and not self._type_may_hold_ref(operand_ty):
++				# `f"{bump(r)} {b.n}"`: the last use of `r` is over when the call has returned an owned value.
++				ended = set(self._ref_binding_ids_in_expr(operand)) - self._live_after_nested(operand)
++				state.loans = {ln for ln in state.loans if ln.ref_binding_id not in ended or ln.ref_binding_id in self._read_when_destroyed}
+ 		state.loans = state.loans - held
+ 		# Literals and names of functions and types need no action.
+ 
+@@ -3048,8 +3324,11 @@ class BorrowChecker:
+ 
+ 		Judges the loans that are known for the value (`_carried_loans`).  The place must hold the referent itself: not
+ 		reached through a reference, and, for a reference that a call made from the place (`inside`), of a type that cannot
+-		hold a reference or pointer to something else.
++		hold a reference or pointer to something else.  The value of an expression statement is dropped before the locals
++		are: `unsafe { val b = make(); b.text() };` (the origin analysis makes the same exception).
+ 		"""
++		if id(owner) in self._discarded_values:
++			return
+ 		owner_ty = self.expr_types.get(owner.node_id) if self.expr_types else None
+ 		if owner_ty is not None and self.type_table.contains_ref(owner_ty) is ContainsRef.NO:
+ 			# A plain value read through a reference: `{ val a = ...; (match 1 { default => { &a } }).n }`.
+@@ -3243,6 +3522,7 @@ class BorrowChecker:
+ 									self._bind_loans(state, int(bid), reborrowed)
+ 								if tgt_place is not None:
+ 									self._set_state(state, tgt_place, PlaceState.VALID)
++								self._end_loans_behind_rebound_ref(state, Place(self._base_for_binding(bid)))
+ 								self._drop_dead_ref_bound_loans(state)
+ 								self._add_throw_exits(block, state)
+ 								continue
+@@ -3256,8 +3536,12 @@ class BorrowChecker:
+ 							tgt_span = Span.from_loc(tgt_span)
+ 						if tgt_span.line is None and self._current_stmt_span is not None and self._current_stmt_span.line is not None:
+ 							tgt_span = self._current_stmt_span
++						self._end_loans_behind_rebound_ref(state, tgt_place)
+ 						if not self._reject_write_through_moved_ref(state, tgt_place, tgt_span) and self._reject_write_while_borrowed(state, tgt_place, tgt_span):
+ 							self._set_written(state, tgt_place)
++						if tgt_place.projections and self._is_ref_binding_id(tgt_place.base.local_id) and self._reference_to_place(tgt_place) is None:
++							# `view.name = b.text();`: `view` borrows `b` as well from here on.
++							self._bind_loans(state, tgt_place.base.local_id, self._carried_loans(state, stmt.value))
+ 					else:
+ 						tgt_span = getattr(stmt.target, "loc", None)
+ 						if not isinstance(tgt_span, Span):
+@@ -3289,6 +3573,7 @@ class BorrowChecker:
+ 							self._report_lambda_escape_if_borrowed(stmt.value, span=getattr(stmt.value, "loc", Span()))
+ 						self._consume_expr(state, stmt.value, escapes=False)
+ 				elif isinstance(stmt, H.HExprStmt):
++					self._discarded_values.add(id(stmt.expr))
+ 					self._eval_temporary(state, stmt.expr)
+ 				elif isinstance(stmt, H.HThrow):
+ 					self._consume_expr(state, stmt.value, escapes=False)
+@@ -3312,6 +3597,9 @@ class BorrowChecker:
+ 				self._current_live_after = self._ref_live_out[block.id]
+ 				self._later_use = partial(self._find_use, self._flow, block.id, len(block.statements))
+ 				self._statement_loans = set(state.loans)
++				cond_span = self._best_effort_expr_span(term.cond)
++				if cond_span.line is not None:
++					self._current_stmt_span = cond_span
+ 				self._eval_temporary(state, term.cond)
+ 			# return/throw values were evaluated (and temp-borrow dropped) in the stmt loop
+ 			if term and term.kind == "throw":
+@@ -3360,9 +3648,11 @@ class BorrowChecker:
+ 		self._caught_errors_by_block = {}
+ 		self._collect_caught_errors(block)
+ 		self._synthetic_ref_binding_ids.clear()
++		self._read_when_destroyed.clear()
+ 		# A callback holds what its lambda borrows borrowed as a reference does, up to its last use.
+ 		self._synthetic_ref_binding_ids.update(int(stmt.binding_id) for stmt in iter_hir_walk(block) if isinstance(stmt, H.HLet) and stmt.binding_id is not None and self._boxed_borrows(stmt.value))
+ 		self._result_loans.clear()
++		self._discarded_values.clear()
+ 		self._capture_diagnostics.clear()
+ 		self._next_block_id = 0
+ 		# Parameters are initialized at function entry, and so is what a lambda body captured.
+@@ -3515,6 +3805,14 @@ class BorrowChecker:
+ 				if isinstance(stmt, (H.HBlock, H.HUnsafeBlock)):
+ 					# Inline nested blocks so move/borrow tracking sees desugared constructs.
+ 					inner = stmt.block if isinstance(stmt, H.HUnsafeBlock) else stmt
++					if any(isinstance(s, H.HLet) and s.binding_id is not None and self._destructor_reads_borrow(int(s.binding_id)) for s in inner.statements):
++						# A destructor at the end of the block uses a borrow, so the block needs blocks of its own in the CFG.
++						before = [*prefix, *stmts[:idx]] if nested else []
++						rest_entry, rest_ids = build(stmts[idx + 1 :], cont, brk, cnt, handlers, [*before, stmt] if nested else [])
++						inner_entry, inner_ids = build(inner.statements, rest_entry, brk, cnt, handlers, before)
++						bb.terminator = Terminator(kind="jump", targets=[inner_entry])
++						ids.extend([*rest_ids, *inner_ids])
++						break
+ 					stmts = stmts[:idx] + inner.statements + stmts[idx + 1 :]
+ 					continue
+ 				if isinstance(stmt, (H.HIf, H.HLoop, H.HTry)):
+diff --git a/lang/driftc/driftc.py b/lang/driftc/driftc.py
+index 2729c231..91adaf67 100644
+--- a/lang/driftc/driftc.py
++++ b/lang/driftc/driftc.py
+@@ -134,7 +134,7 @@ from lang.driftc.stage1.call_info import CallInfo, CallSig, CallTarget, CallTarg
+ from lang.driftc.call_contract import intrinsic_call_issues
+ from lang.driftc.stage1.lambda_validate import validate_lambdas_non_retaining
+ from lang.driftc.stage1.non_retaining_analysis import analyze_non_retaining_params
+-from lang.driftc.stage1.ref_origins import TOOLCHAIN_PACKAGES, analyze_ref_origins, origin_summaries_problem, package_functions_to_check_again
++from lang.driftc.stage1.ref_origins import TOOLCHAIN_PACKAGES, BorrowFacts, analyze_ref_origins, origin_summaries_problem, package_functions_to_check_again
+ from lang.driftc.stage1.shared_storage import ProgramView, SharedStorageChecker, check_shared_storage
+ from lang.driftc.stage2 import HIRToMIR, make_builder, mir_nodes as M
+ from lang.driftc.stage2.mir_lowering_error import MirLoweringError
+@@ -3379,7 +3379,7 @@ def _lambda_body_captures(lam: H.HLambda) -> list[C.HCapture]:
+ 	return [cap if cap.span.line is not None else replace(cap, span=lam.loc) for cap in lam.captures]
+ 
+ 
+-def _borrow_check_lambda_definitions(typed_fns, lambda_specs, signatures_by_id, semantic_world) -> list[Diagnostic]:
++def _borrow_check_lambda_definitions(typed_fns, lambda_specs, signatures_by_id, semantic_world, borrow_facts) -> list[Diagnostic]:
+ 	"""Check each lambda in the type environment of its definition, before choosing an output.
+ 
+ 	At this point node and binding ids are local to the enclosing named function. Keep its
+@@ -3409,7 +3409,7 @@ def _borrow_check_lambda_definitions(typed_fns, lambda_specs, signatures_by_id,
+ 			for cap in captures:
+ 				kinds[cap.key.root_local] = PlaceKind.CAPTURE
+ 			view = replace(origin, body=body, binding_place_kind=kinds, call_info_by_callsite_id=call_info)
+-			bc = BorrowChecker.from_typed_fn(view, type_table=table, signatures_by_id=signatures_by_id, semantic_world=semantic_world, lambda_captures=captures)
++			bc = BorrowChecker.from_typed_fn(view, type_table=table, signatures_by_id=signatures_by_id, semantic_world=semantic_world, lambda_captures=captures, borrow_facts=borrow_facts)
+ 			for diag in bc.check_block(body):
+ 				diags.append(diag if diag.span.line is not None else replace(diag, span=lam.loc))
+ 
+@@ -5944,9 +5944,11 @@ def compile_stubbed_funcs(
+ 	# One origin analysis checks the return and store rules of every function and of every lambda body written in one
+ 	# (`stage1/ref_origins.py`). The driver's Pass 1 has already run it when it hands over its typed functions. Here it
+ 	# also runs on a program with type errors, so that this entry point reports both kinds at once.
++	# What the results of calls borrow, for the borrow checker; with `pass1_state` the driver has run that check as well.
++	borrow_facts = BorrowFacts()
+ 	if pass1_state is None:
+ 		with _timed("ref_origins"):
+-			type_diags.extend(analyze_ref_origins(typed_fns_by_id, signatures_by_id, type_table=shared_type_table, function_keys_by_fn_id=function_keys_by_fn_id, lenient=_has_error(type_diags), external_summaries=origin_summaries))
++			type_diags.extend(analyze_ref_origins(typed_fns_by_id, signatures_by_id, type_table=shared_type_table, function_keys_by_fn_id=function_keys_by_fn_id, lenient=_has_error(type_diags), external_summaries=origin_summaries, borrow_facts_out=borrow_facts))
+ 	if type_diags:
+ 		checked.diagnostics.extend(type_diags)
+ 	typevar_diags: list[Diagnostic] = []
+@@ -6087,6 +6089,7 @@ def compile_stubbed_funcs(
+ 					signatures_by_id=_bc_signatures,
+ 					enable_auto_borrow=True,
+ 					semantic_world=semantic_world,
++					borrow_facts=borrow_facts,
+ 				)
+ 				borrow_diags.extend(bc.check_block(typed_fn.body))
+ 		if borrow_diags:
+@@ -13330,7 +13333,8 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
+ 	# One origin analysis checks the return and store rules of every function: a value that holds a reference may not be
+ 	# returned or stored past what the reference points at (`stage1/ref_origins.py`). It covers the lambda bodies too. It
+ 	# runs after the capture checks above, which name an escaping callback more precisely.
+-	origin_diags = analyze_ref_origins(typed_fns, signatures_by_id_all, type_table=type_table, function_keys_by_fn_id=pass1_function_keys, external_summaries=_pkg_origin_summaries, package_functions=external_template_keys_by_fn_id, checked_again=_checked_again, summaries_out=_origin_summaries_out)
++	_borrow_facts = BorrowFacts()
++	origin_diags = analyze_ref_origins(typed_fns, signatures_by_id_all, type_table=type_table, function_keys_by_fn_id=pass1_function_keys, external_summaries=_pkg_origin_summaries, package_functions=external_template_keys_by_fn_id, checked_again=_checked_again, summaries_out=_origin_summaries_out, borrow_facts_out=_borrow_facts, stored_lambdas=[(spec.origin_fn_id, spec.lambda_expr, replace(typed_fns[spec.origin_fn_id], call_info_by_callsite_id=spec.call_info_by_callsite_id)) for spec in type_checker.lambda_fn_specs()])
+ 	if origin_diags:
+ 		_assert_all_phased(origin_diags, context="typecheck")
+ 		if args.json:
+@@ -13622,10 +13626,11 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
+ 			signatures_by_id=signatures_by_id_all,
+ 			enable_auto_borrow=True,
+ 			semantic_world=semantic_world,
++			borrow_facts=_borrow_facts,
+ 		)
+ 		borrow_diags.extend(bc.check_block(typed_fn.body))
+ 
+-	borrow_diags.extend(_borrow_check_lambda_definitions(typed_fns, type_checker.lambda_fn_specs(), signatures_by_id_all, semantic_world))
++	borrow_diags.extend(_borrow_check_lambda_definitions(typed_fns, type_checker.lambda_fn_specs(), signatures_by_id_all, semantic_world, _borrow_facts))
+ 	if borrow_diags:
+ 		_assert_all_phased(borrow_diags, context="borrowcheck")
+ 		if args.json:
+diff --git a/lang/driftc/stage1/ref_origins.py b/lang/driftc/stage1/ref_origins.py
+index 3f0dce7d..2ab207cd 100644
+--- a/lang/driftc/stage1/ref_origins.py
++++ b/lang/driftc/stage1/ref_origins.py
+@@ -170,6 +170,12 @@ type arguments of a call are not told
+ apart: a function with two type variables that keeps a value of only one of
+ them is rejected when the other one stands for a type that holds a reference.
+ 
++The borrow checker uses the answers too (`BorrowFacts`): which operands the
++result of a call may point into, or hold references out of, decides what stays
++borrowed while the result is in use. The analysis itself does not look at the
++order of statements; whether the referent is changed or moved while the result
++is used is found there.
++
+ The analysis fails closed: an expression form it does not know yields the
+ `UNK` origin, which no rule accepts. A value that holds it is an error where
+ it is returned (`MSG_RETURN_UNTRACED`), stored (`MSG_STORE_UNTRACED`), passed
+@@ -204,8 +210,8 @@ that stores one.
+ """
+ from __future__ import annotations
+ 
+-from dataclasses import dataclass, replace
+-from typing import Iterable, Mapping
++from dataclasses import dataclass, field, replace
++from typing import Callable, Iterable, Mapping
+ 
+ from lang.driftc.core.diagnostics import Diagnostic
+ from lang.driftc.core.function_id import FunctionId, function_id_from_obj, function_id_to_obj
+@@ -353,6 +359,32 @@ class OriginSummary:
+ 	retained: frozenset = frozenset()
+ 
+ 
++@dataclass(frozen=True)
++class CallSource:
++	"""An operand of a call that the result of the call may borrow from; the borrow checker keeps it borrowed.
++
++	`points`: the result may point where the operand points (for a place that the call borrows: into that place).
++	`holds`: the result may hold references copied out of what the operand points at.
++	"""
++
++	operand: H.HExpr
++	by_ref: bool  # The callee takes it as a reference, also when the call is written with the place itself.
++	by_mut: bool  # As an `&mut`.
++	points: bool
++	holds: bool
++
++
++@dataclass
++class BorrowFacts:
++	"""What the origin analysis tells the borrow checker about a program."""
++
++	# What the result of each call borrows, by the identity of the call node (kept next to it, so that the identity stays
++	# taken).
++	call_sources: dict[int, tuple[H.HExpr, tuple[CallSource, ...]]] = field(default_factory=dict)
++	# `RefOriginAnalysis.destructor_reads`.
++	destructor_reads: Callable[[TypeId], bool] = lambda ty: False
++
++
+ _EMPTY_SUMMARY = OriginSummary()
+ 
+ 
+@@ -399,7 +431,7 @@ for _kind in (
+ 	_INTRINSIC_SUMMARIES[_kind] = _EMPTY_SUMMARY
+ 
+ # Built-in Array methods (`lang.__intrinsic::__method::<name>`); the receiver is parameter 0.
+-_INTRINSIC_METHOD_MODULE = "lang.__intrinsic"
++INTRINSIC_METHOD_MODULE = "lang.__intrinsic"
+ _INTRINSIC_METHOD_PREFIX = "__method::"
+ _ARRAY_METHOD_SUMMARIES: dict[str, OriginSummary] = {
+ 	"get": _summary(ret=[_A(0)]),
+@@ -480,6 +512,8 @@ class RefOriginAnalysis:
+ 		self.lenient = lenient
+ 		self.signatures_by_id: Mapping[FunctionId, object] = signatures_by_id or {}
+ 		self.summaries: dict[FunctionId, OriginSummary] = {}
++		# `BorrowFacts.call_sources`; filled by the walk that reports.
++		self.call_sources: dict[int, tuple[H.HExpr, tuple[CallSource, ...]]] = {}
+ 		self._fn_by_key: dict[object, FunctionId] = {}
+ 		for fn_id, key in (function_keys_by_fn_id or {}).items():
+ 			self._fn_by_key.setdefault(key, fn_id)
+@@ -2328,7 +2362,7 @@ class _FnPass:
+ 		if kind is CallTargetKind.INTRINSIC:
+ 			summary = _INTRINSIC_SUMMARIES.get(target.intrinsic)
+ 		elif symbol is not None:
+-			if symbol.module == _INTRINSIC_METHOD_MODULE and symbol.name.startswith(_INTRINSIC_METHOD_PREFIX):
++			if symbol.module == INTRINSIC_METHOD_MODULE and symbol.name.startswith(_INTRINSIC_METHOD_PREFIX):
+ 				if self._receiver_is_array(expr):
+ 					array_method = True
+ 					summary = _ARRAY_METHOD_SUMMARIES.get(symbol.name[len(_INTRINSIC_METHOD_PREFIX):])
+@@ -2403,6 +2437,9 @@ class _FnPass:
+ 		# Parameters that take their argument by `&mut` whatever the recorded type says, and those that never do.
+ 		force_mut: set[int] = set()
+ 		never_mut: set[int] = set()
++		# Parameters that are references, and those that are `&mut` (for `CallSource`).
++		by_ref: set[int] = set()
++		by_mut: set[int] = set()
+ 		for idx in sorted(slots):
+ 			arg = slots[idx]
+ 			origin = self._eval(arg)
+@@ -2423,6 +2460,11 @@ class _FnPass:
+ 					never_mut.add(0)
+ 			args[idx] = origin
+ 			arg_types[idx] = param_ty if param_ty is not None else arg_ty
++			mode = self.tt.get(arg_types[idx]) if arg_types[idx] is not None else None
++			if (mode is not None and mode.kind is TypeKind.REF) or (idx == 0 and isinstance(expr, H.HMethodCall) and arg is expr.receiver and (array_method or self_mode in ("shared", "mut"))):
++				by_ref.add(idx)
++				if idx in force_mut or self_mode == "mut" and idx == 0 or (mode is not None and mode.kind is TypeKind.REF and mode.ref_mut):
++					by_mut.add(idx)
+ 
+ 		span = _first_span(expr, getattr(expr, "receiver", None), getattr(expr, "fn", None), *arg_exprs)
+ 		if kind is CallTargetKind.CONSTRUCTOR:
+@@ -2434,6 +2476,7 @@ class _FnPass:
+ 			# A lambda called where it is written: its own summary says what the call does.
+ 			invoked = self._invoke_lambda(int(callee_expr.node_id), args, span)
+ 			if invoked is not None:
++				self._note_sources(expr, slots, args, by_ref, by_mut, invoked, None, callee_expr)
+ 				return self._call_result(expr, invoked, span)
+ 		if callee_expr is not None:
+ 			# The callee is a value. A lambda or a named function is applied; a callable that came in through a parameter
+@@ -2456,15 +2499,84 @@ class _FnPass:
+ 					dispatched = self._dispatch_summary(call_targets, span)
+ 				self._apply_retaining(None, dispatched, [receiver, *args], span)
+ 				result |= self._apply_summary(dispatched, [receiver, *args], span)
++			self._note_sources(expr, slots, args, by_ref, by_mut, result, None, callee_expr)
+ 			return self._call_result(expr, result, span)
+ 		if indirect:
+ 			# A method behind an interface whose implementations cannot all be looked into.
+-			result = self._apply_summary(self._conservative_summary(arg_types, force_mut, never_mut), args, span)
++			summary = self._conservative_summary(arg_types, force_mut, never_mut)
++			result = self._apply_summary(summary, args, span)
++			self._note_sources(expr, slots, args, by_ref, by_mut, result, summary)
+ 			return self._call_result(expr, result, span)
+ 		if summary is None:
+ 			summary = self._conservative_summary(arg_types, force_mut, never_mut)
+ 		self._apply_retaining(callee_id if callee_id is not None else symbol, summary, args, span)
+-		return self._call_result(expr, self._apply_summary(summary, args, span, cond=self._type_args_hold(expr, callee_id, info)), span)
++		result = self._apply_summary(summary, args, span, cond=self._type_args_hold(expr, callee_id, info))
++		self._note_sources(expr, slots, args, by_ref, by_mut, result, summary)
++		return self._call_result(expr, result, span)
++
++	def _note_sources(self, expr: H.HExpr, slots: Mapping[int, H.HExpr], args: list[set], by_ref: set[int], by_mut: set[int], result: set, summary: OriginSummary | None, callee: H.HExpr | None = None) -> None:
++		"""Record which operands the result of this call borrows from (`CallSource`).
++
++		The summary names them. What a callable among the arguments hands back is known only as regions of this function,
++		and so is the result of calling a value (`summary` is None, `callee` is that value): there an operand counts when
++		the result may point where it points, or hold what is stored there.
++		"""
++		if not self.report:
++			return
++		points: set[int] = set()
++		holds: set[int] = set()
++		handed: set[int] = set()
++		if summary is None:
++			handed.update(slots)
++		else:
++			fed: dict[int, set[Atom]] = {}
++			for target, source in summary.stores:
++				if target[0] in ("K", "KM"):
++					fed.setdefault(target[1] // 256, set()).add(source)
++			work = list(summary.ret)
++			seen: set[Atom] = set()
++			while work:
++				atom = work.pop()
++				if atom in seen:
++					continue
++				seen.add(atom)
++				if atom[0] in ("A", "VA"):
++					points.add(atom[1])
++				elif atom[0] == "B":
++					holds.add(atom[1])
++				elif atom[0] == "KR":
++					# The result of calling the callable in this parameter: what it captured, or what it was called with.
++					handed.add(atom[1])
++					for source in fed.get(atom[1], ()):
++						if source[0] in ("A", "VA", "B"):
++							handed.add(source[1])
++						else:
++							work.append(source)
++		for idx in handed & set(slots):
++			if args[idx] & result:
++				points.add(idx)
++			if self._reach(args[idx]) & result:
++				holds.add(idx)
++		sources = [CallSource(slots[idx], idx in by_ref, idx in by_mut, idx in points, idx in holds) for idx in sorted(slots) if idx in points or idx in holds]
++		if isinstance(callee, H.HLambda):
++			# Called where it is written: the result may borrow what the lambda captured.
++			inner = self._lambda_pass(callee)
++			for bid, _idx in sorted(inner.outer_index.items(), key=lambda item: item[1]):
++				var = H.HVar(name=self.binding_names.get(bid, "_b"), binding_id=bid)
++				region, origin = self._region_of_binding(bid), self._origin_of_binding(bid)
++				if region & result:
++					sources.append(CallSource(var, True, True, True, bool(origin & result)))
++				elif origin & result:
++					sources.append(CallSource(var, False, False, True, bool(self._reach(origin) & result)))
++		elif callee is not None:
++			# A closure holds what it captured, and a method behind an interface may hand out a reference to its receiver.
++			sources.append(CallSource(callee, self._reads_receiver(callee, result), False, True, True))
++		self.an.call_sources[id(expr)] = (expr, tuple(sources))
++
++	def _reads_receiver(self, callee: H.HExpr, result: set) -> bool:
++		"""True if the result of calling this value may be a reference to the storage of the value itself."""
++		place = self._place(callee)
++		return place is not None and bool(set(place[0]) & result)
+ 
+ 	def _dispatch_summary(self, targets: list[FunctionId], span: Span | None) -> OriginSummary:
+ 		"""A call of an interface method reaches one of these implementations: it may do what any of them does."""
+@@ -3059,6 +3171,8 @@ def analyze_ref_origins(
+ 	package_functions: Iterable[FunctionId] = (),
+ 	checked_again: Mapping[FunctionId, object | None] | None = None,
+ 	summaries_out: dict[FunctionId, dict] | None = None,
++	borrow_facts_out: BorrowFacts | None = None,
++	stored_lambdas: Iterable[tuple[FunctionId, H.HLambda, object]] = (),
+ ) -> list[Diagnostic]:
+ 	"""Run the origin analysis over all typed function bodies, lambda bodies included, and return the violations.
+ 
+@@ -3066,12 +3180,20 @@ def analyze_ref_origins(
+ 	packages say about their functions, for those whose body is not in `typed_fns`. `package_functions`: the generic
+ 	functions of the loaded packages; a call of one that has no summary is an error. `checked_again`: the typed bodies of
+ 	those that had to be type-checked here (`package_functions_to_check_again`), None for one that could not be.
+-	`summaries_out` receives the summaries of the functions analysed here, in the form a package carries them."""
++	`summaries_out` receives the summaries of the functions analysed here, in the form a package carries them.
++	`borrow_facts_out` receives what the borrow checker needs to know.
++	`stored_lambdas`: the lambdas that became a function of their own (function they are written in, lambda, typed function
++	with the call info of the lambda). They are walked for `borrow_facts_out` only; the rules are not checked in them."""
+ 	analysis = RefOriginAnalysis(type_table=type_table, signatures_by_id=signatures_by_id, function_keys_by_fn_id=function_keys_by_fn_id, lenient=lenient, external_summaries=external_summaries, package_functions=package_functions, checked_again=checked_again)
+ 	diagnostics = analysis.analyze_program(typed_fns)
+ 	if summaries_out is not None:
+ 		summaries_out.update(analysis.export_summaries())
++	if borrow_facts_out is not None:
++		for fn_id, lam, typed_fn in stored_lambdas:
++			_FnPass(analysis, fn_id, typed_fn, lam=lam).run(report=True)
++		borrow_facts_out.call_sources.update(analysis.call_sources)
++		borrow_facts_out.destructor_reads = analysis.destructor_reads
+ 	return diagnostics
+ 
+ 
+-__all__ = ["TOOLCHAIN_PACKAGES", "OriginSummary", "RefOriginAnalysis", "analyze_ref_origins", "package_functions_to_check_again"]
++__all__ = ["TOOLCHAIN_PACKAGES", "BorrowFacts", "CallSource", "OriginSummary", "RefOriginAnalysis", "analyze_ref_origins", "package_functions_to_check_again"]
+diff --git a/lang/tests/codegen/e2e/__ownership_matrix__/_gen.py b/lang/tests/codegen/e2e/__ownership_matrix__/_gen.py
+index d92889ce..0040db85 100644
+--- a/lang/tests/codegen/e2e/__ownership_matrix__/_gen.py
++++ b/lang/tests/codegen/e2e/__ownership_matrix__/_gen.py
+@@ -1178,15 +1178,16 @@ def _token_match_bind_reassignment_before_match() -> str:
+ 	{
+ 		var r: TokenMsg = TokenMsg::Payload(t = make_token(sess_old));
+ 		// Pre-reassignment: old token alive.
+-		if sess_old.drops != 0 { return 1; }
++		match &r { TokenMsg::Payload(t) => { if t.session.drops != 0 { return 1; } }, default => { return 1; } }
+ 		r = TokenMsg::Payload(t = make_token(sess_new));
+ 		// Post-reassignment: old token dropped (sess_old.drops == 1),
+-		// new token alive (sess_new.drops == 0).  Exercises the
++		// new token alive (drops == 0, read through the token, which
++		// borrows sess_new as long as it lives).  Exercises the
+ 		// MoveOut-zero-then-StoreLocal hardening in string_arc.py —
+ 		// the drop-before-overwrite must fire on the OLD value, not
+ 		// on the synthesized zero bytes.
+ 		if sess_old.drops != 1 { return 2; }
+-		if sess_new.drops != 0 { return 3; }
++		match &r { TokenMsg::Payload(t) => { if t.session.drops != 0 { return 3; } }, default => { return 3; } }
+ 		match r {
+ 			TokenMsg::Payload(v) => {
+ 				if sess_new.drops != 0 { return 4; }
+@@ -1265,15 +1266,15 @@ def _token_match_bind_value_producing_match() -> str:
+ 			// Crucial assertion: the returned Token is live; destroy
+ 			// has NOT fired.  If the compiler incorrectly dropped `v`
+ 			// at arm-end (instead of moving it into `returned`), this
+-			// would already read sess.drops == 1.
+-			if sess.drops != 0 { return 1; }
+-			// Default arm was not taken → fallback session untouched.
+-			if sess_fb.drops != 0 { return 2; }
++			// would already read drops == 1.  (`returned` may borrow
++			// either session, so both are read after it is gone.)
++			if returned.session.drops != 0 { return 1; }
+ 		}
+ 		// `returned` scope-dropped here → destroy fires once.
+ 		if sess.drops != 1 { return 3; }
+ 		// Scrutinee `m` was consumed by the Payload arm's move; its
+ 		// scope-drop below reads the tombstone bytes and is a no-op.
++		// The default arm was not taken: the fallback session is untouched.
+ 		if sess_fb.drops != 0 { return 4; }
+ 	}
+ 	// Post-scrutinee-scope: tombstone route means sess.drops stays 1.
+@@ -1448,7 +1449,7 @@ def token_site_struct_ctor(shape: str) -> str:
+     decls, access = token_access(shape)
+     return f"""	{{
+ {decls}		val bag: TokenBag = TokenBag(t = {access});
+-		if sess.drops != 0 {{ return 1; }}
++		if bag.t.session.drops != 0 {{ return 1; }}
+ 	}}
+ """
+ 
+@@ -1488,7 +1489,7 @@ def token_site_return_value(shape: str) -> str:
+     # wrapping block.
+     return f"""	{{
+ 		val v: Token = produce_{shape}(sess);
+-		if sess.drops != 0 {{ return 1; }}
++		if v.session.drops != 0 {{ return 1; }}
+ 	}}
+ """
+ 
+@@ -1503,7 +1504,7 @@ def token_site_local_assign(shape: str) -> str:
+ 		var dst_sess: Session = Session(drops = 0);
+ 		var dst: Token = make_token(dst_sess);
+ {decls}		dst = {access};
+-		if sess.drops != 0 {{ return 1; }}
++		if dst.session.drops != 0 {{ return 1; }}
+ 	}}
+ """
+ 
+diff --git a/lang/tests/codegen/e2e/om_local_assign_token/main.drift b/lang/tests/codegen/e2e/om_local_assign_token/main.drift
+index d7b9d567..145da495 100644
+--- a/lang/tests/codegen/e2e/om_local_assign_token/main.drift
++++ b/lang/tests/codegen/e2e/om_local_assign_token/main.drift
+@@ -43,7 +43,7 @@ fn scenario_hvar_move() nothrow -> Int {
+ 		var dst: Token = make_token(dst_sess);
+ 	val tok: Token = make_token(sess);
+ 		dst = move tok;
+-		if sess.drops != 0 { return 1; }
++		if dst.session.drops != 0 { return 1; }
+ 	}
+ 	// destination container scope-dropped above; destructor
+ 	// must have run exactly once.
+@@ -56,7 +56,7 @@ fn scenario_hcall_rvalue() nothrow -> Int {
+ 		var dst_sess: Session = Session(drops = 0);
+ 		var dst: Token = make_token(dst_sess);
+ 		dst = make_token(sess);
+-		if sess.drops != 0 { return 1; }
++		if dst.session.drops != 0 { return 1; }
+ 	}
+ 	// destination container scope-dropped above; destructor
+ 	// must have run exactly once.
+diff --git a/lang/tests/codegen/e2e/om_match_bind_token/main.drift b/lang/tests/codegen/e2e/om_match_bind_token/main.drift
+index 9ce60dc9..d70ae53d 100644
+--- a/lang/tests/codegen/e2e/om_match_bind_token/main.drift
++++ b/lang/tests/codegen/e2e/om_match_bind_token/main.drift
+@@ -120,15 +120,16 @@ fn scenario_reassignment_before_match() nothrow -> Int {
+ 	{
+ 		var r: TokenMsg = TokenMsg::Payload(t = make_token(sess_old));
+ 		// Pre-reassignment: old token alive.
+-		if sess_old.drops != 0 { return 1; }
++		match &r { TokenMsg::Payload(t) => { if t.session.drops != 0 { return 1; } }, default => { return 1; } }
+ 		r = TokenMsg::Payload(t = make_token(sess_new));
+ 		// Post-reassignment: old token dropped (sess_old.drops == 1),
+-		// new token alive (sess_new.drops == 0).  Exercises the
++		// new token alive (drops == 0, read through the token, which
++		// borrows sess_new as long as it lives).  Exercises the
+ 		// MoveOut-zero-then-StoreLocal hardening in string_arc.py —
+ 		// the drop-before-overwrite must fire on the OLD value, not
+ 		// on the synthesized zero bytes.
+ 		if sess_old.drops != 1 { return 2; }
+-		if sess_new.drops != 0 { return 3; }
++		match &r { TokenMsg::Payload(t) => { if t.session.drops != 0 { return 3; } }, default => { return 3; } }
+ 		match r {
+ 			TokenMsg::Payload(v) => {
+ 				if sess_new.drops != 0 { return 4; }
+@@ -182,15 +183,15 @@ fn scenario_value_producing_match() nothrow -> Int {
+ 			// Crucial assertion: the returned Token is live; destroy
+ 			// has NOT fired.  If the compiler incorrectly dropped `v`
+ 			// at arm-end (instead of moving it into `returned`), this
+-			// would already read sess.drops == 1.
+-			if sess.drops != 0 { return 1; }
+-			// Default arm was not taken → fallback session untouched.
+-			if sess_fb.drops != 0 { return 2; }
++			// would already read drops == 1.  (`returned` may borrow
++			// either session, so both are read after it is gone.)
++			if returned.session.drops != 0 { return 1; }
+ 		}
+ 		// `returned` scope-dropped here → destroy fires once.
+ 		if sess.drops != 1 { return 3; }
+ 		// Scrutinee `m` was consumed by the Payload arm's move; its
+ 		// scope-drop below reads the tombstone bytes and is a no-op.
++		// The default arm was not taken: the fallback session is untouched.
+ 		if sess_fb.drops != 0 { return 4; }
+ 	}
+ 	// Post-scrutinee-scope: tombstone route means sess.drops stays 1.
+diff --git a/lang/tests/codegen/e2e/om_return_value_token/main.drift b/lang/tests/codegen/e2e/om_return_value_token/main.drift
+index bdb9bbf3..8a234e16 100644
+--- a/lang/tests/codegen/e2e/om_return_value_token/main.drift
++++ b/lang/tests/codegen/e2e/om_return_value_token/main.drift
+@@ -49,7 +49,7 @@ fn scenario_hvar_move() nothrow -> Int {
+ 	var sess: Session = Session(drops = 0);
+ 	{
+ 		val v: Token = produce_hvar_move(sess);
+-		if sess.drops != 0 { return 1; }
++		if v.session.drops != 0 { return 1; }
+ 	}
+ 	// destination container scope-dropped above; destructor
+ 	// must have run exactly once.
+@@ -60,7 +60,7 @@ fn scenario_hcall_rvalue() nothrow -> Int {
+ 	var sess: Session = Session(drops = 0);
+ 	{
+ 		val v: Token = produce_hcall_rvalue(sess);
+-		if sess.drops != 0 { return 1; }
++		if v.session.drops != 0 { return 1; }
+ 	}
+ 	// destination container scope-dropped above; destructor
+ 	// must have run exactly once.
+diff --git a/lang/tests/codegen/e2e/om_struct_ctor_token/main.drift b/lang/tests/codegen/e2e/om_struct_ctor_token/main.drift
+index 6b738b01..3b506217 100644
+--- a/lang/tests/codegen/e2e/om_struct_ctor_token/main.drift
++++ b/lang/tests/codegen/e2e/om_struct_ctor_token/main.drift
+@@ -44,7 +44,7 @@ fn scenario_hvar_move() nothrow -> Int {
+ 	{
+ 	val tok: Token = make_token(sess);
+ 		val bag: TokenBag = TokenBag(t = move tok);
+-		if sess.drops != 0 { return 1; }
++		if bag.t.session.drops != 0 { return 1; }
+ 	}
+ 	// destination container scope-dropped above; destructor
+ 	// must have run exactly once.
+@@ -55,7 +55,7 @@ fn scenario_hcall_rvalue() nothrow -> Int {
+ 	var sess: Session = Session(drops = 0);
+ 	{
+ 		val bag: TokenBag = TokenBag(t = make_token(sess));
+-		if sess.drops != 0 { return 1; }
++		if bag.t.session.drops != 0 { return 1; }
+ 	}
+ 	// destination container scope-dropped above; destructor
+ 	// must have run exactly once.
+diff --git a/lang/tests/codegen/e2e/result_ok_mixed_payload_arms_drop_ordering/main.drift b/lang/tests/codegen/e2e/result_ok_mixed_payload_arms_drop_ordering/main.drift
+index aa00cbf0..a05f7b1d 100644
+--- a/lang/tests/codegen/e2e/result_ok_mixed_payload_arms_drop_ordering/main.drift
++++ b/lang/tests/codegen/e2e/result_ok_mixed_payload_arms_drop_ordering/main.drift
+@@ -42,8 +42,8 @@ fn check(copy_arm: Bool) nothrow -> Int {
+ 		core.Result::Err(_) => { return 10; },
+ 		core.Result::Ok(v) => {
+ 			var conn = move v;
+-			if not alive { return 11; }
+-			if drops != 0 { return 12; }
++			if not *conn.tracker.alive { return 11; }
++			if *conn.tracker.drops != 0 { return 12; }
+ 			match &conn.resp {
+ 				Resp::Copy(id) => {
+ 					if not copy_arm { return 13; }
+@@ -53,8 +53,8 @@ fn check(copy_arm: Bool) nothrow -> Int {
+ 					if copy_arm { return 15; }
+ 				}
+ 			}
+-			if not alive { return 17; }
+-			if drops != 0 { return 18; }
++			if not *conn.tracker.alive { return 17; }
++			if *conn.tracker.drops != 0 { return 18; }
+ 			return 0;
+ 		}
+ 	}
+diff --git a/lang/tests/codegen/e2e/result_ok_move_conn_source_drop_regression/main.drift b/lang/tests/codegen/e2e/result_ok_move_conn_source_drop_regression/main.drift
+index 26b2cfb8..c895fb11 100644
+--- a/lang/tests/codegen/e2e/result_ok_move_conn_source_drop_regression/main.drift
++++ b/lang/tests/codegen/e2e/result_ok_move_conn_source_drop_regression/main.drift
+@@ -39,7 +39,7 @@ pub fn main() nothrow -> Int {
+ 		core.Result::Err(_) => { return 10; },
+ 		core.Result::Ok(v) => {
+ 			var conn = move v;
+-			if not alive { return 21; }
++			if not *conn.session.drop_flag { return 21; }
+ 			if not conn.session.state.reusable { return 22; }
+ 			if conn.session.state.autocommit_enabled { return 23; }
+ 			if conn.session.state.in_transaction { return 24; }
+diff --git a/lang/tests/codegen/e2e/result_ok_noncopy_binder_drop_ordering/main.drift b/lang/tests/codegen/e2e/result_ok_noncopy_binder_drop_ordering/main.drift
+index ebe7aa52..a7f99c4d 100644
+--- a/lang/tests/codegen/e2e/result_ok_noncopy_binder_drop_ordering/main.drift
++++ b/lang/tests/codegen/e2e/result_ok_noncopy_binder_drop_ordering/main.drift
+@@ -43,8 +43,8 @@ pub fn main() nothrow -> Int {
+ 		core.Result::Err(_) => { return 10; },
+ 		core.Result::Ok(v) => {
+ 			var conn = move v;
+-			if not alive { return 21; }
+-			if drops != 0 { return 22; }
++			if not *conn.session.alive_flag { return 21; }
++			if *conn.session.drop_count != 0 { return 22; }
+ 			if not conn.session.state.reusable { return 23; }
+ 			if conn.session.state.autocommit_enabled { return 24; }
+ 			if conn.session.state.in_transaction { return 25; }
+diff --git a/lang/tests/codegen/e2e/scope_guard_nested_push/main.drift b/lang/tests/codegen/e2e/scope_guard_nested_push/main.drift
+index c6f21e72..81048152 100644
+--- a/lang/tests/codegen/e2e/scope_guard_nested_push/main.drift
++++ b/lang/tests/codegen/e2e/scope_guard_nested_push/main.drift
+@@ -43,9 +43,27 @@ fn _outer(st: &mut rt.ScopedStack<String>) nothrow -> Int {
+ 	return 0;
+ }
+ 
+-fn _drained(st: &mut rt.ScopedStack<String>) nothrow -> Int {
+-	val g = st.push("a" + "b");
+-	match st.pop() {
++struct State { s: rt.ScopedStack<String> }
++
++fn _enter() nothrow -> Optional<rt.ScopeGuard<String>> {
++	match rt.get_mut<type State>(rt.thread_registry()) {
++		Some(t) => { return Optional::Some(t.s.push("a" + "b")); },
++		None => { return Optional::None(); }
++	}
++}
++
++fn _pop() nothrow -> Optional<String> {
++	match rt.get_mut<type State>(rt.thread_registry()) {
++		Some(t) => { return t.s.pop(); },
++		None => { return Optional::None(); }
++	}
++}
++
++// A stack in the registry can be drained while a guard of it is alive; a local one is borrowed by the guard.
++fn _drained() nothrow -> Int {
++	val _ = rt.thread_registry().set<type State>(State(s = rt.scoped_stack<type String>()));
++	val g = _enter();
++	match _pop() {
+ 		Some(v) => {
+ 			if v.len != 2 {
+ 				return 8;
+@@ -65,7 +83,7 @@ pub fn main() nothrow -> Int {
+ 	if not st.is_empty() {
+ 		return 10;
+ 	}
+-	val rc2 = _drained(st);
++	val rc2 = _drained();
+ 	if rc2 != 0 {
+ 		return rc2;
+ 	}
+diff --git a/lang/tests/codegen/e2e/std_log_context_nested_scopes/main.drift b/lang/tests/codegen/e2e/std_log_context_nested_scopes/main.drift
+index 2a0a46f9..1cacd8fb 100644
+--- a/lang/tests/codegen/e2e/std_log_context_nested_scopes/main.drift
++++ b/lang/tests/codegen/e2e/std_log_context_nested_scopes/main.drift
+@@ -4,13 +4,13 @@ import std.core as core;
+ import std.log as log;
+ import std.runtime as rt;
+ 
+-fn _inner(main: &log.Logger, st: &mut rt.ScopedStack<log.LogContext>) nothrow -> Int {
++fn _inner(main: &log.Logger, g1: &mut rt.ScopeGuard<log.LogContext>) nothrow -> Int {
+ 	var inner = log.log_context();
+ 	inner.put("user", "u-inner");
+ 	inner.put("req", "r-inner");
+ 	inner.put("span", "s1");
+-	val g2 = st.push(move inner);
+-	match st.peek() {
++	val g2 = g1.push(move inner);
++	match g2.peek() {
+ 		Some(top) => {
+ 			main.info("inner", top, {"req": core.diagnostic_json_string("r-override"), "code": core.diagnostic_json_int(500)});
+ 		},
+@@ -25,8 +25,8 @@ fn _outer(main: &log.Logger, st: &mut rt.ScopedStack<log.LogContext>) nothrow ->
+ 	var outer = log.log_context();
+ 	outer.put("user", "u-outer");
+ 	outer.put("req", "r-outer");
+-	val g1 = st.push(move outer);
+-	match st.peek() {
++	var g1 = st.push(move outer);
++	match g1.peek() {
+ 		Some(top) => {
+ 			main.info("outer-before", top);
+ 		},
+@@ -34,11 +34,11 @@ fn _outer(main: &log.Logger, st: &mut rt.ScopedStack<log.LogContext>) nothrow ->
+ 			return 22;
+ 		}
+ 	}
+-	val rc = _inner(main, st);
++	val rc = _inner(main, g1);
+ 	if rc != 0 {
+ 		return rc;
+ 	}
+-	match st.peek() {
++	match g1.peek() {
+ 		Some(top2) => {
+ 			main.info("outer-after", top2);
+ 		},
+diff --git a/lang/tests/codegen/e2e/std_log_context_scoped/main.drift b/lang/tests/codegen/e2e/std_log_context_scoped/main.drift
+index 6e445b7b..befd60dc 100644
+--- a/lang/tests/codegen/e2e/std_log_context_scoped/main.drift
++++ b/lang/tests/codegen/e2e/std_log_context_scoped/main.drift
+@@ -9,10 +9,10 @@ fn _with_ctx(main: &log.Logger, st: &mut rt.ScopedStack<log.LogContext>) nothrow
+ 	ctx.put("user", "u-1");
+ 	ctx.put("req", "r-1");
+ 	val g = st.push(move ctx);
+-	if st.depth() != 1 {
++	if g.depth() != 1 {
+ 		return 2;
+ 	}
+-	match st.peek() {
++	match g.peek() {
+ 		Some(top) => {
+ 			main.info("auth-start", top);
+ 			main.info("auth-failed", top, {"user": core.diagnostic_json_string("u-override"), "code": core.diagnostic_json_int(401)});
+diff --git a/lang/tests/codegen/e2e/std_runtime_scoped_stack_basic/main.drift b/lang/tests/codegen/e2e/std_runtime_scoped_stack_basic/main.drift
+index 30ef972e..20977059 100644
+--- a/lang/tests/codegen/e2e/std_runtime_scoped_stack_basic/main.drift
++++ b/lang/tests/codegen/e2e/std_runtime_scoped_stack_basic/main.drift
+@@ -2,12 +2,12 @@ module main;
+ 
+ import std.runtime as rt;
+ 
+-fn _with_inner(st: &mut rt.ScopedStack<Int>) nothrow -> Int {
+-	val g2 = st.push(20);
+-	if st.depth() != 2 {
++fn _with_inner(g1: &mut rt.ScopeGuard<Int>) nothrow -> Int {
++	val g2 = g1.push(20);
++	if g2.depth() != 2 {
+ 		return 10;
+ 	}
+-	match st.peek() {
++	match g2.peek() {
+ 		Some(v4) => {
+ 			if *v4 != 20 {
+ 				return 11;
+@@ -19,11 +19,11 @@ fn _with_inner(st: &mut rt.ScopedStack<Int>) nothrow -> Int {
+ }
+ 
+ fn _with_outer(st: &mut rt.ScopedStack<Int>) nothrow -> Int {
+-	val g1 = st.push(10);
+-	if st.depth() != 1 {
++	var g1 = st.push(10);
++	if g1.depth() != 1 {
+ 		return 4;
+ 	}
+-	match st.peek() {
++	match g1.peek() {
+ 		Some(v) => {
+ 			if *v != 10 {
+ 				return 5;
+@@ -31,13 +31,13 @@ fn _with_outer(st: &mut rt.ScopedStack<Int>) nothrow -> Int {
+ 		},
+ 		None => { return 6; }
+ 	}
+-	match st.peek_mut() {
++	match g1.peek_mut() {
+ 		Some(v2) => {
+ 			*v2 = *v2 + 1;
+ 		},
+ 		None => { return 7; }
+ 	}
+-	match st.peek() {
++	match g1.peek() {
+ 		Some(v3) => {
+ 			if *v3 != 11 {
+ 				return 8;
+@@ -45,14 +45,14 @@ fn _with_outer(st: &mut rt.ScopedStack<Int>) nothrow -> Int {
+ 		},
+ 		None => { return 9; }
+ 	}
+-	val inner_rc = _with_inner(st);
++	val inner_rc = _with_inner(g1);
+ 	if inner_rc != 0 {
+ 		return inner_rc;
+ 	}
+-	if st.depth() != 1 {
++	if g1.depth() != 1 {
+ 		return 13;
+ 	}
+-	match st.peek() {
++	match g1.peek() {
+ 		Some(v5) => {
+ 			if *v5 != 11 {
+ 				return 14;
+@@ -60,18 +60,54 @@ fn _with_outer(st: &mut rt.ScopedStack<Int>) nothrow -> Int {
+ 		},
+ 		None => { return 15; }
+ 	}
+-	match st.pop() {
+-		Some(v6) => {
+-			if v6 != 11 {
+-				return 16;
++	return 0;
++}
++
++struct State { s: rt.ScopedStack<Int> }
++
++fn _enter() nothrow -> Optional<rt.ScopeGuard<Int>> {
++	match rt.get_mut<type State>(rt.thread_registry()) {
++		Some(t) => { return Optional::Some(t.s.push(10)); },
++		None => { return Optional::None(); }
++	}
++}
++
++fn _pop() nothrow -> Optional<Int> {
++	match rt.get_mut<type State>(rt.thread_registry()) {
++		Some(t) => { return t.s.pop(); },
++		None => { return Optional::None(); }
++	}
++}
++
++// A direct pop while the guard is alive gives the value as it was changed through the guard.  The stack is in the
++// registry: a local one is borrowed by the guard.
++fn _popped_directly() nothrow -> Int {
++	val _ = rt.thread_registry().set<type State>(State(s = rt.scoped_stack<type Int>()));
++	match _enter() {
++		Some(entered) => {
++			var g = move entered;
++			match g.peek_mut() {
++				Some(v) => { *v = *v + 1; },
++				None => { return 21; }
++			}
++			match _pop() {
++				Some(v6) => {
++					if v6 != 11 {
++						return 22;
++					}
++				},
++				None => { return 17; }
++			}
++			if g.depth() != 0 {
++				return 18;
+ 			}
+ 		},
+-		None => { return 17; }
++		None => { return 23; }
+ 	}
+-	if not st.is_empty() {
+-		return 18;
++	match _pop() {
++		Some(_v) => { return 24; },
++		None => { return 0; }
+ 	}
+-	return 0;
+ }
+ 
+ fn _push_one(st: &mut rt.ScopedStack<Int>) nothrow -> Int {
+@@ -95,9 +131,17 @@ fn run() nothrow -> Int {
+ 	if outer_rc != 0 {
+ 		return outer_rc;
+ 	}
++	match st.pop() {
++		Some(_v6) => { return 16; },
++		None => {}
++	}
+ 	if not st.is_empty() {
+ 		return 19;
+ 	}
++	val popped_rc = _popped_directly();
++	if popped_rc != 0 {
++		return popped_rc;
++	}
+ 	val one_rc = _push_one(st);
+ 	if one_rc != 0 {
+ 		return one_rc;
+diff --git a/lang/tests/driver/test_call_result_holds_borrow.py b/lang/tests/driver/test_call_result_holds_borrow.py
+new file mode 100644
+index 00000000..1f6c1296
+--- /dev/null
++++ b/lang/tests/driver/test_call_result_holds_borrow.py
+@@ -0,0 +1,294 @@
++# vim: set noexpandtab: -*- indent-tabs-mode: t -*-
++"""What a call returns keeps what it borrows borrowed (LANGUAGE_BUG regression, spec 1.3 and 3.6).
++
++With `fn text(self: &B) nothrow -> &String { return &self.s; }`, `val r = b.text(); b = make("2"); .. *r ..` compiled: the
++borrow checker dropped the loan of the auto-borrowed receiver when the call ended, although the result carries it.  Assigning
++`b` showed the new string through `r`; moving `b` made `r` read a value that was gone.
++
++The mark `@` in a rejected function stands where the error must be: where the same error is reported for `val r = &b.s;`,
++so at the `(` of a method call.  All of them are in one program, and so are all valid
++functions: one compilation each.
++"""
++
++from __future__ import annotations
++
++import json
++import os
++import subprocess
++import sys
++from pathlib import Path
++
++import pytest
++
++from lang.codegen.llvm.test_utils import sanitizer_timeout
++
++ROOT = Path(__file__).resolve().parents[3]
++
++PRELUDE = """
++module main;
++
++import std.console as console;
++import std.containers as containers;
++import std.core as core;
++import std.mem as mem;
++import std.runtime as rt;
++import std.iter as iter;
++use trait iter.SinglePassIterator;
++
++struct B { pub s: String, pub n: Int }
++struct View { pub r: &String }
++struct Both { pub v: View, pub own: String }
++struct Edit { pub b: &mut B }
++struct Guard { pub r: &String }
++struct Node { pub n: Int, pub next: Array<Node> }
++struct Words { pub xs: &Array<String>, pub i: Int }
++
++interface Text { fn itext(self: &Self) nothrow -> &String; }
++
++implement B {
++	pub fn text(self: &B) nothrow -> &String { return &self.s; }
++	pub fn num(self: &B) nothrow -> &Int { return &self.n; }
++	pub fn at(self: &B, i: Int) nothrow -> &String { return &self.s; }
++	pub fn view(self: &B) nothrow -> View { return View(r = &self.s); }
++	pub fn maybe(self: &B) nothrow -> Optional<&String> { return Optional::Some(&self.s); }
++	pub fn guard(self: &B) nothrow -> Guard { return Guard(r = &self.s); }
++	pub fn owned(self: &B) nothrow -> String { return self.s + "!"; }
++	pub fn pick(self: &B, other: &String) nothrow -> &String { return other; }
++	pub fn touch(self: &mut B) nothrow -> &String { self.n = self.n + 1; return &self.s; }
++	pub fn text_mut(self: &mut B) nothrow -> &mut String { return &mut self.s; }
++	pub fn edit(self: &mut B) nothrow -> Edit { return Edit(b = self); }
++	pub fn set(self: &mut B, n: Int) nothrow -> Void { self.n = n; self.s = "a new string that lives on the heap"; }
++}
++implement Text for B { pub fn itext(self: &B) nothrow -> &String { return &self.s; } }
++implement View { pub fn name(self: &View) nothrow -> &String { return self.r; } }
++implement Both {
++	pub fn inner(self: &Both) nothrow -> &View { return &self.v; }
++	pub fn own_text(self: &Both) nothrow -> &String { return &self.own; }
++}
++implement core.Destructible for Guard { pub fn destroy(self: Guard) nothrow -> Void { console.println(f"end {self.r.byte_length()}"); } }
++implement Node {
++	pub fn first(self: &Node) nothrow -> &Node { return &self.next[0]; }
++	pub fn first_mut(self: &mut Node) nothrow -> &mut Node { return &mut self.next[0]; }
++	pub fn bump(self: &mut Node) nothrow -> Void { self.n = self.n + 1; }
++}
++implement Words {
++	pub fn advance(self: &mut Words) nothrow -> Optional<&String> {
++		if self.i >= self.xs.len() { return Optional::None(); }
++		val k = self.i;
++		self.i = k + 1;
++		return Optional::Some(&self.xs[k]);
++	}
++}
++
++// 6 bytes more than `a`.
++fn make(a: String) nothrow -> B { return B(s = a + " owned", n = 1); }
++fn id(i: Int) nothrow -> Int { return i; }
++fn free_text(b: &B) nothrow -> &String { return &b.s; }
++fn free_view(b: &B) nothrow -> View { return View(r = &b.s); }
++fn free_mut(b: &mut B) nothrow -> &mut String { return &mut b.s; }
++fn second(a: &B, b: &B) nothrow -> &String { return &b.s; }
++fn same<T>(x: &T) nothrow -> &T { return x; }
++fn through_interface(x: &Text) nothrow -> &String { return x.itext(); }
++fn sum(a: &String, n: Int) nothrow -> Int { return a.byte_length() + n; }
++fn take(b: B) nothrow -> Int { return b.n; }
++fn finish(g: Guard) nothrow -> Int { return g.r.byte_length(); }
++fn num_of(b: &B) nothrow -> Int { return b.n; }
++fn apply(b: &B, f: Fn(&B) nothrow -> Int) nothrow -> Int { return f(b); }
++struct Shelf { pub bs: Array<Sheet>, pub n: Int }
++struct Sheet { pub xs: Array<String>, pub n: Int }
++implement Shelf {
++	pub fn names(self: &Shelf) nothrow -> containers.ArrayBorrowIter<String> { return iter.Iterable::iter(&self.bs[0].xs); }
++	pub fn walk(self: &Shelf) nothrow -> Words { return Words(xs = &self.bs[0].xs, i = 0); }
++	pub fn grow(self: &mut Shelf) nothrow -> Void { self.bs.push(words()); }
++}
++fn words() nothrow -> Sheet { return Sheet(xs = ["1", "22"], n = 1); }
++fn sheets() nothrow -> Array<Sheet> { var bs: Array<Sheet> = []; bs.push(words()); return move bs; }
++fn shelf() nothrow -> Shelf { return Shelf(bs = sheets(), n = 1); }
++// Runs over an array inside the one it is given; the types do not tell them apart.
++fn inner_nodes(xs: &Array<Node>) nothrow -> containers.ArrayBorrowIter<Node> { return iter.Iterable::iter(&xs[0].next); }
++interface Anew { fn anew(self: &mut Self) nothrow -> Void; }
++implement Anew for Array<String> { pub fn anew(self: &mut Array<String>) nothrow -> Void { *self = ["3"]; } }
++fn refill(xs: &mut Array<String>) nothrow -> Int { *xs = ["3"]; return 1; }
++fn length(o: Optional<&String>) nothrow -> Int { match o { Some(x) => { return x.byte_length(); }, None => { return 0; } } }
++implement iter.Iterable<Words, &String, Words> for Words { pub fn iter(self: Words) nothrow -> Words { return move self; } }
++implement iter.SinglePassIterator<&String> for Words { pub fn next(self: &mut Words) nothrow -> Optional<&String> { return self.advance(); } }
++fn leaf(n: Int) nothrow -> Node { val none: Array<Node> = []; return Node(n = n, next = move none); }
++fn wrap(n: Int, c: Node) nothrow -> Node { var one: Array<Node> = []; one.push(move c); return Node(n = n, next = move one); }
++""".lstrip()
++
++WRITE, MOVE, MUT, READ = "cannot write to '{}' while it is borrowed", "cannot move '{}' while borrowed", "cannot take mutable borrow while borrow active on '{}'", "cannot read '{}' while it is mutably borrowed"
++
++# name: (body, message, variable)
++REJECTED: dict[str, tuple[str, str, str]] = {
++	# The receiver is a variable.
++	"assign": ('var b = make("1"); val r = b.text(); @b = make("2"); return r.byte_length();', WRITE, "b"),
++	"assign_field": ('var b = make("1"); val r = b.text(); @b.s = "2"; return r.byte_length();', WRITE, "b"),
++	"move_away": ('val b = make("1"); val r = b.text(); val z = @move b; return r.byte_length() + z.n;', MOVE, "b"),
++	"mut_method": ('var b = make("1"); val r = b.text(); b.set@(2); return r.byte_length();', MUT, "b"),
++	"swapped": ('var b = make("1"); var c = make("2"); val r = b.text(); mem.swap(@b, c); return r.byte_length();', WRITE, "b"),
++	"in_loop": ('var b = make("1"); val r = b.text(); var n = 0; while n < 9 { n = n + r.byte_length(); @b = make("2"); } return n;', WRITE, "b"),
++	"copied_ref": ('var b = make("1"); val r = b.text(); val k = r; @b = make("2"); return k.byte_length();', WRITE, "b"),
++	"never_used": ('var b = make("1"); val r = b.text(); @b = make("2"); return b.n;', WRITE, "b"),  # As for `val r = &b.s;`.
++	"later_operand": ('val b = make("1"); return sum(b.text(), take(@move b));', MOVE, "b"),
++	# The receiver is an element, with a number and with a leading dot as the argument.
++	"element_push": ('var bs = [make("1")]; val r = bs[id(0)].at(1); @bs.push(make("2")); return r.byte_length();', MUT, "bs"),
++	"element_assign": ('var bs = [make("1")]; val r = bs[id(0)].at(1); @bs[0] = make("2"); return r.byte_length();', WRITE, "bs"),
++	"array_assign": ('var bs = [make("1")]; val r = bs[id(0)].at(1); @bs = [make("2")]; return r.byte_length();', WRITE, "bs"),
++	"array_move": ('var bs = [make("1")]; val r = bs[id(0)].at(1); val z = @move bs; return r.byte_length() + z.len();', MOVE, "bs"),
++	"dot_push": ('var bs = [make("1")]; val r = bs[id(0)].at(.n); @bs.push(make("2")); return r.byte_length();', MUT, "bs"),
++	"dot_element_assign": ('var bs = [make("1")]; val r = bs[id(0)].at(.n); @bs[0] = make("2"); return r.byte_length();', WRITE, "bs"),
++	"dot_array_assign": ('var bs = [make("1")]; val r = bs[id(0)].at(.n); @bs = [make("2")]; return r.byte_length();', WRITE, "bs"),
++	"dot_array_move": ('var bs = [make("1")]; val r = bs[id(0)].at(.n); val z = @move bs; return r.byte_length() + z.len();', MOVE, "bs"),
++	# The receiver is a reference.
++	"through_mut_ref": ('var b = make("1"); val p = &mut b; val r = p.text(); @p.set(2); return r.byte_length();', MUT, "p"),
++	"behind_ref": ('var b = make("1"); val p = &b; val r = p.text(); @b = make("2"); return r.byte_length();', WRITE, "b"),
++	# An `&mut` receiver: a shared result borrows it `&`, an `&mut` in the result borrows it `&mut`.
++	"mut_receiver": ('var b = make("1"); val r = b.touch(); @b = make("2"); return r.byte_length();', WRITE, "b"),
++	"mut_result": ('var b = make("1"); val r = b.text_mut(); @b = make("2"); *r = "3"; return b.n;', WRITE, "b"),
++	"mut_result_read": ('var b = make("1"); val r = b.text_mut(); @val n = b.n; *r = "3"; return n;', READ, "b"),
++	"mut_in_struct": ('var b = make("1"); val e = b.edit(); @b = make("2"); e.b.n = 3; return b.n;', WRITE, "b"),
++	# The result holds the reference.
++	"in_struct": ('var b = make("1"); val v = b.view(); @b = make("2"); return v.r.byte_length();', WRITE, "b"),
++	"in_struct_moved": ('val b = make("1"); val v = b.view(); val z = @move b; return v.r.byte_length() + z.n;', MOVE, "b"),
++	"out_of_struct": ('var b = make("1"); val v = b.view(); val r = v.name(); @b = make("2"); return r.byte_length();', WRITE, "b"),
++	"out_of_field": ('var b = make("1"); val h = Both(v = b.view(), own = "x"); val r = h.v.r; @b = make("2"); return r.byte_length();', WRITE, "b"),
++	"chained": ('var b = make("1"); val r = b.view().name(); @b = make("2"); return r.byte_length();', WRITE, "b"),
++	"deep": ('var b = make("1"); val h = Both(v = b.view(), own = "x"); val p = &h; val q = p.inner(); val r = q.name(); @b = make("2"); return r.byte_length();', WRITE, "b"),
++	"into_field": ('val a = make("0"); var b = make("1"); var v = a.view(); v.r = b.text(); @b = make("2"); return v.r.byte_length();', WRITE, "b"),
++	"in_optional": ('var b = make("1"); val o = b.maybe(); @b = make("2"); match o { Some(r) => { return r.byte_length(); }, None => { return 0; } }', WRITE, "b"),
++	"matched_optional": ('var b = make("1"); match b.maybe() { Some(r) => { @b = make("2"); return r.byte_length(); }, None => { return 0; } }', WRITE, "b"),
++	"in_array": ('var b = make("1"); val rs = [b.text()]; @b = make("2"); return rs[0].byte_length();', WRITE, "b"),
++	"in_callback": ('var b = make("1"); val r = b.text(); val f = core.callback0(| | nothrow => r.byte_length()); @b = make("2"); return f.call();', WRITE, "b"),
++	# Free functions and other callees.
++	"free_function": ('var b = make("1"); val r = free_text(b); @b = make("2"); return r.byte_length();', WRITE, "b"),
++	"free_struct": ('val b = make("1"); val v = free_view(b); val z = @move b; return v.r.byte_length() + z.n;', MOVE, "b"),
++	"free_mut": ('var b = make("1"); val r = free_mut(b); @b = make("2"); *r = "3"; return b.n;', WRITE, "b"),
++	"second_parameter": ('val a = make("1"); var b = make("2"); val r = second(a, b); @b = make("3"); return r.byte_length();', WRITE, "b"),
++	"generic": ('var b = make("1"); val r = same(b); @b = make("2"); return r.n;', WRITE, "b"),
++	"behind_interface": ('var b = make("1"); val r = through_interface(&b); @b = make("2"); return r.byte_length();', WRITE, "b"),
++	"function_value": ('val f: Fn(&B) nothrow -> &String = free_text; var b = make("1"); val r = f(b); @b = make("2"); return r.byte_length();', WRITE, "b"),
++	# The guard of the standard library holds an `&mut` to its stack; use the stack through the guard (`g.depth()`).
++	"scope_guard_read": ('var st = rt.scoped_stack<type String>(); val g = st.push("1"); val n = st.depth@(); return n;', "cannot take shared borrow while mutable borrow active on '{}'", "st"),
++	"scope_guard_push": ('var st = rt.scoped_stack<type String>(); val g = st.push("1"); val h = st.push@("2"); return g.depth();', MUT, "st"),
++	# An iterator of the standard library checks for a change when it is used (spec 8.3); what it handed out does not.
++	"iterator_item": ('var m = containers.hash_map<type Int, String>(); m.insert(1, "1"); var it = m.iter(); val e = it.next(); m.insert@(2, "2"); match e { Some(x) => { return x.value.byte_length(); }, None => { return 0; } }', MUT, "m"),
++	"iterator_moved": ('var m = containers.hash_map<type Int, String>(); m.insert(1, "1"); var it = m.iter(); val z = @move m; match it.next() { Some(_) => { return z.len(); }, None => { return 0; } }', MOVE, "m"),
++	# That check reads the container, so the container must stay: no change of a value around it, and no replacement.
++	"iterator_element_push": ('var bs = sheets(); var it = iter.Iterable::iter(&bs[0].xs); @bs.push(words()); return length(it.next());', MUT, "bs"),
++	"iterator_element_pop": ('var bs = sheets(); var it = iter.Iterable::iter(&bs[0].xs); val _ = @bs.pop(); return length(it.next());', MUT, "bs"),
++	"iterator_element_assign": ('var bs = sheets(); var it = iter.Iterable::iter(&bs[0].xs); @bs[0] = words(); return length(it.next());', WRITE, "bs"),
++	"iterator_field_method": ('var s = shelf(); var it = iter.Iterable::iter(&s.bs[0].xs); s.grow@(); return length(it.next());', MUT, "s"),
++	"iterator_through_ref": ('var s = shelf(); val p = &mut s; var it = iter.Iterable::iter(&p.bs[0].xs); @p.grow(); return length(it.next());', MUT, "p"),
++	"iterator_of_accessor": ('var s = shelf(); var it = s.names(); s.grow@(); return length(it.next());', MUT, "s"),
++	"iterator_of_accessor_of_array": ('var t: Array<Node> = []; t.push(wrap(1, leaf(2))); var it = inner_nodes(t); @t.push(leaf(3)); match it.next() { Some(x) => { return x.n; }, None => { return 0; } }', MUT, "t"),
++	"iterator_replaced": ('var xs = ["1"]; var it = iter.Iterable::iter(&xs); @xs = ["2"]; return length(it.next());', WRITE, "xs"),
++	"iterator_replaced_by_callee": ('var xs = ["1"]; var it = iter.Iterable::iter(&xs); @val n = refill(xs); return length(it.next()) + n;', MUT, "xs"),
++	"iterator_replaced_by_own_method": ('var xs = ["1"]; var it = iter.Iterable::iter(&xs); xs.anew@(); return length(it.next());', MUT, "xs"),
++	"iterator_replaced_through_ref": ('var xs = ["1"]; var it = iter.Iterable::iter(&xs); val p = @&mut xs; *p = ["2"]; return length(it.next());', MUT, "xs"),
++	"loop_element_push": ('var bs = sheets(); var n = 0; for x in &bs[0].xs { n = n + x.byte_length(); @bs.push(words()); } return n;', MUT, "bs"),
++	"loop_replaced": ('var xs = ["1", "22"]; var n = 0; for x in &xs { n = n + x.byte_length(); @xs = ["3"]; } return n;', WRITE, "xs"),
++	"loop_over_own_iterable": ('var s = shelf(); var n = 0; for x in s.walk() { n = n + x.byte_length(); s.grow@(); } return n;', MUT, "s"),
++	# Lambda bodies.
++	"in_immediate_lambda": ('var b = make("1"); return (| | => { val r = b.text(); b.set@(2); return r.byte_length(); })();', MUT, "b"),
++	"in_stored_lambda": ('val f: Fn(&mut B) nothrow -> Int = |b: &mut B| nothrow => { val r = b.text(); @b.set(2); return r.byte_length(); }; var b = make("1"); return f(b);', MUT, "b"),
++	# The destructor of the result reads the reference at the end of the scope, or where the value was moved to.
++	"destructor": ('var b = make("1"); val g = b.guard(); val n = g.r.byte_length(); @b = make("2"); return n;', WRITE, "b"),
++	"destructor_moved": ('val b = make("1"); val g = b.guard(); val z = @move b; return z.n;', MOVE, "b"),
++	"destructor_maybe_moved": ('var b = make("1"); val g = b.guard(); var n = 0; match id(1) { 1 => { n = finish(move g); }, default => { } } @b = make("2"); return n;', WRITE, "b"),
++}
++
++# name: (body, result)
++VALID: dict[str, tuple[str, int]] = {
++	# The last use is before the change.
++	"used_before_assign": ('var b = make("1"); val r = b.text(); val n = r.byte_length(); b = make("22"); return n * 100 + b.s.byte_length();', 708),
++	"used_before_move": ('val b = make("1"); val r = b.text(); val n = r.byte_length(); val z = move b; return n * 100 + z.n;', 701),
++	"used_before_mut_method": ('var b = make("1"); val r = b.text(); val n = r.byte_length(); b.set(2); return n * 100 + b.n;', 702),
++	"used_before_push": ('var bs = [make("1")]; val r = bs[id(0)].at(.n); val n = r.byte_length(); bs.push(make("2")); bs[0] = make("3"); bs = [make("4")]; return n * 100 + bs.len();', 701),
++	"used_on_other_branch": ('var b = make("1"); val r = b.text(); var n = 0; if id(1) == 1 { n = r.byte_length(); } else { b = make("22"); } return n;', 7),
++	"optional_before_assign": ('var b = make("1"); var n = 0; match b.maybe() { Some(r) => { n = r.byte_length(); }, None => { } } b = make("22"); return n * 100 + b.s.byte_length();', 708),
++	"struct_before_move": ('val b = make("1"); val v = b.view(); val n = v.name().byte_length(); val z = move b; return n * 100 + z.n;', 701),
++	"ref_rebound": ('var b = make("1"); val c = make("22"); var r = b.text(); r = c.text(); b = make("333"); return r.byte_length() * 100 + b.s.byte_length();', 809),
++	"last_use_in_f_string": ('var b = make("1"); val e = b.edit(); val s = f"{num_of(e.b)}{b.n}"; return s.byte_length();', 2),
++	"operand_then_assign": ('var b = make("1"); val n = sum(b.text(), b.n); b = make("22"); return n * 100 + b.n;', 801),
++	# The result does not borrow the receiver.
++	"owned_result": ('var b = make("1"); val s = b.owned(); b = make("22"); return s.byte_length() * 100 + b.s.byte_length();', 808),
++	"copied_result": ('var b = make("1"); val n = *b.num(); b.set(5); return n * 100 + b.n;', 105),
++	"other_parameter": ('val o = "other"; var b = make("1"); val r = b.pick(o); b = make("22"); val z = move b; return r.byte_length() * 100 + z.n;', 501),
++	"first_parameter": ('var a = make("1"); val b = make("22"); val r = second(a, b); a = make("333"); return r.byte_length() * 100 + a.s.byte_length();', 809),
++	"plain_result_of_callable": ('var b = make("1"); val n = apply(b, num_of); b.set(5); return n * 100 + b.n;', 105),
++	# Only the view was borrowed or changed, not what it points at.
++	"view_reassigned": ('val b = make("1"); val c = make("22"); var v = b.view(); val r = v.name(); v = c.view(); return r.byte_length() * 100 + v.name().byte_length();', 708),
++	"view_behind_ref_reassigned": ('val b = make("1"); val c = make("22"); var v = b.view(); val p = &v; val r = p.name(); v = c.view(); return r.byte_length() * 100 + v.r.byte_length();', 708),
++	"own_field_of_view": ('var b = make("1"); val h = Both(v = b.view(), own = "own"); val r = h.own_text(); b = make("22"); return r.byte_length() * 100 + b.s.byte_length();', 308),
++	"through_temporary_ref": ('val b = make("1"); var h = Both(v = b.view(), own = "own"); val r = h.inner().name(); h.own = "4444"; return r.byte_length() * 100 + h.own.byte_length();', 704),
++	# A shared result of an `&mut` method lets the receiver be read.
++	"read_after_mut_method": ('var b = make("1"); val r = b.touch(); return r.byte_length() * 100 + b.n;', 702),
++	"mut_result_then_method": ('var b = make("1"); val r = b.text_mut(); *r = "4444"; b.n = 5; return b.s.byte_length() * 100 + b.n;', 405),
++	# A reference that moves on, and a reference to another place.
++	"cursor": ('val t = wrap(1, wrap(2, leaf(3))); var c = &t; while c.next.len() > 0 { c = c.first(); } return c.n;', 3),
++	"mut_cursor": ('var t = wrap(1, wrap(2, leaf(3))); var c = &mut t; while c.next.len() > 0 { c = c.first_mut(); c.bump(); } t.bump(); return t.n * 100 + t.next[0].next[0].n;', 204),
++	"mut_ref_rebound": ('var b = make("1"); var c = make("22"); var p = &mut b; val r = p.text(); p = &mut c; p.n = 5; return r.byte_length() * 100 + c.n;', 705),
++	"ref_rebound_by_call": ('val b = make("1"); val c = make("22"); var p = &b; val r = &p.s; p = same(c); return r.byte_length() * 100 + p.s.byte_length();', 708),
++	"items_of_iterator": ('var xs = ["1", "22"]; var it = Words(xs = &xs, i = 0); val a = it.next(); val b = it.next(); var n = 0; match a { Some(x) => { n = x.byte_length(); }, None => { } } match b { Some(x) => { n = n * 10 + x.byte_length(); }, None => { } } xs.push("333"); return n * 100 + xs.len();', 1203),
++	"iterator_checks_itself": ('var xs = [1, 2]; var it = iter.Iterable::iter(&xs); xs[1] = 7; var n = 0; match it.next() { Some(x) => { n = *x; }, None => { } } match it.next() { Some(x) => { n = n * 100 + *x; }, None => { } } xs.push(3); return n;', 107),
++	"iterator_of_accessor_before": ('var s = shelf(); var it = s.names(); val n = length(it.next()); s.grow(); return n * 100 + s.bs.len();', 102),
++	"iterator_and_other_field": ('var s = shelf(); var it = iter.Iterable::iter(&s.bs[0].xs); s.n = 5; return length(it.next()) * 100 + s.n;', 105),
++	"iterator_and_method_of_container": ('var bs = sheets(); var it = iter.Iterable::iter(&bs[0].xs); bs[0].xs.reserve(1); val p = bs[0].xs.len(); return length(it.next()) * 100 + p;', 102),
++	"iterator_through_ref_and_method": ('var xs = ["1", "22"]; val p = &mut xs; var it = iter.Iterable::iter(p); p.reserve(1); match it.next() { Some(x) => { return x.byte_length(); }, None => { return 0; } }', 1),
++	"loop_changes_an_element": ('var xs = [1, 2]; var n = 0; for x in &xs { n = n * 10 + *x; xs[1] = 7; } return n;', 17),
++	"loop_over_own_iterable_then_change": ('var s = shelf(); var n = 0; for x in s.walk() { n = n + x.byte_length(); } s.grow(); return n * 100 + s.bs.len();', 302),
++	# The destructor has run, or runs elsewhere.
++	"destructor_in_block": ('var b = make("1"); var n = 0; { val g = b.guard(); n = g.r.byte_length(); } b = make("22"); return n * 100 + b.s.byte_length();', 708),
++	"destructor_in_loop": ('var b = make("1"); var n = 0; while n < 9 { { val g = b.guard(); n = n + g.r.byte_length(); } b = make("22"); } return n;', 15),
++	"destructor_ran_in_callee": ('var b = make("1"); val g = b.guard(); val h = move g; val n = finish(move h); b = make("22"); return n * 100 + b.s.byte_length();', 708),
++}
++
++
++def _driftc(tmp_path: Path, source: str) -> tuple[int, list[dict]]:
++	main_file = tmp_path / "main.drift"
++	main_file.write_text(source)
++	cp = subprocess.run([sys.executable, "-m", "lang.driftc.driftc", "-M", str(tmp_path), str(main_file), "-o", str(tmp_path / "bin"), "--json"], cwd=str(ROOT), env={**os.environ, "PYTHONPATH": str(ROOT)}, capture_output=True, text=True, timeout=sanitizer_timeout(300))
++	assert cp.stdout.strip(), cp.stderr[-3000:]
++	return cp.returncode, json.loads(cp.stdout)["diagnostics"]
++
++
++@pytest.fixture(scope="module")
++def rejected(tmp_path_factory: pytest.TempPathFactory) -> tuple[dict[str, tuple[int, int]], dict[str, list[dict]]]:
++	"""Where each function has its mark, and the errors found in it."""
++	lines = PRELUDE.splitlines()
++	marks: dict[str, tuple[int, int]] = {}
++	by_line: dict[int, str] = {}
++	for name, (body, _message, _var) in REJECTED.items():
++		head, tail = f"fn {name}() nothrow -> Int {{ {body} }}".split("@")
++		lines.append(head + tail)
++		marks[name] = (len(lines), len(head) + 1)
++		by_line[len(lines)] = name
++	lines.append("pub fn main() nothrow -> Int { return " + " + ".join(f"{name}()" for name in REJECTED) + "; }")
++	code, diags = _driftc(tmp_path_factory.mktemp("rejected"), "\n".join(lines) + "\n")
++	assert code == 1
++	# Another error in one of the functions would hide those of the borrow checker in all of them.
++	assert {d["phase"] for d in diags} <= {"borrowcheck"}, diags
++	found: dict[str, list[dict]] = {name: [] for name in REJECTED}
++	for diag in diags:
++		if diag["severity"] == "error":
++			assert diag["line"] in by_line, diag
++			found[by_line[diag["line"]]].append(diag)
++	return marks, found
++
++
++@pytest.mark.parametrize("name", list(REJECTED))
++def test_a_change_while_the_result_is_used_is_rejected(rejected, name: str) -> None:
++	marks, found = rejected
++	_body, message, var = REJECTED[name]
++	assert [(d["phase"], d["message"], d["line"], d["column"]) for d in found[name]] == [("borrowcheck", message.format(var), *marks[name])]
++
++
++def test_valid_uses_compile_and_run(tmp_path: Path) -> None:
++	functions = [f"fn {name}() nothrow -> Int {{ {body} }}" for name, (body, _result) in VALID.items()]
++	checks = [f'\tif {name}() != {result} {{ console.println("{name}"); bad = bad + 1; }}' for name, (_body, result) in VALID.items()]
++	source = PRELUDE + "\n".join([*functions, "pub fn main() nothrow -> Int {", "\tvar bad = 0;", *checks, "\treturn bad == 0 ? 42 : 1;", "}"]) + "\n"
++	code, diags = _driftc(tmp_path, source)
++	assert (code, [d for d in diags if d["severity"] == "error"]) == (0, [])
++	run = subprocess.run([str(tmp_path / "bin")], capture_output=True, text=True, timeout=sanitizer_timeout(30))
++	# The guards of the last three functions: one, two and one destructor, each while `b` still has the value it borrows.
++	assert (run.returncode, run.stdout.split()) == (42, ["end", "7", "end", "7", "end", "8", "end", "7"]), (run.stdout, run.stderr[:1500])
+diff --git a/lang/tests/driver/test_operand_through_reference_not_copied.py b/lang/tests/driver/test_operand_through_reference_not_copied.py
+index 495684f3..31547e1f 100644
+--- a/lang/tests/driver/test_operand_through_reference_not_copied.py
++++ b/lang/tests/driver/test_operand_through_reference_not_copied.py
+@@ -338,7 +338,7 @@ def test_operand_of_a_type_parameter_is_checked_per_instantiation(tmp_path: Path
+ 	src.write_text(_PRE + "fn swap_in<T>(r: &T, var x: T) nothrow -> Int { val old = mem.replace(x, *r); return 1; }\npub fn main() nothrow -> Int { val a = 1; val b = Res(n = 0); return swap_in(a, 2) + swap_in(b, Res(n = 1)); }\n", encoding="utf-8")
+ 	res = _compile(tmp_path, [str(src)])
+ 	assert res.returncode == 1 and res.stderr.count(_MOVE_OF_A_PLACE[1]) == 1, (res.returncode, res.stdout[-1500:], res.stderr[-1500:])
+-	src.write_text(_REF_PRE + "fn use_it<T>(g: &Gen<T>) nothrow -> Int { return eat_any(g.v); }\npub fn main() nothrow -> Int { var c = Cell(n = 0); val a = Gen(v = &c); val b = Gen(v = &mut c); return use_it(a) + use_it(b); }\n", encoding="utf-8")
++	src.write_text(_REF_PRE + "fn use_it<T>(g: &Gen<T>) nothrow -> Int { return eat_any(g.v); }\npub fn main() nothrow -> Int { val c = Cell(n = 0); var d = Cell(n = 0); val a = Gen(v = &c); val b = Gen(v = &mut d); return use_it(a) + use_it(b); }\n", encoding="utf-8")
+ 	res = _compile(tmp_path, [str(src)])
+ 	assert res.returncode == 1 and res.stderr.count("cannot copy field 'g.v' through a reference: type 'RefMut<Cell>' is not Copy (reborrow it with &*g.v)") == 1, (res.returncode, res.stdout[-1500:], res.stderr[-1500:])
+ 
+diff --git a/lang/tests/driver/test_scope_guard_borrows_stack.py b/lang/tests/driver/test_scope_guard_borrows_stack.py
+index 5e8b03f1..d962d715 100644
+--- a/lang/tests/driver/test_scope_guard_borrows_stack.py
++++ b/lang/tests/driver/test_scope_guard_borrows_stack.py
+@@ -62,10 +62,10 @@ _VALID: dict[str, str] = {
+ pub fn main() nothrow -> Int {
+ 	var st = rt.scoped_stack<type String>();
+ 	if true {
+-		val g = st.push("a" + "b");
+-		if st.depth() != 1 { return 1; }
+-		val g2 = st.push("c" + "d");
+-		if st.depth() != 2 { return 2; }
++		var g = st.push("a" + "b");
++		if g.depth() != 1 { return 1; }
++		val g2 = g.push("c" + "d");
++		if g2.depth() != 2 { return 2; }
+ 	}
+ 	return st.depth();
+ }
+@@ -87,15 +87,25 @@ pub fn main() nothrow -> Int {
+ 	return st.depth();
+ }
+ """,
++	# A stack in the registry can be popped while a guard of it is alive; a local one is borrowed by the guard.
+ 	"guard_after_a_direct_pop": """
++struct State { s: rt.ScopedStack<String> }
++fn enter() nothrow -> Optional<rt.ScopeGuard<String>> {
++	match rt.get_mut<type State>(rt.thread_registry()) { Some(s) => { return Optional::Some(s.s.push("a" + "b")); }, None => { return Optional::None(); } }
++}
++fn pop() nothrow -> Optional<String> {
++	match rt.get_mut<type State>(rt.thread_registry()) { Some(s) => { return s.s.pop(); }, None => { return Optional::None(); } }
++}
+ pub fn main() nothrow -> Int {
+-	var st = rt.scoped_stack<type String>();
+-	if true {
+-		val g = st.push("a" + "b");
+-		match st.pop() { Some(v) => { if v.len != 2 { return 1; } }, None => { return 2; } }
+-		match g.peek() { Some(_v) => { return 3; }, None => {} }
++	val _ = rt.thread_registry().set<type State>(State(s = rt.scoped_stack<type String>()));
++	match enter() {
++		Some(g) => {
++			match pop() { Some(v) => { if v.len != 2 { return 1; } }, None => { return 2; } }
++			match g.peek() { Some(_v) => { return 3; }, None => {} }
++		},
++		None => { return 4; }
+ 	}
+-	return st.depth();
++	match pop() { Some(_v) => { return 5; }, None => { return 0; } }
+ }
+ """,
+ 	"guard_returned_to_the_owner_of_the_stack": """
+@@ -105,7 +115,7 @@ fn enter(st: &mut rt.ScopedStack<String>) nothrow -> Optional<rt.ScopeGuard<Stri
+ }
+ pub fn main() nothrow -> Int {
+ 	var st = rt.scoped_stack<type String>();
+-	if true { val g = enter(st); if st.depth() != 1 { return 1; } }
++	if true { match enter(st) { Some(g) => { if g.depth() != 1 { return 1; } }, None => { return 2; } } }
+ 	return st.depth();
+ }
+ """,
+diff --git a/lang/tests/driver/test_store_declaration_order.py b/lang/tests/driver/test_store_declaration_order.py
+index a64acc01..63d01f6c 100644
+--- a/lang/tests/driver/test_store_declaration_order.py
++++ b/lang/tests/driver/test_store_declaration_order.py
+@@ -422,10 +422,10 @@ fn f(x: Int) nothrow -> Int { val a = [9]; val b = [42, 1, 2]; var r = &a; val g
+ pub fn main() nothrow -> Int { return f(1); }
+ """,
+ 	"scope_guard_declared_after_its_stack": """
+-pub fn main() nothrow -> Int { var s = rt.scoped_stack<type String>(); var o: Optional<rt.ScopeGuard<String>> = Optional::None(); o = Optional::Some(s.push("x")); return s.depth() + 41; }
++pub fn main() nothrow -> Int { var s = rt.scoped_stack<type String>(); var o: Optional<rt.ScopeGuard<String>> = Optional::None(); o = Optional::Some(s.push("x")); match o { Some(g) => { return g.depth() + 41; }, None => { return 1; } } }
+ """,
+ 	"scope_guard_of_a_stack_in_an_earlier_struct": _TK + """
+-pub fn main() nothrow -> Int { var t = St(s = rt.scoped_stack<type Tk>()); var o: Optional<rt.ScopeGuard<Tk>> = Optional::None(); o = Optional::Some(t.s.push(Tk(n = 5))); return t.s.depth() + 41; }
++pub fn main() nothrow -> Int { var t = St(s = rt.scoped_stack<type Tk>()); var o: Optional<rt.ScopeGuard<Tk>> = Optional::None(); o = Optional::Some(t.s.push(Tk(n = 5))); match o { Some(g) => { return g.depth() + 41; }, None => { return 1; } } }
+ """,
+ 	"scope_guard_stored_by_a_callee_in_a_later_variable": _TK + _POINT_AT + """
+ pub fn main() nothrow -> Int { var t = rt.scoped_stack<type Tk>(); var o: Optional<rt.ScopeGuard<Tk>> = Optional::None(); point_at(o, t); return t.depth() + 41; }
+diff --git a/work/finding-stored-borrow-not-held/FINDING.md b/work/finding-stored-borrow-not-held/FINDING.md
+new file mode 100644
+index 00000000..f09b803f
+--- /dev/null
++++ b/work/finding-stored-borrow-not-held/FINDING.md
+@@ -0,0 +1,24 @@
++# Finding: a reference that a callee stores through an argument does not hold what it borrows
++
++LANGUAGE_BUG (use after free in safe code), open. Found on 5353365a while fixing "the borrow in the result of a method does
++not hold its receiver"; that fix covers what a call returns, not what it stores. Not caused by it: accepted before as well.
++
++**Observed** (`repro.drift` compiles without an error and aborts with `[drift:contract] String tombstone observed (concat)`):
++- `rs.push(b.text()); val z = move b; .. *rs[1] ..` with `rs: Array<&String>`.
++- `log.note(b.text()); val z = move b; .. *log.last ..` with `fn note(self: &mut Log, s: &String) { self.last = s; }`.
++- `val p = &mut log; p.last = b.text(); val z = move b; .. *log.last ..`: no call, a store through a local reference.
++
++Rejected already: the same with `log.last = b.text();` (a store into a part of the variable itself).
++
++**Expected** (spec §1.3): `move b` is rejected, `b` is borrowed while `rs` or `log` is used.
++
++**Confirmed (code path).** `borrow_checker_pass.py` gives a binding loans when it is bound or assigned (`_bind_loans`).
++Nothing adds loans to the binding behind an argument of a call, nor to the one that a dereferenced reference points at.
++
++**Proposed.** The origin analysis knows the store: `OriginSummary.stores` has the pairs (target, source). `_note_sources` in
++`stage1/ref_origins.py` could record them next to `CallSource`, and the borrow checker bind the loans of the source operand
++(`_operand_loans`) to the base binding of the target. For a target reached through a reference, the loans of that reference
++name the places behind it, and so the binding to extend.
++
++**Open.** A summary judged by the parameter types alone says that any `&mut` argument may receive any other argument; taken
++literally that may reject valid programs.
+diff --git a/work/finding-stored-borrow-not-held/repro.drift b/work/finding-stored-borrow-not-held/repro.drift
+new file mode 100644
+index 00000000..f763392e
+--- /dev/null
++++ b/work/finding-stored-borrow-not-held/repro.drift
+@@ -0,0 +1,11 @@
++module main;
++import std.console as console;
++struct B { pub s: String }
++implement B { pub fn text(self: &B) nothrow -> &String { return &self.s; } }
++struct Log { pub last: &String }
++implement Log { pub fn note(self: &mut Log, s: &String) nothrow -> Void { self.last = s; } }
++fn make(a: String) nothrow -> B { return B(s = a + " a long enough heap string"); }
++fn pushed() nothrow -> Int { val a = make("0"); val b = make("1"); var rs = [a.text()]; rs.push(b.text()); val z = move b; console.println(f"{*rs[1]}"); return z.s.byte_length(); }
++fn noted() nothrow -> Int { val a = make("0"); val b = make("1"); var log = Log(last = a.text()); log.note(b.text()); val z = move b; console.println(f"{*log.last}"); return z.s.byte_length(); }
++fn through_ref() nothrow -> Int { val a = make("0"); val b = make("1"); var log = Log(last = a.text()); val p = &mut log; p.last = b.text(); val z = move b; console.println(f"{*log.last}"); return z.s.byte_length(); }
++pub fn main() nothrow -> Int { return pushed() + noted() + through_ref(); }
