@@ -1,0 +1,9 @@
+// Expected: exits 42 (i).  Observed: exits 3 (the call through M runs l)
+module main;
+pub interface I { fn i(self: &Self) nothrow -> Int }
+pub interface M : I { fn m(self: &Self) nothrow -> Int }
+pub interface L : I { fn l(self: &Self) nothrow -> Int }
+pub interface J : M, L { fn j(self: &Self) nothrow -> Int }
+pub struct W { pub t: Int }
+implement J for W { pub fn i(self: &W) nothrow -> Int { return 42; } pub fn m(self: &W) nothrow -> Int { return 2; } pub fn l(self: &W) nothrow -> Int { return 3; } pub fn j(self: &W) nothrow -> Int { return 4; } }
+pub fn main() nothrow -> Int { val b: J = W(t = 1); val m: M = move b; return m.i(); }

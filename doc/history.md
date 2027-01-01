@@ -2586,3 +2586,37 @@ in the scope of the variable counted as living long enough.
 (`val b = ..;` above `var g = ..;`; bind a temporary to a `val` first).  No in-tree Drift
 source needed a change.  A package needs a rebuild only if it does not compile any more; the
 payload format and the runtime boundary are unchanged (ABI 23).
+
+### An interface can extend an interface of another module
+
+**LANGUAGE_BUG (valid code rejected).**  With `import z as q`, this failed with "unknown
+nominal type main:I (INTERFACE)":
+
+```drift
+pub interface J : q.I { fn j(self: &Self) nothrow -> Int }
+```
+
+The alias of the parent was dropped and the parent looked up in the module of `J`.  A parent
+also had to be declared before its child, so one that stood later in the same module was
+rejected too.  A parent can now be in any module of the program or of a package, wherever it is
+declared, and be generic (`q.I<Int>`, `interface K<A, B> : q.I<B>`).  A package whose interface
+extends one of a module that comes later in name order can be imported.
+
+**Diagnostics.**
+- A parent that its module does not export, a trait as a parent, and an unknown alias are
+  reported at the parent, as in a function signature: "module 'z' does not export type 'I'".
+- An inheritance cycle inside a module is reported as "interface inheritance cycle detected" at
+  each interface in it, not as an unknown type.
+- Errors in the declarations of structs, variants and interfaces are reported for all modules at
+  once; before, the first module with one ended the build.
+
+No migration is needed.  This changes neither the package format nor the ABI.
+
+**Not covered.**
+- With `M : I`, `L : I` and `J : M, L`, a `J` converted to `M` still runs the wrong method when a
+  method of `I` is called on it.  Call the method on the `J`, or convert the `J` to `I` directly.
+- An implementation of a generic interface (`implement I<Int> for W`) is still not checked
+  against the interface.
+
+Tests: `lang/tests/driver/test_interface_parent_from_another_module.py` (compiled and run, also
+with parents from packages and from the standard library; also the rejected parents).

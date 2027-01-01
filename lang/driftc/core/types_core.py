@@ -1028,8 +1028,16 @@ class TypeTable:
 		*,
 		parents: list[GenericTypeExpr] | None = None,
 		parent_base_ids: list[TypeId] | None = None,
+		check_inheritance: bool = True,
 	) -> None:
-		"""Define interface method schemas for a declared interface base."""
+		"""
+		Define interface method schemas for a declared interface base.
+
+		The inheritance check reads the schemas of all ancestors. A caller that
+		defines several interfaces in no particular order passes
+		`check_inheritance=False` and calls `check_interface_inheritance` for each
+		once all are defined.
+		"""
 		schema = self.interface_bases.get(interface_id)
 		if schema is None:
 			raise ValueError("define_interface_schema_methods requires a declared interface base TypeId")
@@ -1058,29 +1066,30 @@ class TypeTable:
 			methods=list(methods),
 			decl_loc=schema.decl_loc,
 		)
-		# Reject ambiguous method names across parents (and parent vs child).
-		base_schema = self.interface_bases.get(interface_id)
-		if base_schema is not None:
-			seen: dict[str, TypeId] = {}
-			linear = self.interface_linearization(interface_id)
-			for tid in linear:
-				parent_schema = self.interface_bases.get(tid)
-				for m in list(getattr(parent_schema, "methods", []) or []):
-					prev = seen.get(m.name)
-					if prev is None:
-						seen[m.name] = tid
-						continue
-					if prev == tid:
-						continue
-					prev_schema = self.interface_bases.get(prev)
-					prev_name = f"{prev_schema.module_id}::{prev_schema.name}" if prev_schema else str(prev)
-					cur_name = f"{parent_schema.module_id}::{parent_schema.name}" if parent_schema else str(tid)
-					raise ValueError(
-						f"interface '{base_schema.module_id}::{base_schema.name}' inherits duplicate method '{m.name}' from '{prev_name}' and '{cur_name}'"
-					)
-		# Parent/method changes invalidate cached linearization/offsets.
-		self._interface_linearization_cache.pop(interface_id, None)
-		self._interface_segment_offsets_cache.pop(interface_id, None)
+		# The schema is part of the linearization and offsets of every descendant, not only of its own.
+		self._interface_linearization_cache.clear()
+		self._interface_segment_offsets_cache.clear()
+		if check_inheritance:
+			self.check_interface_inheritance(interface_id)
+
+	def check_interface_inheritance(self, interface_id: TypeId) -> None:
+		"""
+		Reject an inheritance cycle and ambiguous method names across parents (and parent vs child).
+
+		Every ancestor must have its schema already.
+		"""
+		base_schema = self.interface_bases[interface_id]
+		seen: dict[str, TypeId] = {}
+		for tid in self.interface_linearization(interface_id):
+			owner_schema = self.interface_bases[tid]
+			for m in owner_schema.methods:
+				prev = seen.setdefault(m.name, tid)
+				if prev == tid:
+					continue
+				prev_schema = self.interface_bases[prev]
+				raise ValueError(
+					f"interface '{base_schema.module_id}::{base_schema.name}' inherits duplicate method '{m.name}' from '{prev_schema.module_id}::{prev_schema.name}' and '{owner_schema.module_id}::{owner_schema.name}'"
+				)
 
 	def interface_linearization(self, base_id: TypeId) -> list[TypeId]:
 		"""

@@ -1,0 +1,7 @@
+// Expected: rejected at the parent of J (I takes one type argument).  Observed: rejected only at the call ("J.i expects 1 argument(s)")
+module main;
+pub interface I<T> { fn i(self: &Self, x: T) nothrow -> T }
+pub interface J : I { fn j(self: &Self) nothrow -> Int }
+pub struct W { pub t: Int }
+implement J for W { pub fn i(self: &W) nothrow -> Int { return 40; } pub fn j(self: &W) nothrow -> Int { return 2; } }
+pub fn main() nothrow -> Int { val w = W(t = 1); val b: J = w; return b.i() + b.j(); }

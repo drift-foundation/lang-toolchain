@@ -346,9 +346,9 @@ _UNSCOPED_TYPE_NAMES = frozenset({
 })
 
 
-def _interface_method_type_expr(typ: parser_ast.TypeExpr, *, module_id: str, type_params: list[str]) -> GenericTypeExpr:
+def _interface_type_expr(typ: parser_ast.TypeExpr, *, module_id: str, type_params: list[str]) -> GenericTypeExpr:
 	"""
-	The schema form of a type in an interface method signature.
+	The schema form of a type in an interface declaration: a parent, or a type in a method signature.
 
 	An unqualified name is a type of the interface's module (spec 7.1: an import
 	binds a module, not its types), and the schema says so. Without a module,
@@ -420,7 +420,7 @@ def _build_interface_method_schemas(
 			method_param_schemas.append(
 				InterfaceParamSchema(
 					name=p.name,
-					type_expr=_interface_method_type_expr(p.type_expr, module_id=module_id, type_params=combined_type_params),
+					type_expr=_interface_type_expr(p.type_expr, module_id=module_id, type_params=combined_type_params),
 				)
 			)
 		# Phase 1 v3 of terminal-`throws`: interface methods may use any of
@@ -436,7 +436,7 @@ def _build_interface_method_schemas(
 		if method_declared_terminal_throws:
 			method_return_type: Optional[GenericTypeExpr] = None
 		else:
-			method_return_type = _interface_method_type_expr(m.return_type, module_id=module_id, type_params=combined_type_params)
+			method_return_type = _interface_type_expr(m.return_type, module_id=module_id, type_params=combined_type_params)
 		method_schema = InterfaceMethodSchema(
 			name=m.name,
 			params=method_param_schemas,
@@ -449,6 +449,53 @@ def _build_interface_method_schemas(
 		)
 		methods.append(method_schema)
 	return methods
+
+
+def _declare_interfaces(interfaces: list[tuple[str, parser_ast.InterfaceDef]], *, type_table: TypeTable, diagnostics: list[Diagnostic]) -> None:
+	"""
+	Declare interfaces, given with their modules, and define their schemas.
+
+	A parent can stand after its child, in the same module or in one that comes
+	later: parents are looked up when all interfaces are declared, and the
+	inheritance is checked when all have their schemas.
+	"""
+	def _error(message: str, node: object) -> None:
+		diagnostics.append(_p_diag(message=message, severity="error", span=Span.from_loc(getattr(node, "loc", None))))
+
+	declared: list[tuple[str, parser_ast.InterfaceDef, TypeId]] = []
+	for module_id, i in interfaces:
+		try:
+			interface_id = type_table.declare_interface(module_id, i.name, list(i.type_params), decl_loc=i.loc)
+		except ValueError as err:
+			_error(str(err), i)
+			continue
+		declared.append((module_id, i, interface_id))
+
+	defined: list[tuple[parser_ast.InterfaceDef, TypeId]] = []
+	for module_id, i, interface_id in declared:
+		parent_exprs = [_interface_type_expr(p, module_id=module_id, type_params=list(i.type_params)) for p in i.parents]
+		parent_base_ids: list[TypeId] = []
+		for pexpr in parent_exprs:
+			if pexpr.param_index is not None:
+				_error(f"interface '{i.name}' parent cannot be a type parameter", i)
+				continue
+			try:
+				parent_base_ids.append(type_table.require_nominal(kind=TypeKind.INTERFACE, module_id=pexpr.module_id or module_id, name=pexpr.name))
+			except ValueError as err:
+				_error(str(err), i)
+		methods = _build_interface_method_schemas(i, module_id=module_id, type_table=type_table, diagnostics=diagnostics)
+		try:
+			type_table.define_interface_schema_methods(interface_id, methods, parents=parent_exprs, parent_base_ids=parent_base_ids, check_inheritance=False)
+		except ValueError as err:
+			_error(str(err), i)
+			continue
+		defined.append((i, interface_id))
+
+	for i, interface_id in defined:
+		try:
+			type_table.check_interface_inheritance(interface_id)
+		except ValueError as err:
+			_error(str(err), i)
 
 
 def _convert_expr(expr: parser_ast.Expr) -> s0.Expr:
@@ -4212,8 +4259,10 @@ def parse_drift_workspace_to_hir(
 						_resolve_type_expr_in_file(path, file_aliases, p.type_expr)
 					_resolve_type_expr_in_file(path, file_aliases, getattr(msig, "return_type", None))
 			for iface in getattr(prog, "interfaces", []) or []:
-				# The method schemas keep only the resolved module of a type, so an alias
-				# left here is lost (`_generic_type_expr_from_parser`).
+				# The schema of the interface keeps only the resolved module of a type, so an
+				# alias left here is lost (`_generic_type_expr_from_parser`).
+				for parent in getattr(iface, "parents", []) or []:
+					_resolve_type_expr_in_file(path, file_aliases, parent)
 				for msig in getattr(iface, "methods", []) or []:
 					for p in getattr(msig, "params", []) or []:
 						_resolve_type_expr_in_file(path, file_aliases, p.type_expr)
@@ -4451,6 +4500,7 @@ def parse_drift_workspace_to_hir(
 	# the defining module hasn't been lowered yet. `declare_struct`/`declare_variant`
 	# are idempotent when the kind already matches, so later per-module lowering
 	# can safely re-run its local declaration passes.
+	_pre_interfaces: list[tuple[str, parser_ast.InterfaceDef]] = []
 	for _mid, _prog in merged_programs.items():
 		# LANGUAGE_BUG follow-up (2026-05-06): apply the same
 		# collision dedupe as the per-module lowering pass below
@@ -4544,60 +4594,7 @@ def parse_drift_workspace_to_hir(
 			if _i.name in _pre_seen_interface:
 				continue
 			_pre_seen_interface.add(_i.name)
-			try:
-				shared_type_table.declare_interface(
-					_mid,
-					_i.name,
-					list(getattr(_i, "type_params", []) or []),
-					decl_loc=getattr(_i, "loc", None),
-				)
-				interface_type_params = list(getattr(_i, "type_params", []) or [])
-				parent_exprs = [
-					_generic_type_expr_from_parser(p, type_params=interface_type_params)
-					for p in getattr(_i, "parents", []) or []
-				]
-				parent_base_ids: list[TypeId] = []
-				for pexpr in parent_exprs:
-					if pexpr.param_index is not None:
-						diagnostics.append(
-							_p_diag(
-								message=f"interface '{_i.name}' parent cannot be a type parameter",
-								severity="error",
-								span=Span.from_loc(getattr(_i, "loc", None)),
-							)
-						)
-						continue
-					parent_mod = pexpr.module_id or _mid
-					try:
-						base_id = shared_type_table.require_nominal(
-							kind=TypeKind.INTERFACE,
-							module_id=parent_mod,
-							name=pexpr.name,
-						)
-						parent_base_ids.append(base_id)
-					except ValueError as err:
-						diagnostics.append(
-							_p_diag(
-								message=str(err),
-								severity="error",
-								span=Span.from_loc(getattr(_i, "loc", None)),
-							)
-						)
-				methods = _build_interface_method_schemas(
-					_i,
-					module_id=_mid,
-					type_table=shared_type_table,
-					diagnostics=diagnostics,
-				)
-				interface_id = shared_type_table.require_nominal(kind=TypeKind.INTERFACE, module_id=_mid, name=_i.name)
-				shared_type_table.define_interface_schema_methods(
-					interface_id,
-					methods,
-					parents=parent_exprs,
-					parent_base_ids=parent_base_ids,
-				)
-			except ValueError as err:
-				diagnostics.append(_p_diag(message=str(err), severity="error", span=Span.from_loc(getattr(_i, "loc", None))))
+			_pre_interfaces.append((_mid, _i))
 		_pre_seen_variant: set[str] = set()
 		for _v in getattr(_prog, "variants", []) or []:
 			if _reject_reserved_nominal_type(getattr(_v, "name", ""), loc=getattr(_v, "loc", None), diagnostics=diagnostics):
@@ -4657,11 +4654,13 @@ def parse_drift_workspace_to_hir(
 			except ValueError as err:
 				diagnostics.append(_p_diag(message=str(err), severity="error", span=Span.from_loc(getattr(_v, "loc", None))))
 
-		if any(d.severity == "error" for d in diagnostics):
-			table = TypeTable()
-			table.set_source_manager(source_manager)
-			_set_active_source_manager(prev_source_manager)
-			return {}, table, {}, {}, {}, diagnostics
+	# After the loop: an interface can extend one of any module.
+	_declare_interfaces(_pre_interfaces, type_table=shared_type_table, diagnostics=diagnostics)
+	if any(d.severity == "error" for d in diagnostics):
+		table = TypeTable()
+		table.set_source_manager(source_manager)
+		_set_active_source_manager(prev_source_manager)
+		return {}, table, {}, {}, {}, diagnostics
 
 	all_func_hirs: dict[FunctionId, H.HBlock] = {}
 	all_sigs: dict[FunctionId, FnSignature] = {}
@@ -6168,63 +6167,8 @@ def _lower_parsed_program_to_hir(
 		except ValueError as err:
 			diagnostics.append(_p_diag(message=str(err), severity="error", span=Span.from_loc(getattr(s, "loc", None))))
 	# Declare interfaces next so type resolution can bind nominal references.
-	for i in interface_defs:
-		if _reject_reserved_nominal_type(getattr(i, "name", ""), loc=getattr(i, "loc", None), diagnostics=diagnostics):
-			continue
-		try:
-			type_table.declare_interface(
-				module_id,
-				i.name,
-				list(getattr(i, "type_params", []) or []),
-				decl_loc=getattr(i, "loc", None),
-			)
-			interface_type_params = list(getattr(i, "type_params", []) or [])
-			parent_exprs = [
-				_generic_type_expr_from_parser(p, type_params=interface_type_params)
-				for p in getattr(i, "parents", []) or []
-			]
-			parent_base_ids: list[TypeId] = []
-			for pexpr in parent_exprs:
-				if pexpr.param_index is not None:
-					diagnostics.append(
-						_p_diag(
-							message=f"interface '{i.name}' parent cannot be a type parameter",
-							severity="error",
-							span=Span.from_loc(getattr(i, "loc", None)),
-						)
-					)
-					continue
-				parent_mod = pexpr.module_id or module_id
-				try:
-					base_id = type_table.require_nominal(
-						kind=TypeKind.INTERFACE,
-						module_id=parent_mod,
-						name=pexpr.name,
-					)
-					parent_base_ids.append(base_id)
-				except ValueError as err:
-					diagnostics.append(
-						_p_diag(
-							message=str(err),
-							severity="error",
-							span=Span.from_loc(getattr(i, "loc", None)),
-						)
-					)
-			methods = _build_interface_method_schemas(
-				i,
-				module_id=module_id,
-				type_table=type_table,
-				diagnostics=diagnostics,
-			)
-			interface_id = type_table.require_nominal(kind=TypeKind.INTERFACE, module_id=module_id, name=i.name)
-			type_table.define_interface_schema_methods(
-				interface_id,
-				methods,
-				parents=parent_exprs,
-				parent_base_ids=parent_base_ids,
-			)
-		except ValueError as err:
-			diagnostics.append(_p_diag(message=str(err), severity="error", span=Span.from_loc(getattr(i, "loc", None))))
+	accepted_interfaces = [i for i in interface_defs if not _reject_reserved_nominal_type(i.name, loc=i.loc, diagnostics=diagnostics)]
+	_declare_interfaces([(module_id, i) for i in accepted_interfaces], type_table=type_table, diagnostics=diagnostics)
 	# Declare all variant names/schemas next so type resolution can instantiate
 	# variants (e.g., Optional<Int>) while resolving later annotations/fields.
 	for v in variant_defs:

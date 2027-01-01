@@ -1170,25 +1170,24 @@ def import_type_tables_and_build_typeid_maps(pkg_tt_objs: list[Mapping[str, Any]
 					raise ValueError(f"interface type parameter mismatch for '{mid}:{nk.name}'")
 			else:
 				host.declare_interface(mid, nk.name, list(type_params))
-			if base_id is None:
-				base_id = host.get_interface_base(module_id=mid, name=nk.name)
-			if base_id is not None:
-				parent_base_ids: list[TypeId] = []
-				for pexpr in parents:
-					if pexpr.param_index is not None:
-						raise ValueError(f"interface '{mid}:{nk.name}' parent cannot be a type parameter")
-					parent_mod = pexpr.module_id or mid
-					parent_base_ids.append(
-						host.require_nominal(kind=TypeKind.INTERFACE, module_id=parent_mod, name=pexpr.name)
-					)
-				host.define_interface_schema_methods(
-					base_id,
-					list(methods),
-					parents=list(parents),
-					parent_base_ids=parent_base_ids,
-				)
 		elif nk.kind is TypeKind.SCALAR:
 			host.declare_scalar(nk.module_id or "", nk.name)
+
+	# A parent can sort after its child: look parents up when all interfaces are declared, and check the
+	# inheritance when all have their schemas.
+	interface_ids: list[TypeId] = []
+	for nk, (_type_params, methods, parents) in sorted(merged_interface_schemas.items(), key=lambda kv: (kv[0].package_id or "", kv[0].module_id or "", kv[0].name)):
+		mid = nk.module_id or ""
+		parent_base_ids: list[TypeId] = []
+		for pexpr in parents:
+			if pexpr.param_index is not None:
+				raise ValueError(f"interface '{mid}:{nk.name}' parent cannot be a type parameter")
+			parent_base_ids.append(host.require_nominal(kind=TypeKind.INTERFACE, module_id=pexpr.module_id or mid, name=pexpr.name))
+		base_id = host.require_nominal(kind=TypeKind.INTERFACE, module_id=mid, name=nk.name)
+		host.define_interface_schema_methods(base_id, list(methods), parents=list(parents), parent_base_ids=parent_base_ids, check_inheritance=False)
+		interface_ids.append(base_id)
+	for base_id in interface_ids:
+		host.check_interface_inheritance(base_id)
 
 	# Seed nominal keys into key_to_host.
 	for nk in nominal_keys:

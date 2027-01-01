@@ -1,0 +1,7 @@
+// Expected: rejected (i takes and returns String for K<Int, String>).  Observed: compiles; a String is read as an Int
+module main;
+pub interface I<T> { fn i(self: &Self, x: T) nothrow -> T }
+pub interface K<A, B> : I<B> { }
+pub struct W { pub t: Int }
+implement K<Int, String> for W { pub fn i(self: &W, x: Int) nothrow -> Int { return x; } }
+pub fn main() nothrow -> Int { val w = W(t = 1); val k: K<Int, String> = w; val s = k.i("abc"); return s.byte_length(); }
