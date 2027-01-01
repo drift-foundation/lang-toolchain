@@ -205,7 +205,7 @@ _MAIN = "pub fn main() nothrow -> Int { return 0; }\n"
 		("pub interface J : r.I { }", (3, 19), "unknown module alias 'r'"),
 		("pub interface J : q.I<q.Nope> { }", (3, 23), "does not export type 'Nope'"),
 		("pub interface J : q.S { }", (3, 5), "(INTERFACE)"),
-		("pub interface J : I { }", (3, 5), "unknown nominal type main:I (INTERFACE)"),
+		("pub interface J : I { }", (3, 19), "unknown type 'I'"),
 		("pub interface J : q.I { fn i(self: &Self) nothrow -> Int }", (3, 5), "interface 'main::J' inherits duplicate method 'i'"),
 	],
 )

@@ -182,25 +182,20 @@ pub fn main() nothrow -> Int {
 	assert _run(tmp_path).returncode == 7
 
 
-def test_bare_box_without_local_resolves_via_reexport_fallback(tmp_path: Path) -> None:
-	"""With NO local declaration, the unique cross-module re-export alias path is
-	still consulted for a bare `Box<Int>` variant payload field (the
-	`_lower_generic_expr` path the fix guards): the field resolves to the same
-	`core.Box<Int>` the `core.box(...)` argument produces, so the construction
-	TYPE-CHECKS with no errors — proving the fix's guard does not suppress the
-	fallback when there is no local nominal to outrank it.  (Asserted at
-	typecheck; broader re-export-fallback coverage lives in
-	`test_export_star_resolution.py` / `test_forward_nominal_reexport_instantiation.py`.)"""
+def test_bare_box_without_local_is_an_unknown_type(tmp_path: Path) -> None:
+	"""With NO local declaration, a bare `Box<Int>` is not a type: `Box` is not in the type
+	prelude (spec 3.4) and `import std.core as core` binds the module, not its types (spec 7.1).
+	The qualified `core.Box<Int>` is the spelling, and it type-checks."""
 	src = """\
 module main;
 import std.core as core;
-variant Holder { Has(b: Box<Int>), Nil }
+variant Holder { Has(b: {BOX}), Nil }
 pub fn main() nothrow -> Int {
 	val h: Holder = Holder::Has(core.box<type Int>(4));
 	return 0;
 }
 """
-	# No errors ⇒ the bare `Box<Int>` field resolved (via the re-export fallback)
-	# to the same type the argument has; a suppressed fallback would surface as
-	# an Unknown / payload-mismatch error here.
-	assert _error_codes(tmp_path, src) == [], "re-export fallback must still resolve bare Box<Int> when no local nominal exists"
+	assert _error_codes(tmp_path, src.replace("{BOX}", "core.Box<Int>")) == [], "the qualified core.Box<Int> resolves"
+	bare = tmp_path / "bare"
+	bare.mkdir()
+	assert _error_codes(bare, src.replace("{BOX}", "Box<Int>")) != [], "a bare Box<Int> without a local declaration is an unknown type"

@@ -152,12 +152,13 @@ pub fn main() nothrow -> Int {
 
 
 def test_map_field_rejected(tmp_path, capsys):
-	"""`Map<String, V>` field is NOT auto-projectable, even with
+	"""A `HashMap<String, V>` field is NOT auto-projectable, even with
 	String keys.  No automatic collection projection — user must
 	wrap in a carrier with a manual Diagnostic impl."""
-	rc, errs = _compile(tmp_path, capsys, _PRE + """
+	pre = _PRE.replace("import std.core as core;\n", "import std.core as core;\nimport std.containers as containers;\n")
+	rc, errs = _compile(tmp_path, capsys, pre + """
 pub error MapError {
-\tmeta: Map<String, Int>,
+\tmeta: containers.HashMap<String, Int>,
 }
 
 pub fn main() nothrow -> Int {
@@ -165,7 +166,7 @@ pub fn main() nothrow -> Int {
 }
 """)
 	_fails_with_code(rc, errs, 'E_PUB_ERROR_FIELD_NOT_PROJECTABLE',
-		"Map<String, V> field rejected")
+		"HashMap<String, V> field rejected")
 
 
 # ── Probe 5 ─ plain pub struct field rejected ──────────────────────

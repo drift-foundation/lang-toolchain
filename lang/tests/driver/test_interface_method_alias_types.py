@@ -272,13 +272,14 @@ def test_implementation_with_the_other_type_is_rejected(tmp_path: Path, name: st
 
 # An import binds a module, not its types (spec 7.1): an unqualified name is the prelude's or a type of the interface's
 # module, never the one of an imported module, whether one or two of them have it. `right` declares a variant, so the
-# struct of `left` is not the only type of that name but was the first one found.
+# struct of `left` is not the only type of that name but was the first one found. Here `P` is neither, so it is an
+# unknown type, reported at the interface.
 @pytest.mark.parametrize("imports", ["import klib.left as a;\n", "import klib.left as a;\nimport klib.right as z;\n"], ids=["one_module", "two_modules"])
-@pytest.mark.parametrize("params, ret, value, code, message", [
-	("", "{}", "a.P(x = 1)", "E_INTERFACE_METHOD_RETURN_MISMATCH", "return type expects P but got klib.left.P"),
-	(", v: &Array<{}>", "Int", "1", "E_INTERFACE_METHOD_PARAM_MISMATCH", "parameter 'v' expects Ref<Array<P>> but got Ref<Array<klib.left.P>>"),
+@pytest.mark.parametrize("params, ret, value", [
+	("", "{}", "a.P(x = 1)"),
+	(", v: &Array<{}>", "Int", "1"),
 ], ids=["return", "nested_parameter"])
-def test_unqualified_name_is_not_a_type_of_an_imported_module(tmp_path: Path, imports: str, params: str, ret: str, value: str, code: str, message: str) -> None:
+def test_unqualified_name_is_not_a_type_of_an_imported_module(tmp_path: Path, imports: str, params: str, ret: str, value: str) -> None:
 	files = {"klib/left.drift": _LEFT, "klib/right.drift": _RIGHT["struct_and_variant"]}
 	files["main.drift"] = "module main;\n" + imports + "pub struct W { pub t: Int }\n" + (
 		f"pub interface Mk {{ fn mk(self: &Self{params.format('P')}) nothrow -> {ret.format('P')} }}\n"
@@ -287,8 +288,8 @@ def test_unqualified_name_is_not_a_type_of_an_imported_module(tmp_path: Path, im
 	)
 	rc, diags, _ = _build(tmp_path, files)
 	errors = [d for d in diags if d.get("severity") == "error"]
-	assert rc != 0 and [e.get("code") for e in errors] == [code], diags
-	assert message in errors[0]["message"], errors
+	assert rc != 0 and len(errors) == 1, diags
+	assert "unknown type 'P'" in errors[0]["message"], errors
 
 
 # Reported at the type in the interface, also when nothing implements it, as in a function signature.

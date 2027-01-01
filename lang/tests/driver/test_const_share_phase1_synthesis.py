@@ -220,7 +220,7 @@ def test_phase1_struct_with_hashmap_field_blocks(tmp_path, capsys):
 	rc, errs = _compile(tmp_path, capsys, _PRE + """
 pub struct Bad {
 \tpub handle: core.ConstArc<Int>,
-\tpub m: HashMap<String, Int>
+\tpub m: containers.HashMap<String, Int>
 }
 
 pub fn main() nothrow -> Int {
