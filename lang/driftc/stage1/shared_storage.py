@@ -73,6 +73,12 @@ class ProgramView:
 	# The call resolutions of a function where they are not the recorded ones.
 	call_resolutions: Mapping[FunctionId, Mapping[int, object]] = field(default_factory=dict)
 	semantic_world: object | None = None
+	# The typed body of a function that is not in `typed_fns`: a generic function of a package. None for one without a body.
+	package_body: Callable[[FunctionId], object | None] | None = None
+
+	def typed_fn(self, fn_id: FunctionId) -> object | None:
+		typed_fn = self.typed_fns.get(fn_id)
+		return self.package_body(fn_id) if typed_fn is None and self.package_body is not None else typed_fn
 
 
 class SharedStorageChecker:
@@ -421,7 +427,7 @@ class _InterfaceFlows:
 
 	def _flow(self, fn_id: FunctionId) -> "_InterfaceFlow":
 		if fn_id not in self._flows:
-			typed_fn = self.program.typed_fns[fn_id]
+			typed_fn = self.program.typed_fn(fn_id)
 			self._flows[fn_id] = _InterfaceFlow(typed_fn, self.table, self.program.signatures, self.program.call_resolutions.get(fn_id, typed_fn.call_resolutions))
 		return self._flows[fn_id]
 
@@ -454,13 +460,18 @@ class _InterfaceFlows:
 	def _followed(self, param: _Param) -> int | None:
 		"""The binding of a parameter that is an interface value, or `&mut` to one, in a function with a body."""
 		sig = self.program.signatures.get(param.fn_id)
-		typed_fn = self.program.typed_fns.get(param.fn_id)
-		if sig is None or typed_fn is None or not sig.param_type_ids or param.index >= min(len(sig.param_type_ids), len(typed_fn.param_bindings)):
+		if sig is None or not sig.param_type_ids or param.index >= len(sig.param_type_ids):
 			return None
 		td = self.table.get(sig.param_type_ids[param.index])
 		if td.kind is TypeKind.REF and td.ref_mut:
 			td = self.table.get(td.param_types[0])
-		return int(typed_fn.param_bindings[param.index]) if td.kind is TypeKind.INTERFACE else None
+		if td.kind is not TypeKind.INTERFACE:
+			return None
+		# Asked last: the body of a package function may have to be type-checked first.
+		typed_fn = self.program.typed_fn(param.fn_id)
+		if typed_fn is None or param.index >= len(typed_fn.param_bindings):
+			return None
+		return int(typed_fn.param_bindings[param.index])
 
 
 class _InterfaceFlow:
@@ -594,13 +605,13 @@ class _InterfaceFlow:
 # ── Entry points ───────────────────────────────────────────────────
 
 
-def check_shared_storage(typed_fns: Mapping[FunctionId, object], signatures: Mapping[FunctionId, object], *, type_table: TypeTable, semantic_world: object | None = None) -> list[Diagnostic]:
+def check_shared_storage(typed_fns: Mapping[FunctionId, object], signatures: Mapping[FunctionId, object], *, type_table: TypeTable, semantic_world: object | None = None, package_body: Callable[[FunctionId], object | None] | None = None) -> list[Diagnostic]:
 	"""All rules over functions as written."""
 	checker = SharedStorageChecker(type_table)
 	diags: list[Diagnostic] = []
 	for fn_id, typed_fn in typed_fns.items():
 		diags.extend(checker.check_function(typed_fn, signatures.get(fn_id)))
-	for found in checker.check_interface_values(typed_fns, lambda: ProgramView(typed_fns, signatures, semantic_world=semantic_world)).values():
+	for found in checker.check_interface_values(typed_fns, lambda: ProgramView(typed_fns, signatures, semantic_world=semantic_world, package_body=package_body)).values():
 		diags.extend(found)
 	return diags
 

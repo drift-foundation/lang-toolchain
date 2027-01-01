@@ -2659,3 +2659,44 @@ borrow-checked as before.  `if 1 == 1 { .. }` and a condition in a local were al
 what the source says.
 
 Tests: `lang/tests/driver/test_unreachable_after_constant_if.py`.
+
+### An interface value that holds a reference can be lent to a generic function of a package
+
+**LANGUAGE_BUG: valid programs were rejected.**  An interface value made from a value that
+stores a reference may be "passed to a parameter that does not keep it" (spec §6.9).  When
+the parameter was one of a generic function or method of a package, it was always taken to
+keep its argument:
+
+```drift
+// package acme.lib
+pub fn feed<T>(s: &mut Sink, h: &Handle, x: T) nothrow -> T { s.put(h); return move x; }
+
+// the program; Keeper has a field `h: &lib.Handle`
+val k = Keeper(h = &a);
+var s: lib.Sink = move k;		// E_SHARED_HOLDS_REFERENCE: `s` leaves the scope it is made in
+val z = lib.feed<type Int>(s, b, 0);
+```
+
+The same functions in one module were accepted.  The rule reads the body of the function
+that gets the value, and the program has no typed body of a generic function of a package.
+The compiler now type-checks that body when the rule asks for it, so package functions are
+judged as the functions of the program are.  The cases that were wrong:
+
+- the call itself, by value, by `&mut`, and with `&mut Concrete` for a `&mut Interface`;
+- a call through any other function, of the program or of a package;
+- a value made in an instance of a generic function of the program and lent through a function
+  that is not generic;
+- a package that makes such a value and calls another package: it could not be built.
+
+A package function that stores the value, captures it in a callback that it stores, takes it
+out through `&mut`, hands it back or sends it through a channel is rejected as before.  So
+is one whose body cannot be type-checked in the program that uses it.
+
+Only programs that were rejected change, so there is nothing to migrate.  The package
+format is unchanged (`PAYLOAD_VERSION` stays 5) and packages need no rebuild; no runtime
+boundary changed (`DRIFT_RT_ABI_VERSION`).
+
+Refactor-triggers scan (`doc/refactor_triggers.md`): no entry fires.
+
+Tests: `lang/tests/driver/test_package_function_borrows_interface_value.py`,
+`lang/tests/driver/test_package_interface_implementations.py`.

@@ -3455,6 +3455,8 @@ def compile_stubbed_funcs(
 	semantic_world: "Any | None" = None,
 	# What the loaded packages say a call of each of their functions does to references (`stage1/ref_origins.py`).
 	origin_summaries: Mapping[FunctionId, object] | None = None,
+	# The typed body of a function of a loaded package that is not in `func_hirs`, such as a generic one; None if there is none.
+	package_body: Callable[[FunctionId], object | None] | None = None,
 ) -> (
 	Dict[FunctionId, M.MirFunc]
 	| tuple[Dict[FunctionId, M.MirFunc], CheckedProgramById]
@@ -6159,7 +6161,7 @@ def compile_stubbed_funcs(
 		checker = SharedStorageChecker(shared_type_table)
 		by_id = {typed_fn.fn_id: typed_fn for typed_fn in instances}
 		found = {fn_id: checker.check_function(typed_fn, signatures_by_id.get(fn_id)) for fn_id, typed_fn in by_id.items()}
-		for fn_id, value_diags in checker.check_interface_values(by_id, lambda: ProgramView(typed_fns_by_id, *_prove_instance_params())).items():
+		for fn_id, value_diags in checker.check_interface_values(by_id, lambda: ProgramView(typed_fns_by_id, *_prove_instance_params(), package_body=package_body)).items():
 			found[fn_id].extend(value_diags)
 		def _explained_by_a_caller(fn_id: FunctionId) -> bool:
 			seen: set[FunctionId] = set()
@@ -6230,7 +6232,7 @@ def compile_stubbed_funcs(
 		# The driver's Pass 1 has done this when it hands over its typed functions.
 		instance_ids = {handle.fn_id for handle in inst_cache.values()}
 		source_fns = {fn_id: typed_fn for fn_id, typed_fn in typed_fns_by_id.items() if fn_id not in instance_ids}
-		checked.diagnostics.extend(check_shared_storage(source_fns, signatures_by_id, type_table=shared_type_table, semantic_world=semantic_world))
+		checked.diagnostics.extend(check_shared_storage(source_fns, signatures_by_id, type_table=shared_type_table, semantic_world=semantic_world, package_body=package_body))
 	if not _has_error(checked.diagnostics):
 		_validate_instance_captures(checked.diagnostics)
 	if any(d.severity == "error" for d in checked.diagnostics):
@@ -13250,24 +13252,39 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 		result = _check_function_body(type_checker, fn_id, hir_block)
 		type_diags.extend(result.diagnostics)
 		typed_fns[fn_id] = result.typed_fn
+	# The generic functions of the packages have no typed body here: they are type-checked per instance later. Two analyses
+	# need the body of some of them, so it is type-checked when one asks, with a checker of its own: nothing else of this
+	# compilation sees these bodies.
+	_template_bodies: dict[FunctionId, H.HBlock] = {_t_fn_id: external_template_hirs_by_key[_t_key] for _t_fn_id, _t_key in external_template_keys_by_fn_id.items() if _t_key in external_template_hirs_by_key and _t_fn_id not in typed_fns and not getattr(signatures_by_id_all.get(_t_fn_id), "is_intrinsic", False)}
+	_template_checker: TypeChecker | None = None
+	_typed_templates: dict[FunctionId, object | None] = {}
+
+	def _typed_body(fn_id: FunctionId) -> object | None:
+		"""The typed function `fn_id` of the source or of a package; None if it has no body or the body does not type-check here."""
+		nonlocal _template_checker
+		if fn_id in typed_fns:
+			return typed_fns[fn_id]
+		if fn_id not in _template_bodies:
+			return None
+		if fn_id not in _typed_templates:
+			from lang.driftc.stage1.node_ids import iter_hir_walk
+			if _template_checker is None:
+				_template_checker = TypeChecker(type_table=semantic_world.type_table, allow_unsafe=bool(getattr(args, "allow_unsafe", False)), unsafe_trusted_modules=unsafe_trusted_modules, pkg_unsafe_modules=_pkg_unsafe_modules, semantic_world=semantic_world, source_modules=_source_mods_main)
+			result = _check_function_body(_template_checker, fn_id, normalize_hir(copy.deepcopy(_template_bodies[fn_id])))
+			for _node in iter_hir_walk(result.typed_fn.body):
+				# A closure holds what it captured; the package carries only the written captures of a lambda.
+				if isinstance(_node, H.HLambda) and not _node.captures:
+					discover_captures(_node, match_consumes=match_consumes_capture(result.typed_fn.binding_types, type_table), captured_whole=roots_captured_whole(result.typed_fn.binding_types, type_table))
+			_typed_templates[fn_id] = None if any(d.severity == "error" for d in result.diagnostics) else result.typed_fn
+		return _typed_templates[fn_id]
+
 	# An interface method called in a function of a package may reach an implementation the package was built without. The
 	# summaries the package carries for its generic functions do not know it, so the origin analysis gets their typed
-	# bodies instead, with a checker of its own: nothing else of this compilation sees these bodies (they are type-checked per instance later).
+	# bodies instead.
 	_checked_again: dict[FunctionId, object | None] = {}
 	if external_template_keys_by_fn_id and not type_diags:
-		_template_bodies: dict[FunctionId, H.HBlock] = {_t_fn_id: external_template_hirs_by_key[_t_key] for _t_fn_id, _t_key in external_template_keys_by_fn_id.items() if _t_key in external_template_hirs_by_key and _t_fn_id not in typed_fns and not getattr(signatures_by_id_all.get(_t_fn_id), "is_intrinsic", False)}
 		_other_bodies: dict[FunctionId, H.HBlock] = {_o_fn_id: _o_body for _o_fn_id, _o_body in normalized_hirs_by_id.items() if _o_fn_id in _pkg_hir_loaded or (getattr(type_table, "module_packages", None) or {}).get(_o_fn_id.module) in TOOLCHAIN_PACKAGES}
-		_again = package_functions_to_check_again(_template_bodies, _other_bodies, signatures_by_id_all, type_table)
-		if _again:
-			from lang.driftc.stage1.node_ids import iter_hir_walk
-			_template_checker = TypeChecker(type_table=semantic_world.type_table, allow_unsafe=bool(getattr(args, "allow_unsafe", False)), unsafe_trusted_modules=unsafe_trusted_modules, pkg_unsafe_modules=_pkg_unsafe_modules, semantic_world=semantic_world, source_modules=_source_mods_main)
-			for fn_id in _again:
-				result = _check_function_body(_template_checker, fn_id, normalize_hir(copy.deepcopy(_template_bodies[fn_id])))
-				for _node in iter_hir_walk(result.typed_fn.body):
-					# A closure holds what it captured; the package carries only the written captures of a lambda.
-					if isinstance(_node, H.HLambda) and not _node.captures:
-						discover_captures(_node, match_consumes=match_consumes_capture(result.typed_fn.binding_types, type_table), captured_whole=roots_captured_whole(result.typed_fn.binding_types, type_table))
-				_checked_again[fn_id] = None if any(d.severity == "error" for d in result.diagnostics) else result.typed_fn
+		_checked_again = {fn_id: _typed_body(fn_id) for fn_id in package_functions_to_check_again(_template_bodies, _other_bodies, signatures_by_id_all, type_table)}
 	_events.phase_end("typecheck_funcs")
 	# (boundary markers already cleared pre-type-check above)
 	if _pkg_hir_loaded and drift_debug.enabled("pkg_hir"):
@@ -13348,7 +13365,7 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 
 	# Shared storage holds no reference (`stage1/shared_storage.py`): the value in an `Arc`, a registry or a `TypeBox`,
 	# and an interface value that leaves the function it is made in. Instances of generic functions follow below.
-	shared_diags = check_shared_storage(typed_fns, signatures_by_id_all, type_table=type_table, semantic_world=semantic_world)
+	shared_diags = check_shared_storage(typed_fns, signatures_by_id_all, type_table=type_table, semantic_world=semantic_world, package_body=_typed_body)
 	if shared_diags:
 		type_diags.extend(shared_diags)
 		return _report_type_diags()
@@ -13714,6 +13731,7 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 			allow_unsafe=bool(getattr(args, "allow_unsafe", False)),
 			semantic_world=semantic_world,
 			origin_summaries=_pkg_origin_summaries,
+			package_body=_typed_body,
 		)
 		# All semantic declarations are now complete: source types, package
 		# types, callable registration, closure environment structs from
@@ -14495,6 +14513,7 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 			entry_name=entry_name,
 			allow_unsafe=bool(getattr(args, "allow_unsafe", False)),
 			pass1_state=_p1_state,
+			package_body=_typed_body,
 			# The escape levels of parameters are recorded in the world only; without it the checks of lambda bodies
 			# during lowering would take every callback parameter for one that keeps its argument.
 			semantic_world=semantic_world,
