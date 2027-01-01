@@ -2620,3 +2620,42 @@ No migration is needed.  This changes neither the package format nor the ABI.
 
 Tests: `lang/tests/driver/test_interface_parent_from_another_module.py` (compiled and run, also
 with parents from packages and from the standard library; also the rejected parents).
+
+### A `return` after a constant condition is not lost when a `match` follows
+
+**LANGUAGE_BUG (wrong result, no diagnostic).**  Reported by another team (hi5 thread 035) in this
+shape, which gave 2 and not 3:
+
+```drift
+fn check(x: Optional<Int>) nothrow -> Int {
+	if true { return 3; }
+	match x {
+		Some(v) => { return 2; },
+		default => { return 1; }
+	}
+}
+```
+
+Releases 0.38.0 through 0.40.0 have it, and possibly earlier ones.
+
+For `if true` and `if false` the compiler emits the taken branch only, in the block that it is
+building.  If that branch returns, the block is complete, but the statements after the `if` were
+still compiled into it, and the first one that splits control flow replaced the `return` by its own
+jump.  The condition is not the cause: a plain `return 3;`, or a `{ return 3; }` block, with a
+`match` after it was lost in the same way.  So was a `throw`, a `rethrow`, a `break` (the loop
+did not end) and a `continue`, and what followed could also be a ternary, `and` / `or`, `assert`,
+`try .. catch` or a call that can throw.  In some programs the statements that ran by mistake read
+a value that was already destroyed, and the program was stopped.
+
+The same loss happened inside one `return` whose value is Void: in
+`return unsafe { if true { throw Stop(); } core.void_value() };` the error was lost and the function
+returned normally, also inside a `try`, whose `catch` did not run.  With `Result::Ok(..)` around
+the `unsafe` block, a `return` in the block was lost too.
+
+A statement after a completed one is no longer compiled into the function.  It is type-checked and
+borrow-checked as before.  `if 1 == 1 { .. }` and a condition in a local were always correct.
+
+**Migration.**  None in the source.  Rebuild a program that has such code: what runs changes to
+what the source says.
+
+Tests: `lang/tests/driver/test_unreachable_after_constant_if.py`.

@@ -9007,7 +9007,12 @@ class HIRToMIR:
 
 		Dispatches to a private _visit_stmt_* helper. Public stage API: callers
 		should only invoke lower_expr/stmt/block; helpers stay private.
+
+		A block that has its terminator is complete: control never reaches `stmt`, and nothing is lowered.  Lowering it
+		would let a statement that splits control flow put its own terminator over the `return`.
 		"""
+		if self.b.block.terminator is not None:
+			return
 		method = getattr(self, f"_visit_stmt_{type(stmt).__name__}", None)
 		if method is None:
 			raise NotImplementedError(f"No MIR lowering for stmt {type(stmt).__name__}")
@@ -9314,6 +9319,17 @@ class HIRToMIR:
 		"""
 		self.lower_block(stmt)
 
+	def _lower_value_statements(self, block: H.HBlock) -> None:
+		"""Lower the statements of a block that ends in a value, and leave an open block for the value.
+
+		The value must be lowered even if control never reaches it (`{ return 1; result }`), and it can name any local of the
+		block.  So what follows a completed block is lowered here too, into a new block that nothing jumps to.
+		"""
+		for stmt in block.statements:
+			self.lower_stmt(stmt)
+			if self.b.block.terminator is not None:
+				self.b.set_block(self.b.new_block("value_block_unreached"))
+
 	def _lower_value_block(self, block: H.HBlock, result: H.HExpr, result_local: str, result_ty: TypeId) -> None:
 		"""Lower `{ block; result }` and store the value in `result_local`, which owns it.
 
@@ -9322,11 +9338,7 @@ class HIRToMIR:
 		takes the value out of `result_local` with `_emit_cfg_result_extract`.
 		"""
 		self._push_scope(include_params=False)
-		for stmt in block.statements:
-			self.lower_stmt(stmt)
-		if self.b.block.terminator is not None:
-			# The statements never reach the result (`{ return 1; result }`).
-			self.b.set_block(self.b.new_block("value_block_unreached"))
+		self._lower_value_statements(block)
 		first_result_temp = len(self._scope_stack[-1])
 		value = self._lower_owning_consume(result, result_ty, destructible_moves=False)
 		self.b.emit(M.StoreLocal(local=result_local, value=value))
@@ -9397,12 +9409,14 @@ class HIRToMIR:
 
 	def _visit_expr_HUnsafeExpr(self, expr: H.HUnsafeExpr) -> "M.ValueId":
 		if not expr.is_unsafe:
-			for stmt in expr.body.statements:
-				self.lower_stmt(stmt)
+			self._lower_value_statements(expr.body)
 			return self.lower_expr(expr.result, expected_type=self._expected_type_stack[-1])
 		result_ty = self._infer_expr_type(expr.result)
 		if result_ty is not None and self._type_table.is_void(result_ty):
 			self._lower_discarded_unsafe(expr)
+			if self.b.block.terminator is not None:
+				# As in `_lower_value_statements`: what uses the value, a `return` for example, goes on in an open block.
+				self.b.set_block(self.b.new_block("value_block_unreached"))
 			return self._void_value()
 		result_local = f"__unsafe_tmp{self.b.new_temp()}"
 		self.b.ensure_local(result_local)
@@ -9977,6 +9991,9 @@ class HIRToMIR:
 					val_ty = self._infer_expr_type(stmt.value)
 					if val_ty is None or self._type_table.is_void(val_ty):
 						self.lower_stmt(H.HExprStmt(expr=stmt.value))
+						if self.b.block.terminator is not None:
+							# The statements of the value left the function or went to a `catch`: no return happens.
+							return
 						self._emit_function_exit_cleanup_hook()
 						term = M.Return(value=None)
 						if ret_span != Span():
@@ -10020,6 +10037,9 @@ class HIRToMIR:
 				val_ty = self._infer_expr_type(stmt.value)
 				if val_ty is None or self._type_table.is_void(val_ty):
 					self.lower_stmt(H.HExprStmt(expr=stmt.value))
+					if self.b.block.terminator is not None:
+						# The statements of the value left the function or went to a `catch`: no return happens.
+						return
 					self._emit_function_exit_cleanup_hook()
 					res_val = self.b.new_temp()
 					self.b.emit(M.ConstructResultOk(dest=res_val, value=None))
