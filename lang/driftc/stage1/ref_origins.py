@@ -1886,7 +1886,10 @@ class _FnPass:
 		if bid is None:
 			return
 		bid = int(bid)
-		self.scope_of[bid] = self._scope_stack[-1]
+		# In the value of an `unsafe` expression or a `catch` arm, only the temporary of a receiver is declared here: it lives
+		# where the other temporaries of that value do.
+		scope = self._scope_stack[-1]
+		self.scope_of[bid] = self._value_scope.get(scope, scope)
 		self._note_order(bid)
 		origin = self._made_before(bid, origin)
 		if not origin or not self.an.may_hold(self.binding_types.get(bid)):
@@ -2164,6 +2167,13 @@ class _FnPass:
 					origin |= value
 				self._pop_scope()
 			return origin
+		if isinstance(expr, H.HUnsafeExpr) and not expr.is_unsafe:
+			# Not a block of the source: the temporaries of a receiver that leading-dot arguments use again. They belong to
+			# the surrounding scope, and the value is the one of the call (or index) itself.
+			self._walk_block(expr.body, new_scope=False)
+			if expr is self._returned:
+				self._returned = expr.result
+			return self._eval(expr.result)
 		if isinstance(expr, H.HUnsafeExpr):
 			# The value is computed inside the block and moved out of it: it may not hold a reference to a local of the
 			# block (the block rule), here and in a `catch` arm above.

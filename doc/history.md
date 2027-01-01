@@ -2745,3 +2745,24 @@ changes its result: rebuild it.  No runtime boundary or package format changed.
   ("invalid redefinition").
 
 Tests: `lang/tests/driver/test_local_named_like_a_const.py` (compiled and run, also with a package).
+
+### The result of a leading-dot call may borrow a receiver that is a temporary
+
+**LANGUAGE_BUG (valid program rejected).**  `val r = make(3).text(.n);`, where `text`
+returns a reference into its receiver, failed with "the value of this block holds a
+reference to a temporary, which does not outlive the block (MVP escape rule)".  §2.x says
+that it means `val r = make(3).text(<n of the same receiver>);` and §3.6 that the temporary
+receiver lives to the end of the scope, so the program is valid.
+
+The compiler keeps the receiver in a hidden local of the surrounding scope.  The origin
+analysis took that local for one of a block that ends with the call.  It now treats it as
+any other temporary receiver.  The generated code was right already: the receiver was
+dropped once, at the end of the scope, so no program read a dead receiver.
+
+A result that does outlive the receiver (returned, stored in an outer local, the value of
+a `match` arm) is still rejected, with the error of the same call without the leading dot.
+
+Pinned by `lang/tests/driver/test_receiver_placeholder_borrowed_result.py` and, under
+valgrind, `lang/tests/memcheck/test_receiver_placeholder_borrowed_result.py`.
+
+**Migration.**  None.

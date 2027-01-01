@@ -1,0 +1,6 @@
+module main;
+import std.console as console;
+struct B { pub s: String }
+implement B { pub fn text(self: &B) nothrow -> &String { return &self.s; } }
+fn make(a: String) nothrow -> B { return B(s = a + "a long enough heap string"); }
+pub fn main() nothrow -> Int { var b = make("1"); val r = b.text(); b = make("2"); console.println(f"{*r}"); val p = make("3"); val q = p.text(); val z = move p; val n = z.s.byte_length(); console.println(f"{*q}"); return 0; }
