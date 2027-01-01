@@ -1,0 +1,7 @@
+module main;
+import std.core as core;
+pub fn main() nothrow -> Int {
+	val N: Int = 7;
+	val f = core.callback0(| | nothrow => { val g = core.callback0(| | nothrow => N); return g.call(); });
+	return f.call() * 10 + f.call();
+}

@@ -1,0 +1,2 @@
+module main;
+pub fn main() nothrow -> Int { val N: Int = 7; N = 8; return N; }

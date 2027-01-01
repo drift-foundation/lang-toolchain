@@ -1,0 +1,4 @@
+module main;
+const T: Array<Int> = [4, 7];
+fn see(xs: &Array<Int>) nothrow -> Int { return xs[1]; }
+pub fn main() nothrow -> Int { return see(T); }

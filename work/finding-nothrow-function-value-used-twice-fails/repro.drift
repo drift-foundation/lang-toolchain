@@ -1,0 +1,7 @@
+module main;
+fn six(x: Int) nothrow -> Int { return x + 6; }
+fn a(f: Fn(Int) nothrow -> Int) nothrow -> Int { return f(1); }
+fn b(g: Fn(Int) nothrow -> Int) nothrow -> Int { return g(2); }
+fn ca() nothrow -> Int { return a(six); }
+fn cb() nothrow -> Int { return b(six); }
+pub fn main() nothrow -> Int { return ca() * 10 + cb(); }

@@ -10407,14 +10407,14 @@ class TypeChecker:
 				move_span = _best_effort_span_for_expr(expr.subject)
 				if move_span.line is None:
 					move_span = _best_effort_span_for_expr(expr)
-				if isinstance(expr.subject, H.HVar) and expr.subject.binding_id is None:
+				if isinstance(expr.subject, H.HVar) and expr.subject.binding_id is None and expr.subject.module_id is None:
 					for scope in reversed(scope_bindings):
 						if expr.subject.name in scope:
 							expr.subject.binding_id = scope[expr.subject.name]
 							break
 				if hasattr(H, "HPlaceExpr") and isinstance(expr.subject, getattr(H, "HPlaceExpr")):
 					base = expr.subject.base
-					if isinstance(base, H.HVar) and base.binding_id is None:
+					if isinstance(base, H.HVar) and base.binding_id is None and base.module_id is None:
 						for scope in reversed(scope_bindings):
 							if base.name in scope:
 								base.binding_id = scope[base.name]

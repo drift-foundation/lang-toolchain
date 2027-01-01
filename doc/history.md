@@ -2700,3 +2700,48 @@ Refactor-triggers scan (`doc/refactor_triggers.md`): no entry fires.
 
 Tests: `lang/tests/driver/test_package_function_borrows_interface_value.py`,
 `lang/tests/driver/test_package_interface_implementations.py`.
+
+### A local with the name of a constant is the local
+
+**LANGUAGE_BUG (silent wrong value).**  With `const n: Int = 3;` in the module, this returned 3
+for every argument:
+
+```drift
+fn f(n: Int) nothrow -> Int { return n; }
+```
+
+The type checker resolved the name to the parameter, but lowering looked it up among the
+constants first.  With another type for the local the compiler crashed.  A name that is bound in
+the function (a parameter, a `val`, `var` or block `const`, a `match`, `for` or `catch` binder, a
+lambda parameter, a capture) is that binding now, in templates and packages as well.  The
+constant is still meant before the local is declared and after its scope.
+
+Fixed with it:
+
+- `other.N` beside a local or a captured `N`: `N` read the constant, and a callback that
+  captured `N` could take `other.N` for its capture.  `move other.N` moved the local.
+- A block `const` captured by a lambda read the module constant of the same name; a callback
+  that captured one without a `captures(...)` list crashed the compiler.  A captured constant
+  is a constant in the lambda as well: each use makes a value of its own, and none consumes it,
+  not even `move N` or a capture by a nested callback.
+- `xs[i]` used the element type of an array `xs` that the local shadows (an error of clang where
+  the types differ in LLVM).
+- A call through a parameter named like a struct or a variant arm was an internal error.
+
+**Migration.**  None for the source.  A program that has a local with the name of a constant
+changes its result: rebuild it.  No runtime boundary or package format changed.
+
+**Not covered.**
+
+- A constant array that is lent to a function (`see(T)` with `xs: &Array<Int>`), or that an
+  immediately invoked lambda captures by borrow (`(| | nothrow => N.len)()`), still aborts with
+  `free(): invalid pointer`.
+- A `val`, `var` or parameter that a callback captures and a callback inside it uses is still
+  moved into the inner one: a second call of the outer callback reads 0 or an empty value.  Write
+  `captures(copy x)` on the inner callback.
+- A module constant whose name starts with a lowercase letter still cannot be read by its bare
+  name ("unknown name").
+- A `nothrow` function that two functions use as a value is still an error of clang
+  ("invalid redefinition").
+
+Tests: `lang/tests/driver/test_local_named_like_a_const.py` (compiled and run, also with a package).

@@ -3394,6 +3394,8 @@ def _borrow_check_lambda_definitions(typed_fns, lambda_specs, signatures_by_id, 
 	table = semantic_world.type_table
 
 	def check_tree(origin, root, call_info) -> None:
+		# The constants of the enclosing bodies: a lambda in `root` can capture them.
+		const_ids = {int(node.binding_id) for body in (origin.body, root) for node in iter_hir_walk(body) if isinstance(node, H.HLocalConst) and node.binding_id is not None}
 		for lam in iter_hir_walk(root):
 			if not isinstance(lam, H.HLambda) or id(lam) in seen:
 				continue
@@ -3409,7 +3411,7 @@ def _borrow_check_lambda_definitions(typed_fns, lambda_specs, signatures_by_id, 
 			for cap in captures:
 				kinds[cap.key.root_local] = PlaceKind.CAPTURE
 			view = replace(origin, body=body, binding_place_kind=kinds, call_info_by_callsite_id=call_info)
-			bc = BorrowChecker.from_typed_fn(view, type_table=table, signatures_by_id=signatures_by_id, semantic_world=semantic_world, lambda_captures=captures)
+			bc = BorrowChecker.from_typed_fn(view, type_table=table, signatures_by_id=signatures_by_id, semantic_world=semantic_world, lambda_captures=captures, outer_const_ids=const_ids)
 			for diag in bc.check_block(body):
 				diags.append(diag if diag.span.line is not None else replace(diag, span=lam.loc))
 
@@ -6783,7 +6785,7 @@ def compile_stubbed_funcs(
 		hidden = _lambda_local_names(nested)
 		return {name: bid for name, bid in name_map.items() if name not in hidden}
 	_lambda_borrow_diags_seen: set[tuple] = set()
-	def _borrow_check_lambda_body(typed_fn, captures) -> bool:
+	def _borrow_check_lambda_body(typed_fn, captures, captured_const_ids=()) -> bool:
 		"""Borrow-check a lambda body that was type-checked as a function of its own; False when it has errors.
 
 		The CLI already checked the definition. Check the concrete body again after specialization,
@@ -6795,6 +6797,7 @@ def compile_stubbed_funcs(
 			enable_auto_borrow=True,
 			semantic_world=semantic_world,
 			lambda_captures=captures,
+			outer_const_ids=captured_const_ids,
 		)
 		found = bc.check_block(typed_fn.body)
 		_assert_all_phased(found, context="borrowcheck")
@@ -7011,13 +7014,15 @@ def compile_stubbed_funcs(
 						if obj is None:
 							return
 						if isinstance(obj, H.HVar):
-							if getattr(obj, "binding_id", None) is None and obj.name in name_map:
+							# A name with a module is a constant of that module (`m.N`), never the capture `N`.
+							if getattr(obj, "binding_id", None) is None and obj.module_id is None and obj.name in name_map:
 								obj.binding_id = name_map[obj.name]
 						elif isinstance(obj, H.HPlaceExpr):
 							base = obj.base
 							if (
 								isinstance(base, H.HVar)
 								and getattr(base, "binding_id", None) is None
+								and base.module_id is None
 								and base.name in name_map
 							):
 								base.binding_id = name_map[base.name]
@@ -7079,7 +7084,7 @@ def compile_stubbed_funcs(
 				if obj is None:
 					return
 				if isinstance(obj, H.HVar):
-					if obj.name in name_map:
+					if obj.module_id is None and obj.name in name_map:
 						target_id = name_map[obj.name]
 						if getattr(obj, "binding_id", None) != target_id:
 							obj.binding_id = target_id
@@ -7087,6 +7092,7 @@ def compile_stubbed_funcs(
 					base = obj.base
 					if (
 						isinstance(base, H.HVar)
+						and base.module_id is None
 						and base.name in name_map
 					):
 						target_id = name_map[base.name]
@@ -7611,7 +7617,8 @@ def compile_stubbed_funcs(
 				if any(d.severity == "error" for d in _nested_lam_res.diagnostics):
 					type_diags.extend(_nested_lam_res.diagnostics)
 					continue
-			if not _borrow_check_lambda_body(hidden_typed_fn, _lambda_body_captures(lam)):
+			captured_consts = {capture_id_map.get(bid, bid): const for bid, const in spec.captured_consts.items()}
+			if not _borrow_check_lambda_body(hidden_typed_fn, _lambda_body_captures(lam), captured_consts):
 				continue
 			hidden_ret_type = spec.return_type_id
 			if shared_type_table is not None:
@@ -7661,6 +7668,7 @@ def compile_stubbed_funcs(
 					param_binding_ids=getattr(hidden_typed_fn, "param_bindings", None),
 				)
 			lower._lambda_is_callback = bool(getattr(spec, "is_callback_lambda", False))
+			lower._local_consts.update(captured_consts)
 			if spec.has_captures:
 				lower._lambda_env_local = spec.param_names[0]
 				lower._lambda_env_ty = spec.env_ty

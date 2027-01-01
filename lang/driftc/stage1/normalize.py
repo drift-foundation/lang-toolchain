@@ -206,13 +206,14 @@ def _assign_missing_binding_ids(block: H.HBlock, reserved_ids: Iterable[int] = (
 
 	def _assign_expr(expr: H.HExpr) -> None:
 		nonlocal next_id
+		# A name with a module (`m.N`) is not a local, whatever the locals are called.
 		if isinstance(expr, H.HVar) and expr.binding_id is None:
-			bid = _lookup(expr.name)
+			bid = _lookup(expr.name) if expr.module_id is None else None
 			if bid is not None:
 				expr.binding_id = bid
 			return
 		if hasattr(H, "HPlaceExpr") and isinstance(expr, getattr(H, "HPlaceExpr")):
-			if isinstance(expr.base, H.HVar) and expr.base.binding_id is None:
+			if isinstance(expr.base, H.HVar) and expr.base.binding_id is None and expr.base.module_id is None:
 				bid = _lookup(expr.base.name)
 				if bid is not None:
 					expr.base.binding_id = bid

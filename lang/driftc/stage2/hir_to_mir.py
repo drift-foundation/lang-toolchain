@@ -219,6 +219,9 @@ class HiddenLambdaSpec:
 	capture_map: dict[C.HCaptureKey, int]
 	capture_kinds: list[C.HCaptureKind]
 	is_callback_lambda: bool
+	# The captures that are block constants, by the binding id in the enclosing function: `(type, value)`.
+	# They are constants in the lambda body as well: every use there makes a value of its own (spec §3.9).
+	captured_consts: dict[int, tuple[TypeId, object]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -3310,16 +3313,26 @@ class HIRToMIR:
 		# Block-scope constants: emit a fresh MIR literal at each use site.
 		bid = getattr(expr, "binding_id", None)
 		if bid is not None and int(bid) in self._local_consts:
+			if self._is_borrowed_capture(expr):
+				# `captures(&K)` binds a reference (spec §22.2.2): a use that the checker typed so wants it, not the constant.
+				slot = self._lambda_capture_slots[self._capture_key_for_expr(expr)]
+				if self._reads_capture_reference(expr, slot):
+					return self._load_capture_slot_value(slot)
 			return self._emit_local_const(int(bid))
 		# Compile-time constants are lowered to immediate MIR constants (no runtime
 		# storage). Const symbols are represented as fully-qualified names:
 		#   "<module_id>::<NAME>"
 		#
+		# A name that the checker resolved to a binding is that binding, also when a
+		# constant has the same name: only a name without a binding can be a constant.
+		#
 		# For older unit tests that bypass the typed checker, we also accept an
 		# unqualified name and resolve it within the current module.
 		sym = expr.name
 		candidates: list[str] = []
-		if expr.module_id is not None:
+		if bid is not None:
+			pass
+		elif expr.module_id is not None:
 			candidates.append(f"{expr.module_id}::{sym}")
 		else:
 			candidates.append(sym)
@@ -3846,6 +3859,10 @@ class HIRToMIR:
 			raise AssertionError("non-canonical move operand reached MIR lowering (normalize/typechecker bug)")
 		if expr.subject.projections:
 			raise AssertionError("move of projected place reached MIR lowering (checker bug)")
+		const_bid = getattr(expr.subject.base, "binding_id", None)
+		if const_bid is not None and int(const_bid) in self._local_consts:
+			# No use consumes a constant, not even a move, and not the copy of it in a callback's environment.
+			return self._owned_local_const(int(const_bid))
 		if self._lambda_is_callback and self._lambda_capture_slots is not None:
 			key = self._capture_key_for_expr(expr.subject)
 			if key is not None:
@@ -5372,7 +5389,8 @@ class HIRToMIR:
 				if intrinsic is None:
 					raise AssertionError("intrinsic call missing name (typecheck/call-info bug)")
 				return self._lower_intrinsic_call_expr(expr, intrinsic, info=info)
-			if info is not None and info.target.kind is CallTargetKind.INDIRECT:
+			# A callee with a binding is that function value, whatever struct or variant arm has its name.
+			if info is not None and info.target.kind is CallTargetKind.INDIRECT and expr.fn.binding_id is None:
 				expected = self._current_expected_type()
 				if expected is not None and self._type_table.get(expected).kind is TypeKind.VARIANT:
 					inst = self._type_table.get_variant_instance(expected)
@@ -5667,6 +5685,9 @@ class HIRToMIR:
 						env_field_types.append(self._type_table.ensure_ref_mut(inner_ty))
 					else:
 						env_field_types.append(self._type_table.ensure_ref(inner_ty))
+				elif cap.kind is C.HCaptureKind.MOVE and int(cap.key.root_local) in self._local_consts:
+					env_vals.append(self._owned_local_const(int(cap.key.root_local)))
+					env_field_types.append(self._local_consts[int(cap.key.root_local)][0])
 				elif cap.kind is C.HCaptureKind.MOVE:
 					place = self._place_from_capture_key(cap.key)
 					if cap.key.proj:
@@ -5839,6 +5860,7 @@ class HIRToMIR:
 				capture_map=dict(capture_map),
 				capture_kinds=list(capture_kinds),
 				is_callback_lambda=False,
+				captured_consts=self._captured_consts(lam),
 			)
 		)
 
@@ -5941,6 +5963,9 @@ class HIRToMIR:
 						env_field_types.append(self._type_table.ensure_ref_mut(inner_ty))
 					else:
 						env_field_types.append(self._type_table.ensure_ref(inner_ty))
+				elif cap.kind is C.HCaptureKind.MOVE and int(cap.key.root_local) in self._local_consts:
+					env_vals.append(self._owned_local_const(int(cap.key.root_local)))
+					env_field_types.append(self._local_consts[int(cap.key.root_local)][0])
 				elif cap.kind is C.HCaptureKind.MOVE:
 					place = self._place_from_capture_key(cap.key)
 					if cap.key.proj:
@@ -6103,6 +6128,7 @@ class HIRToMIR:
 				capture_map=dict(capture_map),
 				capture_kinds=list(capture_kinds),
 				is_callback_lambda=True,
+				captured_consts=self._captured_consts(lam),
 			)
 		)
 		fn_ref = FunctionRefId(fn_id=hidden_fn_id, kind=FunctionRefKind.IMPL, has_wrapper=False)
@@ -9505,6 +9531,23 @@ class HIRToMIR:
 			raise AssertionError(f"unsupported local const type (bid={bid})")
 		return dest
 
+	def _owned_local_const(self, bid: int) -> M.ValueId:
+		"""A new value of a block constant, for a use that takes ownership (a move, a capture by value)."""
+		ty_id, val = self._local_consts[bid]
+		dest = self._emit_local_const(bid)
+		if isinstance(val, list):
+			# `ConstArray` is a view of read-only memory: the new owner releases what it gets.
+			view = dest
+			dest = self.b.new_temp()
+			self.b.emit(M.ArrayDup(dest=dest, elem_ty=self._type_table.get(ty_id).param_types[0], array=view))
+		self._local_types[dest] = ty_id
+		return dest
+
+	def _captured_consts(self, lam: H.HLambda) -> dict[int, tuple[TypeId, object]]:
+		"""The block constants among the captures of `lam`, also those that this function has captured itself."""
+		roots = {int(cap.key.root_local) for cap in lam.captures or []}
+		return {bid: const for bid, const in self._local_consts.items() if bid in roots}
+
 	def _visit_stmt_HLocalConst(self, stmt: H.HLocalConst) -> None:
 		"""Record a block-scope constant for later inlining at use sites.
 
@@ -10564,16 +10607,7 @@ class HIRToMIR:
 		Best-effort element type inference for array subjects when lowering
 		index loads/stores. Falls back to an Unknown elem type.
 		"""
-		# Fast path: if the subject is a known local with an Array type, reuse it.
-		if isinstance(subject, H.HVar) and subject.name in self._local_types:
-			subj_ty = self._local_types[subject.name]
-			ty_def = self._type_table.get(subj_ty)
-			if ty_def.kind is TypeKind.REF and ty_def.param_types:
-				subj_ty = ty_def.param_types[0]
-				ty_def = self._type_table.get(subj_ty)
-			if ty_def.kind is TypeKind.ARRAY and ty_def.param_types:
-				return ty_def.param_types[0]
-
+		# By binding, never by the bare name: a shadowing local has its own slot and type.
 		subj_ty = self._infer_expr_type(subject)
 		if subj_ty is None:
 			return self._unknown_type

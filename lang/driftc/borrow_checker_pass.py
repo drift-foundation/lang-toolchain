@@ -30,7 +30,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, fields, replace
 from enum import Enum, auto
-from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 from lang.driftc import stage1 as H
 from lang.driftc.stage1 import closures as C
@@ -937,6 +937,7 @@ class BorrowChecker:
 		enable_auto_borrow: bool = True,
 		semantic_world: Optional[Any] = None,
 		lambda_captures: Sequence[C.HCapture] = (),
+		outer_const_ids: Iterable[int] = (),
 	) -> "BorrowChecker":
 		"""
 		Build a BorrowChecker from a TypedFn (binding-aware).
@@ -947,6 +948,8 @@ class BorrowChecker:
 
 		`lambda_captures` is given when the function is the body of a lambda that was type-checked as a function of its
 		own: the captures of that lambda, whose roots are the `PlaceKind.CAPTURE` bindings of the body.
+		`outer_const_ids` are the block constants of the functions around it: a captured constant is still one, and no use
+		consumes it.
 		"""
 		# Preserve binding identity kind (param vs local). This matters for:
 		# - future ABI/calling convention decisions,
@@ -977,7 +980,7 @@ class BorrowChecker:
 			return PlaceBase(kind, local_id, name)
 
 		# Collect local-const binding_ids from the HIR block.
-		local_const_bids: set[int] = set()
+		local_const_bids: set[int] = set(outer_const_ids)
 		for obj in iter_hir_walk(typed_fn.body):
 			if isinstance(obj, H.HLocalConst) and obj.binding_id is not None:
 				local_const_bids.add(int(obj.binding_id))
