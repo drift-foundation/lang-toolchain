@@ -37,7 +37,7 @@ ended, every method was and is accepted.
   `clear` `get_mut`; TreeMap `insert` `remove` `clear` `get_mut` `entry_mut`; HashSet and TreeSet `insert` `remove` `clear`.
 - String has no mutating method. The containers other than Array are ordinary Drift types whose methods declare
   `self: &mut ..`; only Array has compiler-built-in methods. Their element references come from calls (`d.at(0)`, `m.get(k)`),
-  which take no loan for any kind of change: `findings/finding-call-result-reference-takes-no-loan`.
+  which take no loan for any kind of change: `work/finding-call-result-reference-takes-no-loan`.
 - In lambdas: `(| | => { xs.push(9); })()` with a live `&xs[0]` was accepted, the same body with `grow(xs)` was rejected.
 
 ## Change
@@ -94,7 +94,7 @@ Known limits:
 | Finding | Status |
 | --- | --- |
 | `finding-borrow-checker-skips-nodes`: `if` / loops in match arms, operands of casts, f-strings, asserts | closed by this change |
-| `finding-call-result-reference-takes-no-loan`: `d.at(0)`, `m.get(k)`, `f(p: &Int) -> &Int`, a struct holding a reference | open; `xs.get(0)` fixed here; the rest needs a language decision |
+| `finding-call-result-reference-takes-no-loan`: `d.at(0)`, `m.get(k)`, `f(p: &Int) -> &Int`, a struct holding a reference | promoted to `work/finding-call-result-reference-takes-no-loan`, diagnosed there, open; `xs.get(0)` fixed here |
 | `finding-move-in-try-not-seen-by-catch` | open, new |
 | `finding-array-mutator-argument-mutates-receiver`: `xs.push(grow(xs))` double free | promoted to `work/finding-array-mutator-argument-mutates-receiver` |
 | `finding-lambda-destroys-borrowed-capture`: an immediate lambda destroys what it borrows | promoted to `work/`, fixed there |

@@ -1,6 +1,6 @@
 # Finding: A reference returned by a call, or held inside a value, takes no loan
 
-LANGUAGE_BUG. Found while working on `work/finding-array-mutator-element-borrow` (its parent). Observed on 860e6b9e. Repro: `repro.drift` next to this file.
+LANGUAGE_BUG. Found while working on `work/finding-array-mutator-element-borrow` (its parent then; promoted since). Observed on 860e6b9e. Repro: `repro.drift` next to this file.
 
 - **Fixed by the parent:** `xs.get(0)` on `Array`, stored, matched directly or passed as an argument; a direct match on a call that returns
   `Optional<&mut T>`; the variable of a `for` loop when it is a reference.

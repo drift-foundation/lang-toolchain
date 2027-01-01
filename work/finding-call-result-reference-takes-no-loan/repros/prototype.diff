@@ -1,0 +1,281 @@
+diff main/lang/driftc/borrow_checker_pass.py proto/lang/driftc/borrow_checker_pass.py
+--- a/lang/driftc/borrow_checker_pass.py
++++ b/lang/driftc/borrow_checker_pass.py
+@@ -27,6 +27,8 @@
+ """
+ 
+ from __future__ import annotations
++from lang.driftc.stage1.ref_origins import PROTO_MODE, PROTO_CALLS, PROTO_AN
++from lang.driftc.core.types_core import ContainsRef
+ 
+ from dataclasses import dataclass, field, fields, replace
+ from enum import Enum, auto
+@@ -166,6 +168,13 @@
+ 		self.analysis = analysis
+ 
+ 
++PROTO_DROP = bool(__import__("os").environ.get("DRIFT_PROTO_DROP"))
++PROTO_MISS = [0]
++PROTO_TIE = bool(__import__("os").environ.get("DRIFT_PROTO_TIE"))
++if __import__("os").environ.get("DRIFT_PROTO_MISS"):
++	__import__("atexit").register(lambda: print("PROTO_MISS", PROTO_MISS, len(PROTO_CALLS), file=__import__("sys").stderr))
++
++
+ class LoanKind(Enum):
+ 	"""Kinds of borrows supported in Phase 2."""
+ 
+@@ -259,6 +268,7 @@
+ 	_capture_diagnostics: List[Diagnostic] = field(init=False, default_factory=list, repr=False)
+ 	_next_block_id: int = field(init=False, default=0, repr=False)
+ 	_synthetic_ref_binding_ids: Set[int] = field(init=False, default_factory=set, repr=False)
++	_proto_drop_ids: Set[int] = field(init=False, default_factory=set, repr=False)
+ 	_block_facts_in: Optional[Dict[int, Set[Tuple[int, int]]]] = field(init=False, default=None, repr=False)
+ 	_catch_binders_by_block: Dict[int, Tuple[str, Optional[int]]] = field(init=False, default_factory=dict, repr=False)
+ 	# The error a `catch` arm holds, also without a binder: by arm identity, by `rethrow` identity (the innermost arm around
+@@ -674,7 +684,8 @@
+ 			place = self._place_from_capture_key(cap.key)
+ 			ty = self._type_of_place(place) if place is not None else None
+ 		else:
+-			if self._is_ref_binding_id(int(cap.key.root_local)):
++			_cap_ty = self.binding_types.get(int(cap.key.root_local)) if self.binding_types is not None else None
++			if (self._is_ref_binding_id(int(cap.key.root_local)) if not PROTO_MODE or _cap_ty is None else self._is_ref_value_type(_cap_ty)):
+ 				return True
+ 			ty = self.binding_types.get(int(cap.key.root_local)) if self.binding_types is not None else None
+ 		return ty is not None and capture_holds_reference(cap.kind, ty, self.type_table)
+@@ -1032,7 +1043,94 @@
+ 		if int(binding_id) in self._synthetic_ref_binding_ids:
+ 			return True
+ 		ty = self.binding_types.get(binding_id)
+-		return ty is not None and self._is_ref_value_type(ty)
++		return ty is not None and self._holds_ref(ty)
++
++	def _holds_ref(self, ty: TypeId) -> bool:
++		if not PROTO_MODE:
++			return self._is_ref_value_type(ty)
++		return self.type_table.contains_ref(ty) is not ContainsRef.NO
++
++	def _holds_mut(self, ty: Optional[TypeId]) -> bool:
++		seen = set(); stack = [ty]
++		while stack:
++			t = stack.pop()
++			if t is None or t in seen:
++				continue
++			seen.add(t)
++			td = self.type_table.get(t)
++			if td.kind is TypeKind.REF:
++				if td.ref_mut:
++					return True
++				continue
++			if td.kind in (TypeKind.ARRAY, TypeKind.FNRESULT):
++				stack.extend(td.param_types or [])
++			inst = self.type_table.get_struct_instance(t) if td.kind is TypeKind.STRUCT else self.type_table.get_variant_instance(t) if td.kind is TypeKind.VARIANT else None
++			if inst is not None:
++				stack.extend([*inst.type_args, *(inst.field_types if td.kind is TypeKind.STRUCT else [f for arm in inst.arms for f in arm.field_types])])
++		return False
++
++	def _proto_arg_loans(self, state, arg, how, *, receiver, is_mut, tie=False) -> Set[Loan]:
++		subj = arg.subject if isinstance(arg, H.HBorrow) else arg
++		place = place_from_expr(subj, base_lookup=self.base_lookup)
++		ty = self._type_of_place(place) if place is not None else None
++		borrowed = place is not None and (isinstance(arg, H.HBorrow) or (receiver and (ty is None or self.type_table.get(ty).kind is not TypeKind.REF)))
++		if not borrowed:
++			return {replace(ln, inside=True, kind=ln.kind if is_mut else LoanKind.SHARED) for ln in self._carried_loans(state, arg)}
++		out = {replace(ln, inside=True) for ln in self._loans_through_ref(state, place, is_mut=is_mut)}
++		if tie and "A" not in how:
++			root = self._type_of_place(place)
++			if root is None or self._holds_mut(root) or PROTO_AN[0]._holds_kind(root, (TypeKind.RAW_PTR,)):
++				how = {"A"}
++		if "A" in how:
++			out.add(Loan(place=place, kind=LoanKind.MUT if is_mut else LoanKind.SHARED, origin_span=self._best_effort_expr_span(arg), inside=True))
++		return out
++
++	def _proto_call_loans(self, state, expr) -> Set[Loan]:
++		rec = PROTO_CALLS.get(id(expr))
++		info = self._call_info_for_expr(expr)
++		ret_ty = info.sig.user_ret_type if info is not None else None
++		if ret_ty is not None and not self._holds_ref(ret_ty):
++			return set()
++		if rec is None:
++			PROTO_MISS[0] += 1
++			return set()
++		_, slots, ret, _stores, callee = rec
++		is_mut = self._holds_mut(ret_ty)
++		out: Set[Loan] = set()
++		if callee is not None:
++			out |= self._carried_loans(state, callee)
++		for i, how in ret.items():
++			if i in slots:
++				out |= self._proto_arg_loans(state, slots[i], how, receiver=isinstance(expr, H.HMethodCall) and slots[i] is expr.receiver, is_mut=is_mut, tie=PROTO_TIE and (ret_ty is None or self.type_table.contains_ref(ret_ty) is ContainsRef.YES))
++		return out
++
++	def _proto_store(self, state, expr) -> None:
++		rec = PROTO_CALLS.get(id(expr))
++		if rec is None:
++			return
++		_, slots, _ret, stores, _callee = rec
++		for (t, src, how) in stores:
++			if t not in slots or src not in slots:
++				continue
++			tgt = slots[t].subject if isinstance(slots[t], H.HBorrow) else slots[t]
++			place = place_from_expr(tgt, base_lookup=self.base_lookup)
++			if place is None:
++				continue
++			arg = slots[src]
++			ty = self.expr_types.get(arg.node_id) if self.expr_types else None
++			if ty is not None and not self._holds_ref(ty):
++				continue
++			self._proto_into(state, place, self._proto_arg_loans(state, arg, {how}, receiver=False, is_mut=ty is not None and self._holds_mut(ty)))
++
++	def _proto_into(self, state, place, loans) -> None:
++		"""A reference is stored in `place`: what it borrows belongs to the variable, and to what a reference in it points at."""
++		rid = place.base.local_id
++		targets = {rid} if self._is_ref_binding_id(rid) else set()
++		targets |= {ln.place.base.local_id for ln in state.loans if ln.ref_binding_id == rid and self._is_ref_binding_id(ln.place.base.local_id)}
++		for t in targets:
++			mine = {ln for ln in loans if ln.place.base.local_id != t}
++			if mine:
++				self._bind_loans(state, int(t), mine)
+ 
+ 	def _is_ref_value_type(self, ty: TypeId) -> bool:
+ 		"""True for `&T`, `&mut T` and `Optional` of either."""
+@@ -1550,6 +1648,18 @@
+ 
+ 	def _drop_dead_ref_bound_loans(self, state: _FlowState) -> None:
+ 		"""End the loans of refs that are not used after the current statement."""
++		if PROTO_MODE and self._current_node is not None:
++			for node in iter_hir_walk(self._current_node, should_descend=lambda o: not isinstance(o, H.HBlock) and default_should_descend(o)):
++				if isinstance(node, (H.HCall, H.HMethodCall, H.HInvoke)):
++					self._proto_store(state, node)
++			if isinstance(self._current_node, H.HAssign) and _rebound_binding_id(self._current_node) is None:
++				tgt = place_from_expr(self._current_node.target, base_lookup=self.base_lookup)
++				loans = self._carried_loans(state, self._current_node.value)
++				if tgt is not None and loans:
++					self._proto_into(state, tgt, loans)
++			if PROTO_DROP:
++				gone = {ln.ref_binding_id for ln in state.loans if ln.ref_binding_id in self._proto_drop_ids and any(pl.base.local_id == ln.ref_binding_id and not pl.projections and st is PlaceState.MOVED for pl, st in state.place_states.items())}
++				state.loans = {ln for ln in state.loans if ln.ref_binding_id not in gone}
+ 		state.loans = {
+ 			ln
+ 			for ln in state.loans
+@@ -1570,6 +1680,8 @@
+ 		rid = place.base.local_id
+ 		if not self._is_ref_binding_id(rid):
+ 			return set()
++		if PROTO_MODE and not (self.binding_types and rid in self.binding_types and self._is_ref_value_type(self.binding_types[rid])):
++			return {replace(ln, kind=ln.kind if is_mut else LoanKind.SHARED, inside=True) for ln in state.loans if ln.ref_binding_id == rid}
+ 		projections = place.projections[1:] if place.projections and isinstance(place.projections[0], DerefProj) else place.projections
+ 		loans: Set[Loan] = set()
+ 		for ln in state.loans:
+@@ -1606,6 +1718,13 @@
+ 			# `*&r` reads `r`.
+ 			return self._carried_loans(state, expr.expr.subject)
+ 		place = place_from_expr(expr, base_lookup=self.base_lookup)
++		if place is not None and PROTO_MODE:
++			if not self._is_ref_binding_id(place.base.local_id):
++				return set()
++			value_ty = self._type_of_place(place)
++			if value_ty is not None and not self._holds_ref(value_ty) and place.projections:
++				return set()
++			return {replace(ln, inside=ln.inside or bool(place.projections)) for ln in state.loans if ln.ref_binding_id == place.base.local_id}
+ 		if place is not None:
+ 			# Reading a reference: `r`, or `*rr` with `rr: & &T`.
+ 			if not self._is_ref_binding_id(place.base.local_id) or any(not isinstance(p, DerefProj) for p in place.projections):
+@@ -1634,6 +1753,8 @@
+ 			iterator = expr.args[0].subject if isinstance(expr.args[0], H.HBorrow) else expr.args[0]
+ 			place = place_from_expr(iterator, base_lookup=self.base_lookup)
+ 			return {replace(ln, by_iterator=False) for ln in state.loans if place is not None and ln.ref_binding_id == place.base.local_id}
++		if PROTO_MODE and isinstance(expr, (H.HCall, H.HMethodCall, H.HInvoke)) and not (isinstance(expr, H.HMethodCall) and expr.borrows_receiver):
++			return self._proto_call_loans(state, expr)
+ 		source: Optional[H.HExpr] = None
+ 		is_mut = False
+ 		if isinstance(expr, H.HMethodCall) and expr.borrows_receiver:
+@@ -1791,6 +1912,11 @@
+ 			# A binding without any use stays borrowed to the end of its lexical scope; `_`-prefixed names are treated as
+ 			# intentionally discarded and do not keep a borrow alive past the statement.
+ 			name = self.binding_names.get(rid) if self.binding_names is not None else None
++			if PROTO_DROP and self.binding_types is not None and self.binding_types.get(rid) is not None and PROTO_AN[0] is not None and PROTO_AN[0].destructor_reads(self.binding_types[rid]) and self.type_table.contains_ref(self.binding_types[rid]) is ContainsRef.YES:
++				# Destroyed at the end of its scope, by code that reads what it borrows.
++				self._proto_drop_ids.add(rid)
++				self._unused_ref_scopes[rid] = frozenset(min((s for s in scopes if def_block in s), key=len))
++				continue
+ 			if rid not in used and not (isinstance(name, str) and name.startswith("_")):
+ 				self._unused_ref_scopes[rid] = frozenset(min((s for s in scopes if def_block in s), key=len))
+ 
+diff main/lang/driftc/stage1/ref_origins.py proto/lang/driftc/stage1/ref_origins.py
+--- a/lang/driftc/stage1/ref_origins.py
++++ b/lang/driftc/stage1/ref_origins.py
+@@ -355,6 +355,11 @@
+ 
+ _EMPTY_SUMMARY = OriginSummary()
+ 
++# PROTOTYPE: per call expression (by identity), what its result and its arguments receive: (expr, slots, ret, stores).
++PROTO_CALLS: dict = {}
++PROTO_AN: list = [None]
++PROTO_MODE = __import__("os").environ.get("DRIFT_PROTO", "")
++
+ 
+ def _summary(ret: Iterable[Atom] = (), stores: Iterable[tuple[Atom, Atom]] = ()) -> OriginSummary:
+ 	return OriginSummary(ret=frozenset(ret), stores=frozenset(stores))
+@@ -2436,6 +2441,7 @@
+ 			if invoked is not None:
+ 				return self._call_result(expr, invoked, span)
+ 		if callee_expr is not None:
++			self._proto_record(expr, slots, arg_types, self._conservative_summary(arg_types, force_mut, never_mut), callee_expr)
+ 			# The callee is a value. A lambda or a named function is applied; a callable that came in through a parameter
+ 			# is left to the caller, who may know it; of anything else only the parameter types are known. The result may
+ 			# also hold what the callee value holds. A lambda body may not return a reference to its own captured storage,
+@@ -2459,13 +2465,46 @@
+ 			return self._call_result(expr, result, span)
+ 		if indirect:
+ 			# A method behind an interface whose implementations cannot all be looked into.
++			self._proto_record(expr, slots, arg_types, self._conservative_summary(arg_types, force_mut, never_mut), None)
+ 			result = self._apply_summary(self._conservative_summary(arg_types, force_mut, never_mut), args, span)
+ 			return self._call_result(expr, result, span)
+ 		if summary is None:
+ 			summary = self._conservative_summary(arg_types, force_mut, never_mut)
++		self._proto_record(expr, slots, arg_types, summary, None)
+ 		self._apply_retaining(callee_id if callee_id is not None else symbol, summary, args, span)
+ 		return self._call_result(expr, self._apply_summary(summary, args, span, cond=self._type_args_hold(expr, callee_id, info)), span)
+ 
++	def _proto_record(self, expr, slots, arg_types, summary, callee_expr) -> None:
++		if not PROTO_MODE or not self.report:
++			return
++		ret: dict = {}
++		stores: set = set()
++		def holds(i):
++			return arg_types[i] is None or self.an.type_table.contains_ref(arg_types[i]) is not ContainsRef.NO
++		if PROTO_MODE == "summary":
++			for a in summary.ret:
++				if a[0] in ("A", "VA"):
++					ret.setdefault(a[1], set()).add("A")
++				elif a[0] == "B":
++					ret.setdefault(a[1], set()).add("B")
++				elif a[0] == "HA" and __import__("os").environ.get("DRIFT_PROTO_TIE"):
++					ret.setdefault(a[1], set()).add("B")
++				elif a[0] == "KR":
++					ret.setdefault(a[1], set()).add("A")
++					for (t, src) in summary.stores:
++						if t[0] in ("K", "KM") and t[1] // 256 == a[1] and src[0] in ("A", "B"):
++							ret.setdefault(src[1], set()).add(src[0])
++		else:
++			holders = [i for i in slots if holds(i)]
++			if PROTO_MODE == "elision" and isinstance(expr, H.HMethodCall) and 0 in holders and arg_types[0] is not None and self.tt.get(arg_types[0]).kind is TypeKind.REF:
++				holders = [0]
++			for i in holders:
++				ret[i] = {"A", "B"}
++		for (t, src) in summary.stores:
++			if t[0] in ("A", "B") and src[0] in ("A", "B"):
++				stores.add((t[1], src[1], src[0]))
++		PROTO_CALLS[id(expr)] = (expr, dict(slots), ret, stores, callee_expr)
++
+ 	def _dispatch_summary(self, targets: list[FunctionId], span: Span | None) -> OriginSummary:
+ 		"""A call of an interface method reaches one of these implementations: it may do what any of them does."""
+ 		self.callees.update(targets)
+@@ -3068,6 +3107,7 @@
+ 	those that had to be type-checked here (`package_functions_to_check_again`), None for one that could not be.
+ 	`summaries_out` receives the summaries of the functions analysed here, in the form a package carries them."""
+ 	analysis = RefOriginAnalysis(type_table=type_table, signatures_by_id=signatures_by_id, function_keys_by_fn_id=function_keys_by_fn_id, lenient=lenient, external_summaries=external_summaries, package_functions=package_functions, checked_again=checked_again)
++	PROTO_AN[0] = analysis
+ 	diagnostics = analysis.analyze_program(typed_fns)
+ 	if summaries_out is not None:
+ 		summaries_out.update(analysis.export_summaries())

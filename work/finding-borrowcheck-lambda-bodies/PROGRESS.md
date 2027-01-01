@@ -70,7 +70,7 @@ Two rows of the diagnosis no longer hold on this base, because 00O (`4f430c24`) 
   (`_ref_binding_ids_in_expr`). Item 5 of the proposed patch was not needed and is not in this change.
 - Control C (`captured_ref_only_use`) now **compiles** on the base and returns 1 (freed memory). The diagnosis warned
   about exactly this. It is the enclosing function's rule for a callback that holds a copy of a reference, already
-  recorded as open in `work/finding-array-mutator-element-borrow/findings/finding-call-result-reference-takes-no-loan`
+  recorded as open in `work/finding-call-result-reference-takes-no-loan`
   ("a callback that captured one"). Not changed here; the planned control test "stays rejected" was dropped.
 
 ### Change
