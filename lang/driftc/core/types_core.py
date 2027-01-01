@@ -578,18 +578,6 @@ class TypeTable:
 		"""Return (type_params, target_type_expr, loc) for a module-scoped alias."""
 		return self.type_aliases.get((module_id, name))
 
-	def find_unique_type_alias_by_name(self, *, name: str) -> tuple[str | None, list[str], object, object | None] | None:
-		"""Return a unique type alias match by name across modules, or None if ambiguous/missing."""
-		found: tuple[str | None, list[str], object, object | None] | None = None
-		for (mod, alias_name), payload in self.type_aliases.items():
-			if alias_name != name:
-				continue
-			if found is not None and found[0] != mod:
-				return None
-			type_params, target, loc = payload
-			found = (mod, list(type_params), target, loc)
-		return found
-
 	def _package_for_module(self, module_id: str | None) -> str | None:
 		if module_id is None:
 			return None
@@ -1927,6 +1915,10 @@ class TypeTable:
 			return self.ensure_uint()
 		if name in ("Uint64", "u64"):
 			return self.ensure_uint64()
+		if name == "Int32":
+			return self.ensure_int32()
+		if name == "Uint32":
+			return self.ensure_uint32()
 		if name == "Byte":
 			return self.ensure_byte()
 		if name == "Bool":
@@ -2005,20 +1997,6 @@ class TypeTable:
 		# Expand aliases here so instantiations do not degrade to Unknown.
 		origin_mod = expr.module_id or module_id
 		alias_def = self.lookup_type_alias(module_id=origin_mod, name=name)
-		if alias_def is None and expr.module_id is None and origin_mod is not None and not (
-			self.get_struct_base(module_id=origin_mod, name=str(name))
-			or self.get_variant_base(module_id=origin_mod, name=str(name))
-			or self.get_interface_base(module_id=origin_mod, name=str(name))
-		):
-			# Bare-name precedence: a module-local nominal outranks a UNIQUE
-			# cross-module re-export alias (a user-declared `Box` must not be
-			# hijacked by `std.core`'s re-exported `core.Box`).  Consult the
-			# unique-alias fallback ONLY when the name was unqualified AND
-			# origin_mod declares neither an exact alias nor an exact nominal.
-			unique_alias = self.find_unique_type_alias_by_name(name=name)
-			if unique_alias is not None:
-				origin_mod, alias_params_u, alias_target_u, alias_loc_u = unique_alias
-				alias_def = (alias_params_u, alias_target_u, alias_loc_u)
 		if alias_def is not None:
 			alias_params, alias_target, _loc = alias_def
 			if len(expr.args) != len(alias_params):
@@ -2041,22 +2019,16 @@ class TypeTable:
 		#
 		# The `module_id` on `GenericTypeExpr` is a resolved canonical origin module
 		# for imported/qualified names. If absent, the name is unqualified and is
-		# resolved in the declaring module scope (`module_id` argument).
+		# resolved in the declaring module scope (`module_id` argument), and only
+		# there: an import binds a module, not its types (spec 7.1).  `Optional`
+		# is the one nominal of the type prelude (spec 3.4).
 		# MVP supports structs, variants, and interfaces as nominal names.
 		base_id = (
 			self.get_nominal(kind=TypeKind.STRUCT, module_id=origin_mod, name=name)
 			or self.get_nominal(kind=TypeKind.VARIANT, module_id=origin_mod, name=name)
 			or self.get_nominal(kind=TypeKind.INTERFACE, module_id=origin_mod, name=name)
-			or self.ensure_named(name, module_id=origin_mod)
+			or (self.ensure_optional_base() if name == "Optional" and expr.module_id is None else self.ensure_named(name, module_id=origin_mod))
 		)
-		if self.get(base_id).kind is TypeKind.FORWARD_NOMINAL and expr.module_id is None:
-			unique = (
-				self.find_unique_nominal_by_name(kind=TypeKind.STRUCT, name=name)
-				or self.find_unique_nominal_by_name(kind=TypeKind.VARIANT, name=name)
-				or self.find_unique_nominal_by_name(kind=TypeKind.INTERFACE, name=name)
-			)
-			if unique is not None:
-				base_id = unique
 		if expr.args:
 			arg_ids = [self._eval_generic_type_expr(a, type_args, module_id=module_id) for a in expr.args]
 			if base_id in self.variant_schemas:

@@ -34,23 +34,7 @@ from lang.driftc.stage1.node_ids import default_should_descend, iter_hir_walk
 from lang.driftc.stage1.place_expr import place_expr_from_lvalue_expr
 from lang.driftc.core.span import Span
 from lang.driftc.call_contract import CtorFieldSpec, ctor_call_issues, call_kwargs_issues, ARRAY_METHOD_ARITY_TABLE, ARRAY_MUTATING_METHODS
-from lang.driftc.core.type_resolve_common import resolve_opaque_type
-
-FIXED_WIDTH_TYPE_NAMES = {
-	"Int8",
-	"Int16",
-	# Int32 deliberately excluded: available in user code for C FFI interop.
-	"Int64",
-	"Uint8",
-	"Uint16",
-	# Uint32 deliberately excluded: available in user code for C FFI interop.
-	# Uint64/u64 deliberately excluded: available in user code for portable
-	# 64-bit unsigned arithmetic (crypto, hashing, bit manipulation).
-	"F32",
-	"F64",
-	"Float32",
-	"Float64",
-}
+from lang.driftc.core.type_resolve_common import FIXED_WIDTH_TYPE_NAMES, resolve_opaque_type
 
 
 def _type_user_arg(type_expr, arg, expected_type: TypeId | None = None) -> TypeId:
@@ -1574,24 +1558,7 @@ def resolve_variant_ctor(
 				return ctx.unknown_ty
 			return ctx.type_table.new_array(elem)
 		origin_mod = expr.module_id or schema.module_id
-		_name_qualified = getattr(expr, "module_id", None) is not None
 		alias_def = ctx.type_table.lookup_type_alias(module_id=origin_mod, name=name)
-		if alias_def is None and not _name_qualified and origin_mod is not None and not (
-			ctx.type_table.get_struct_base(module_id=origin_mod, name=str(name))
-			or ctx.type_table.get_variant_base(module_id=origin_mod, name=str(name))
-			or ctx.type_table.get_interface_base(module_id=origin_mod, name=str(name))
-		):
-			# Bare-name precedence: a module-local nominal of this name outranks a
-			# UNIQUE cross-module re-export alias (e.g. a user `struct Box` must not
-			# be hijacked by `std.core`'s re-exported `core.Box`).  The unique-alias
-			# fallback fires ONLY when the name was unqualified AND origin_mod
-			# declares neither an exact alias nor an exact struct/variant/interface
-			# nominal of this name.  Explicitly-qualified names already resolved
-			# through their qualifier's `lookup_type_alias` above.
-			unique_alias = ctx.type_table.find_unique_type_alias_by_name(name=name)
-			if unique_alias is not None:
-				origin_mod, alias_params_u, alias_target_u, alias_loc_u = unique_alias
-				alias_def = (alias_params_u, alias_target_u, alias_loc_u)
 		if alias_def is not None:
 			alias_params, alias_target, _loc = alias_def
 			if len(expr.args) != len(alias_params):
@@ -1609,15 +1576,8 @@ def resolve_variant_ctor(
 		base_id = (
 			ctx.type_table.get_nominal(kind=TypeKind.STRUCT, module_id=origin_mod, name=name)
 			or ctx.type_table.get_nominal(kind=TypeKind.VARIANT, module_id=origin_mod, name=name)
-			or ctx.type_table.ensure_named(name, module_id=origin_mod)
+			or (ctx.type_table.ensure_optional_base() if name == "Optional" and expr.module_id is None else ctx.type_table.ensure_named(name, module_id=origin_mod))
 		)
-		if ctx.type_table.get(base_id).kind is TypeKind.FORWARD_NOMINAL:
-			unique = (
-				ctx.type_table.find_unique_nominal_by_name(kind=TypeKind.STRUCT, name=name)
-				or ctx.type_table.find_unique_nominal_by_name(kind=TypeKind.VARIANT, name=name)
-			)
-			if unique is not None:
-				base_id = unique
 		if expr.args:
 			if base_id in ctx.type_table.struct_bases:
 				base_schema = ctx.type_table.struct_bases.get(base_id)

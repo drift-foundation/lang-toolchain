@@ -12,6 +12,25 @@ from lang.driftc.core.types_core import TypeId, TypeKind, TypeParamId, TypeTable
 
 _CORE_VARIANT_ALLOWLIST: set[str] = {"Optional"}
 
+# Reserved in v1 (spec 3.1): the checker rejects them outside ABI modules with a diagnostic of their own.
+FIXED_WIDTH_TYPE_NAMES = {
+	"Int8",
+	"Int16",
+	# Int32 deliberately excluded: available in user code for C FFI interop
+	# (C `int` is 32-bit on all major platforms).
+	"Int64",
+	"Uint8",
+	"Uint16",
+	# Uint32 deliberately excluded: available in user code for C FFI interop
+	# (C `unsigned int` is 32-bit on all major platforms).
+	# Uint64/u64 deliberately excluded: available in user code for portable
+	# 64-bit unsigned arithmetic (crypto, hashing, bit manipulation).
+	"F32",
+	"F64",
+	"Float32",
+	"Float64",
+}
+
 
 def _raw_can_throw(raw: object) -> bool:
 	if hasattr(raw, "can_throw") and callable(getattr(raw, "can_throw")):

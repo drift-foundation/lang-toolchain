@@ -2766,3 +2766,59 @@ Pinned by `lang/tests/driver/test_receiver_placeholder_borrowed_result.py` and, 
 valgrind, `lang/tests/memcheck/test_receiver_placeholder_borrowed_result.py`.
 
 **Migration.**  None.
+
+### An unqualified type name that nothing declares is an error
+
+**LANGUAGE_BUG.**  A type name that no declaration explains was taken as a type of the module
+and never reported.  `fn mk(h: &Nope)` compiled and the program ran; `Optional<Nope>` in a used
+place ended in an internal error ("LLVM codegen v1: unsupported param type id").  An unqualified
+name in a variant arm or in a field of a generic struct took a type of that name from any other
+module:
+
+```drift
+import a as a;
+variant V { One(p: P) }   // `P` is declared in `a` only
+```
+
+An unqualified name is a type of its module, a type parameter, or a name of the type prelude
+(spec §3.4, §7.1: an import binds a module, not its types).  Any other is an error now, at the
+name: "unknown type 'P'", with the note "write 'a.P'" where an imported module exports it.  This
+holds for every place where a program writes a type: signatures, `throws` lists, fields, variant
+arms, aliases, constants, `implement` headers, type arguments (also in `assert`, in `Base<T>`
+after an interface and on a function used as a value), casts, annotations, and before `::`.
+
+Two kinds of valid programs that were rejected compile now:
+
+- `Int32` and `Uint32` in a variant arm or in a field of a generic struct ("have Int32, expected
+  Int32"), also in a package;
+- `throws a.E` when a second module of the program also has an error `E` ("throws clause type 'E'
+  is not a `pub error`").
+
+This replaces what "An interface method signature names types through the import aliases of its
+module" above says of undeclared names: `P` for `l.P` in an interface method is reported in the
+interface, as "unknown type 'P'", and no longer at the implementation.
+
+**Migration.**
+
+| Rejected | Write |
+|---|---|
+| `P` for a type of an imported module, also in a variant arm, a generic struct or a `throws` list | `a.P` |
+| `Ptr<T>` outside `std.mem` | `mem.Ptr<T>`, with `import std.mem as mem` |
+| `Self` outside a trait, an interface and an `implement` block | the type |
+| `implement Box<T>` with an undeclared `T` | `implement<T> Box<T>` |
+| a trait as a type (`&Tr`, `Optional<Tr>`) | an interface, or a type parameter with `require` |
+
+The package format is unchanged, and no runtime boundary changed.
+
+**Not covered.**
+- `implement Debug for Box<T>` without `implement<T>` (spec §5.4.1) still does not make `T` a type
+  parameter.  `T` is not reported where the target type is written, in the header or in a method, so a
+  misspelled type there is not either.  The implementation applies to no `Box`, and a method that
+  takes `Box<T>` by value or uses a field of type `T` still ends in the internal error above.  Write
+  `implement<T> Debug for Box<T>`.  Any other use of such a `T`, and every undeclared name in an
+  `implement` block without a trait, is an error.
+- A reserved fixed-width type (`Int8`, `F32`, ...) is still reported only in function bodies and in
+  interface methods, not in other signatures and fields.
+
+Tests: `lang/tests/driver/test_unknown_type_name.py` (compiled and run, also with the types from a
+package; also every rejected place).

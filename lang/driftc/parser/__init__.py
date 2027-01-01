@@ -48,7 +48,7 @@ from lang.driftc.core.types_core import (
 	VariantArmSchema,
 	VariantFieldSchema,
 )
-from lang.driftc.core.type_resolve_common import resolve_opaque_type
+from lang.driftc.core.type_resolve_common import FIXED_WIDTH_TYPE_NAMES, resolve_opaque_type
 from lang.driftc.core.generic_type_expr import GenericTypeExpr
 from lang.driftc.impl_index import ImplMeta, ImplMethodMeta
 from lang.driftc.module_lowered import ModuleLowered
@@ -344,6 +344,9 @@ _UNSCOPED_TYPE_NAMES = frozenset({
 	"Int", "Uint", "Byte", "Bool", "Float", "String", "Void", "Error", "Array", "Optional", "FnResult", "&", "&mut", "fn", "Self",
 	"Int32", "Uint32", "Uint64", "u64", "Ptr", "RawPtr",
 })
+# Of these, the ones a program can write without a declaration. `Ptr` is `std.mem.Ptr`, `Self` needs a trait, an
+# interface or an `implement` block around it, and `u64` is only a literal suffix.
+_UNQUALIFIED_TYPE_NAMES = _UNSCOPED_TYPE_NAMES - {"Self", "Ptr", "u64"}
 
 
 def _interface_type_expr(typ: parser_ast.TypeExpr, *, module_id: str, type_params: list[str]) -> GenericTypeExpr:
@@ -351,9 +354,7 @@ def _interface_type_expr(typ: parser_ast.TypeExpr, *, module_id: str, type_param
 	The schema form of a type in an interface declaration: a parent, or a type in a method signature.
 
 	An unqualified name is a type of the interface's module (spec 7.1: an import
-	binds a module, not its types), and the schema says so. Without a module,
-	`TypeTable._eval_generic_type_expr` takes a type of that name from any other
-	module that has one.
+	binds a module, not its types), and the schema says so.
 	"""
 	def _pin(expr: GenericTypeExpr) -> GenericTypeExpr:
 		if expr.param_index is not None:
@@ -3846,13 +3847,65 @@ def parse_drift_workspace_to_hir(
 			return set()
 		return set()
 
+	# What an unqualified type name can mean where the walk below stands: a type of the module, a type parameter of
+	# the declaration around it, or `Self` (among the type parameters below). An import binds a module, not its types
+	# (spec 7.1), so apart from the prelude nothing else is in scope. The loop that walks the declarations keeps these
+	# sets current.
+	module_type_names: frozenset[str] = frozenset()
+	module_trait_names: frozenset[str] = frozenset()
+	type_params_in_scope: frozenset[str] = frozenset()
+	# The `implement` header around the walk if it has no parameter list, and the bare names among its type arguments.
+	unlisted_header: parser_ast.ImplementDef | None = None
+	unlisted_header_names: frozenset[str] = frozenset()
+
+	def _type_params_of(*decls: object) -> frozenset[str]:
+		return frozenset(name for decl in decls for name in getattr(decl, "type_params", []) or [])
+
+	def _is_bare_name(te: parser_ast.TypeExpr) -> bool:
+		return not te.args and te.module_alias is None and te.module_id is None
+
+	def _is_unlisted_header_param(file_aliases: dict[str, str], outer: parser_ast.TypeExpr, arg: parser_ast.TypeExpr) -> bool:
+		"""
+		Whether `arg` of `outer` is the `T` that spec 5.4.1 writes in `implement Debug for Box<T>`, without `implement<T>`.
+
+		Only that form is spared: a trait implementation, and there only the target type itself, in the header or
+		repeated in a method. The name is still no type parameter for later stages, so any other use of it is reported,
+		and so is a name that is a trait of the module or a type of an imported one.
+		"""
+		if unlisted_header is None or unlisted_header.trait is None or not _is_bare_name(arg) or arg.name not in unlisted_header_names:
+			return False
+		if arg.name in module_trait_names or any(arg.name in _exported_types_for_module(mod) for mod in file_aliases.values()):
+			return False
+		return outer is unlisted_header.target or _type_expr_key(outer) == _type_expr_key(unlisted_header.target)
+
+	def _report_undeclared_type_name(path: Path, file_aliases: dict[str, str], te: parser_ast.TypeExpr, *, allow_traits: bool) -> None:
+		if te.name in type_params_in_scope or te.name in module_type_names or te.name in _UNQUALIFIED_TYPE_NAMES:
+			return
+		# The type checker reports the reserved names, with a code of their own.
+		if te.name in FIXED_WIDTH_TYPE_NAMES or (allow_traits and te.name in module_trait_names):
+			return
+		notes = [f"'{te.name}' is a trait, not a type"] if te.name in module_trait_names else []
+		notes += [f"an import binds a module, not its types; write '{alias}.{te.name}'" for alias, mod in sorted(file_aliases.items()) if te.name in _exported_types_for_module(mod) or (allow_traits and te.name in _exported_traits_for_module(mod))]
+		if not notes and te.name in unlisted_header_names:
+			notes = [f"to make '{te.name}' a type parameter, write 'implement<{te.name}>'"]
+		diagnostics.append(
+			_p_diag(
+				message=f"unknown type '{te.name}'",
+				severity="error",
+				span=_span_in_file(path, getattr(te, "loc", None)),
+				notes=notes,
+			)
+		)
+
 	def _resolve_type_expr_in_file(
 		path: Path,
 		file_aliases: dict[str, str],
 		te: parser_ast.TypeExpr | None,
 		*,
 		allow_traits: bool = False,
+		names_trait: bool = False,
 	) -> None:
+		"""`names_trait`: `te` itself is a trait reference; an unqualified one is resolved, and reported, with the trait worlds."""
 		if te is None:
 			return
 		# Slice 7a (0.31.62, 2026-05-05) → Slice 7c-3 (0.31.65,
@@ -4009,8 +4062,16 @@ def parse_drift_workspace_to_hir(
 							notes=notes,
 						)
 					)
+		elif getattr(te, "module_id", None) is None and not names_trait:
+			_report_undeclared_type_name(path, file_aliases, te, allow_traits=allow_traits)
 		for a in getattr(te, "args", []) or []:
-			_resolve_type_expr_in_file(path, file_aliases, a, allow_traits=allow_traits)
+			# Only the head can be a trait.
+			if not _is_unlisted_header_param(file_aliases, te, a):
+				_resolve_type_expr_in_file(path, file_aliases, a)
+
+	def _resolve_throws_types(path: Path, file_aliases: dict[str, str], decl: parser_ast.FunctionDef | parser_ast.TraitMethodSig | parser_ast.InterfaceMethodSig) -> None:
+		for te in decl.declared_throws_types:
+			_resolve_type_expr_in_file(path, file_aliases, te)
 
 	def _resolve_types_in_block(path: Path, file_aliases: dict[str, str], blk: parser_ast.Block) -> None:
 		for st in getattr(blk, "statements", []) or []:
@@ -4043,6 +4104,17 @@ def parse_drift_workspace_to_hir(
 					for t in getattr(expr, "type_args", []) or []:
 						_resolve_type_expr_in_file(path, file_aliases, t, allow_traits=False)
 					return
+				if isinstance(expr, parser_ast.TypeApp):
+					_resolve_types_in_expr(expr.func)
+					for t in expr.type_args:
+						_resolve_type_expr_in_file(path, file_aliases, t)
+					return
+				if isinstance(expr, parser_ast.MacroCall):
+					for a in expr.args:
+						_resolve_types_in_expr(a)
+					for kw in expr.kwargs:
+						_resolve_types_in_expr(kw.value)
+					return
 				if isinstance(expr, parser_ast.Attr):
 					_resolve_types_in_expr(expr.value)
 					return
@@ -4057,7 +4129,7 @@ def parse_drift_workspace_to_hir(
 					_resolve_types_in_expr(expr.left)
 					_resolve_types_in_expr(expr.right)
 					return
-				if isinstance(expr, parser_ast.Move):
+				if isinstance(expr, (parser_ast.Move, parser_ast.Copy, parser_ast.Share)):
 					_resolve_types_in_expr(expr.value)
 					return
 				if isinstance(expr, parser_ast.Ternary):
@@ -4068,6 +4140,11 @@ def parse_drift_workspace_to_hir(
 				if isinstance(expr, parser_ast.ArrayLiteral):
 					for e in getattr(expr, "elements", []) or []:
 						_resolve_types_in_expr(e)
+					return
+				if isinstance(expr, parser_ast.MapLiteral):
+					for entry in expr.entries:
+						_resolve_types_in_expr(entry.key)
+						_resolve_types_in_expr(entry.value)
 					return
 				if isinstance(expr, parser_ast.TryCatchExpr):
 					_resolve_types_in_expr(expr.attempt)
@@ -4159,6 +4236,13 @@ def parse_drift_workspace_to_hir(
 				_resolve_type_expr_in_file(path, file_aliases, st.type_expr)
 			if isinstance(st, parser_ast.LetStmt):
 				_resolve_types_in_expr(st.value)
+			if isinstance(st, parser_ast.LocalConstStmt):
+				_resolve_type_expr_in_file(path, file_aliases, st.type_expr)
+				_resolve_types_in_expr(st.value)
+			if isinstance(st, parser_ast.AssertStmt):
+				_resolve_types_in_expr(st.cond)
+				if st.msg is not None:
+					_resolve_types_in_expr(st.msg)
 			if isinstance(st, parser_ast.AssignStmt):
 				_resolve_types_in_expr(st.target)
 				_resolve_types_in_expr(st.value)
@@ -4226,7 +4310,7 @@ def parse_drift_workspace_to_hir(
 		if expr is None:
 			return
 		if isinstance(expr, parser_ast.TraitIs):
-			_resolve_type_expr_in_file(path, file_aliases, expr.trait, allow_traits=True)
+			_resolve_type_expr_in_file(path, file_aliases, expr.trait, allow_traits=True, names_trait=True)
 			return
 		if isinstance(expr, parser_ast.TraitAnd):
 			_resolve_trait_expr_in_file(path, file_aliases, expr.left)
@@ -4243,33 +4327,50 @@ def parse_drift_workspace_to_hir(
 	for mid, files in by_module.items():
 		for path, prog in files:
 			file_aliases = module_aliases_by_module.get(mid, {})
+			module_type_names = frozenset(d.name for decls in (prog.structs, prog.variants, prog.exceptions, prog.interfaces, prog.type_aliases) for d in decls) | ({"Ptr"} if mid == "std.mem" else set())
+			module_trait_names = frozenset(t.name for t in prog.traits)
 			# Top-level declarations.
+			type_params_in_scope = frozenset()
+			for c in getattr(prog, "consts", []) or []:
+				_resolve_type_expr_in_file(path, file_aliases, c.type_expr)
 			for fn in getattr(prog, "functions", []) or []:
+				type_params_in_scope = _type_params_of(fn)
 				for p in getattr(fn, "params", []) or []:
 					_resolve_type_expr_in_file(path, file_aliases, p.type_expr)
 				_resolve_type_expr_in_file(path, file_aliases, getattr(fn, "return_type", None))
+				_resolve_throws_types(path, file_aliases, fn)
 				_resolve_trait_expr_in_file(path, file_aliases, getattr(fn, "require", None).expr if getattr(fn, "require", None) is not None else None)
 				_resolve_types_in_block(path, file_aliases, fn.body)
 			for tr in getattr(prog, "traits", []) or []:
+				type_params_in_scope = _type_params_of(tr) | {"Self"}
 				_resolve_trait_expr_in_file(path, file_aliases, getattr(tr, "require", None).expr if getattr(tr, "require", None) is not None else None)
 				# Method signatures as well: the impl-conformance check, trait calls and
 				# the package encoder read them in modules that have other aliases.
 				for msig in getattr(tr, "methods", []) or []:
+					type_params_in_scope = _type_params_of(tr, msig) | {"Self"}
 					for p in getattr(msig, "params", []) or []:
 						_resolve_type_expr_in_file(path, file_aliases, p.type_expr)
 					_resolve_type_expr_in_file(path, file_aliases, getattr(msig, "return_type", None))
+					_resolve_throws_types(path, file_aliases, msig)
 			for iface in getattr(prog, "interfaces", []) or []:
+				type_params_in_scope = _type_params_of(iface)
 				# The schema of the interface keeps only the resolved module of a type, so an
 				# alias left here is lost (`_generic_type_expr_from_parser`).
 				for parent in getattr(iface, "parents", []) or []:
 					_resolve_type_expr_in_file(path, file_aliases, parent)
 				for msig in getattr(iface, "methods", []) or []:
+					type_params_in_scope = _type_params_of(iface, msig) | {"Self"}
 					for p in getattr(msig, "params", []) or []:
 						_resolve_type_expr_in_file(path, file_aliases, p.type_expr)
 					_resolve_type_expr_in_file(path, file_aliases, getattr(msig, "return_type", None))
+					_resolve_throws_types(path, file_aliases, msig)
 			for impl in getattr(prog, "implements", []) or []:
+				type_params_in_scope = _type_params_of(impl) | {"Self"}
+				if not impl.type_params:
+					unlisted_header = impl
+					unlisted_header_names = frozenset(a.name for a in impl.target.args if _is_bare_name(a))
 				_resolve_type_expr_in_file(path, file_aliases, impl.target)
-				_resolve_type_expr_in_file(path, file_aliases, getattr(impl, "trait", None), allow_traits=True)
+				_resolve_type_expr_in_file(path, file_aliases, getattr(impl, "trait", None), allow_traits=True, names_trait=True)
 				_resolve_trait_expr_in_file(path, file_aliases, getattr(impl, "require", None).expr if getattr(impl, "require", None) is not None else None)
 				# Slice 7a (0.31.62, 2026-05-05): reject legacy Diagnostic.to_diag /
 				# Debuggable.to_debug method shapes at the workspace pre-scan so the
@@ -4317,21 +4418,31 @@ def parse_drift_workspace_to_hir(
 									code="E_TO_DEBUG_DEPRECATED",
 								))
 				for mfn in getattr(impl, "methods", []) or []:
+					type_params_in_scope = _type_params_of(impl, mfn) | {"Self"}
 					for p in getattr(mfn, "params", []) or []:
 						_resolve_type_expr_in_file(path, file_aliases, p.type_expr)
 					_resolve_type_expr_in_file(path, file_aliases, getattr(mfn, "return_type", None))
+					_resolve_throws_types(path, file_aliases, mfn)
 					_resolve_trait_expr_in_file(path, file_aliases, getattr(mfn, "require", None).expr if getattr(mfn, "require", None) is not None else None)
 					_resolve_types_in_block(path, file_aliases, mfn.body)
+				unlisted_header, unlisted_header_names = None, frozenset()
 			for s in getattr(prog, "structs", []) or []:
+				# The struct face of an error shares the types of the error, walked below.
+				if s.is_synthesized_for_error:
+					continue
+				type_params_in_scope = _type_params_of(s)
 				_resolve_trait_expr_in_file(path, file_aliases, getattr(s, "require", None).expr if getattr(s, "require", None) is not None else None)
 				for f in getattr(s, "fields", []) or []:
 					_resolve_type_expr_in_file(path, file_aliases, f.type_expr)
 			for a in getattr(prog, "type_aliases", []) or []:
+				type_params_in_scope = _type_params_of(a)
 				_resolve_type_expr_in_file(path, file_aliases, getattr(a, "target", None))
+			type_params_in_scope = frozenset()
 			for e in getattr(prog, "exceptions", []) or []:
 				for a in getattr(e, "args", []) or []:
 					_resolve_type_expr_in_file(path, file_aliases, a.type_expr)
 			for v in getattr(prog, "variants", []) or []:
+				type_params_in_scope = _type_params_of(v)
 				for arm in getattr(v, "arms", []) or []:
 					for f in getattr(arm, "fields", []) or []:
 						_resolve_type_expr_in_file(path, file_aliases, f.type_expr)

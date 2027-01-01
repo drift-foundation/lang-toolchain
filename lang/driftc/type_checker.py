@@ -58,23 +58,7 @@ from lang.driftc.instantiation.key import build_instantiation_key, instantiation
 
 # Typecheck diagnostics should always carry phase.
 
-FIXED_WIDTH_TYPE_NAMES = {
-	"Int8",
-	"Int16",
-	# Int32 deliberately excluded: available in user code for C FFI interop
-	# (C `int` is 32-bit on all major platforms).
-	"Int64",
-	"Uint8",
-	"Uint16",
-	# Uint32 deliberately excluded: available in user code for C FFI interop
-	# (C `unsigned int` is 32-bit on all major platforms).
-	# Uint64/u64 deliberately excluded: available in user code for portable
-	# 64-bit unsigned arithmetic (crypto, hashing, bit manipulation).
-	"F32",
-	"F64",
-	"Float32",
-	"Float64",
-}
+
 def _ultimate_base_is_rvalue_call(rcv) -> bool:
 	"""Return True when `rcv` is `HCall`/`HMethodCall`/`HInvoke`, or a chain
 	of `HField`/`HIndex` projections (with an optional explicit deref
@@ -185,7 +169,7 @@ from lang.driftc.core.function_id import (
 	function_symbol,
 )
 from lang.driftc.core.function_key import FunctionKey
-from lang.driftc.core.type_resolve_common import resolve_opaque_type
+from lang.driftc.core.type_resolve_common import FIXED_WIDTH_TYPE_NAMES, resolve_opaque_type
 from lang.driftc.core.type_subst import Subst, apply_subst
 from lang.driftc.core.generic_type_expr import GenericTypeExpr
 from lang.driftc.borrow_checker import (
@@ -8848,23 +8832,7 @@ class TypeChecker:
 							return self._unknown
 						return self.type_table.new_array(elem)
 					origin_mod = expr.module_id or schema.module_id
-					_name_qualified = getattr(expr, "module_id", None) is not None
 					alias_def = self.type_table.lookup_type_alias(module_id=origin_mod, name=name)
-					if alias_def is None and not _name_qualified and origin_mod is not None and not (
-						self.type_table.get_struct_base(module_id=origin_mod, name=str(name))
-						or self.type_table.get_variant_base(module_id=origin_mod, name=str(name))
-						or self.type_table.get_interface_base(module_id=origin_mod, name=str(name))
-					):
-						# Bare-name precedence: a module-local nominal outranks a
-						# UNIQUE cross-module re-export alias (a user `struct Box`
-						# must not be hijacked by `std.core`'s re-exported `core.Box`).
-						# Consult the unique-alias fallback ONLY when the name was
-						# unqualified AND origin_mod declares neither an exact alias
-						# nor an exact nominal of this name.
-						unique_alias = self.type_table.find_unique_type_alias_by_name(name=name)
-						if unique_alias is not None:
-							origin_mod, alias_params_u, alias_target_u, alias_loc_u = unique_alias
-							alias_def = (alias_params_u, alias_target_u, alias_loc_u)
 					if alias_def is not None:
 						alias_params, alias_target, _loc = alias_def
 						if len(expr.args) != len(alias_params):
@@ -8883,16 +8851,8 @@ class TypeChecker:
 						self.type_table.get_nominal(kind=TypeKind.STRUCT, module_id=origin_mod, name=name)
 						or self.type_table.get_nominal(kind=TypeKind.VARIANT, module_id=origin_mod, name=name)
 						or self.type_table.get_nominal(kind=TypeKind.INTERFACE, module_id=origin_mod, name=name)
-						or self.type_table.ensure_named(name, module_id=origin_mod)
+						or (self.type_table.ensure_optional_base() if name == "Optional" and expr.module_id is None else self.type_table.ensure_named(name, module_id=origin_mod))
 					)
-					if self.type_table.get(base_id).kind is TypeKind.FORWARD_NOMINAL:
-						unique = (
-							self.type_table.find_unique_nominal_by_name(kind=TypeKind.STRUCT, name=name)
-							or self.type_table.find_unique_nominal_by_name(kind=TypeKind.VARIANT, name=name)
-							or self.type_table.find_unique_nominal_by_name(kind=TypeKind.INTERFACE, name=name)
-						)
-						if unique is not None:
-							base_id = unique
 					if expr.args:
 						if base_id in self.type_table.struct_bases:
 							schema = self.type_table.struct_bases.get(base_id)
