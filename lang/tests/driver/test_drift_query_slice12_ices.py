@@ -8,7 +8,7 @@ compile aborted with an internal contract failure) and flipped green with the
 root-cause fixes; the sibling pins were verified to fail on the pre-fix
 compiler during the fix's review.
 
-1. issues/generic-lambda-match-result-ssa-ice/ — TWO distinct root causes:
+1. generic lambda match result SSA ICE (drift_query_slice12/repro_ssa_ice.drift) — TWO distinct root causes:
    a) E-AUTO-90fc29aa: a lambda hoisted out of a generic INSTANTIATION was
       re-checked standalone without the origin's type-param bindings, so
       `core.Result<R, ...>` written inside the lambda body resolved `R` as an
@@ -20,7 +20,7 @@ compiler during the fix's review.
       an inner lambda's `return` typed the OUTER lambda's signature. Fixed by
       treating H.HLambda as a function boundary in the walk.
 
-2. issues/mir-missing-binding-id-conditional-move-ice/
+2. missing binding id on a conditional move (drift_query_slice12/repro_single_file.drift):
    E-AUTO-91e8ffe5: the checker resolved an unqualified module-level const
    inside a method body but never stamped `expr.module_id`; MIR lowering then
    re-derived the module from the MirFunc name, which for interface-impl
@@ -45,9 +45,10 @@ from lang.codegen.llvm.test_utils import sanitizer_timeout
 
 ROOT = Path(__file__).resolve().parents[3]
 
-_ISSUE_1 = ROOT / "issues" / "generic-lambda-match-result-ssa-ice" / "repro_ssa_ice.drift"
-_ISSUE_1_SIBLING = ROOT / "issues" / "generic-lambda-match-result-ssa-ice" / "repro_variant_ctor_diag.drift"
-_ISSUE_2 = ROOT / "issues" / "mir-missing-binding-id-conditional-move-ice" / "repro_single_file.drift"
+_REPROS = Path(__file__).resolve().parent / "drift_query_slice12"
+_ISSUE_1 = _REPROS / "repro_ssa_ice.drift"
+_ISSUE_1_SIBLING = _REPROS / "repro_variant_ctor_diag.drift"
+_ISSUE_2 = _REPROS / "repro_single_file.drift"
 
 # Reduced spawn-lambda manifestation (E-AUTO-30f18b1b family) without the
 # original bundle's LMDB/FFI dependency: a cross-module generic driver call
