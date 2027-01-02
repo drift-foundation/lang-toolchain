@@ -113,7 +113,6 @@ fn b_call() nothrow -> Int { return id<type Nope>(1); }
 fn b_function_value() nothrow -> Int { val f: Fn(Int) nothrow -> Int = id<type Nope>; return f(1); }
 fn b_assert() nothrow -> Int { assert(yes<type Nope>()); return 1; }
 fn b_lambda() nothrow -> Int { val f = |x: &Nope| nothrow => { return 1; }; return 1; }
-fn b_constructor() nothrow -> Int { val f = Nope::A(1); return 1; }
 fn b_trait_argument() nothrow -> Int { val x = Optional<Nope_Tr>::None(); return 1; }
 fn b_pattern(v: &Arm) nothrow -> Int { match v { Nope::B => { return 1; }, default => { return 2; } } }
 """ + _MAIN
@@ -128,10 +127,17 @@ def test_undeclared_name_is_reported_at_every_position(tmp_path: Path, std: list
 		for m in re.finditer(r"\bNope(?:_(\w+))?", line):
 			expected.append((number, m.start() + 1, f"unknown type '{m.group(1) or 'Nope'}'"))
 		lines.append(line.replace("Nope_", ""))
-	assert len(expected) == 44
+	assert len(expected) == 43
 	errors = _errors(tmp_path, std, {"main.drift": "\n".join(lines) + "\n"})
 	assert sorted((e.get("line"), e.get("column"), e["message"]) for e in errors) == expected
 	assert [e.get("notes") for e in errors if e["message"] == "unknown type 'Tr'"] == [["'Tr' is a trait, not a type"]] * 3
+
+
+# The base of a qualified call may also be a trait (spec 5.6.1), so the call reports it, not the check of type names.
+def test_undeclared_base_of_a_qualified_call_is_reported_by_the_call(tmp_path: Path, std: list[str]) -> None:
+	source = "module main;\nfn b_constructor() nothrow -> Int { val f = Nope::A(1); return 1; }\n" + _MAIN
+	errors = _errors(tmp_path, std, {"main.drift": source})
+	assert [(e.get("line"), e.get("column"), e["message"], e.get("code")) for e in errors] == [(2, source.splitlines()[1].index("Nope") + 1, "unknown type or trait 'Nope' in 'Nope::A'", "E-QMEM-UNKNOWN-BASE")]
 
 
 # The code generator was the first to notice: "unsupported param type id".
@@ -165,8 +171,8 @@ implement Tr for Cup<Array<@T>> { pub fn tr(self: &Cup<Array<@T>>) nothrow -> In
 	assert notes[9] == notes[10] == ["an import binds a module, not its types; write 'm.P'"]
 
 
-# `use trait` serves method calls and binds no name; the call ended in "internal: missing CallInfo".
-def test_used_trait_needs_its_qualifier(tmp_path: Path, std: list[str]) -> None:
+# `use trait` brings the trait into scope by its bare name (spec 5.6.1); the call ended in "internal: missing CallInfo".
+def test_used_trait_qualifies_a_call_by_its_bare_name(tmp_path: Path, std: list[str]) -> None:
 	source = """\
 module main;
 import lib as l;
@@ -175,8 +181,7 @@ struct S { x: Int }
 implement l.Outer for S { pub fn outer(self: &S) nothrow -> Int { return self.x; } }
 pub fn main() nothrow -> Int { val s = S(x = 42); val o: Int = Outer::outer(s); return o; }
 """
-	errors = _errors(tmp_path, std, {"lib.drift": _LIB, "main.drift": source})
-	assert [(e.get("line"), e["message"], e.get("notes")) for e in errors] == [(6, "unknown type 'Outer'", ["an import binds a module, not its types; write 'l.Outer'"])]
+	_assert_runs_42(tmp_path, std, {"lib.drift": _LIB, "main.drift": source})
 
 
 _A = """\

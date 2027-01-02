@@ -2549,7 +2549,7 @@ def parse_drift_workspace_to_hir(
 	Returns:
 	  (modules, type_table, exception_catalog, module_exports, module_deps, diagnostics)
 	"""
-	from lang.driftc.traits.world import TraitKey
+	from lang.driftc.traits.world import MODULELESS_TYPE_NAMES, PRELUDE_LANG_CORE_NOMINAL_NAMES, TraitKey
 
 	# Adapter: unpack from SemanticWorld if provided.
 	if semantic_world is not None:
@@ -3655,6 +3655,8 @@ def parse_drift_workspace_to_hir(
 	# Resolve `use trait ...` directives into module trait scopes.
 	trait_scope_by_module: dict[str, list[TraitKey]] = {mid: [] for mid in merged_programs}
 	trait_scope_seen_by_module: dict[str, set[TraitKey]] = {mid: set() for mid in merged_programs}
+	# The same directives as names: the traits that a bare `Name::method(...)` of the module may mean, by the name written.
+	used_trait_names_by_module: dict[str, dict[str, list[TraitKey]]] = {mid: {} for mid in merged_programs}
 	module_packages_for_scope: dict[str, str] = {}
 	local_pkg = package_id or "__local__"
 	has_stdlib = stdlib_root is not None
@@ -3838,6 +3840,11 @@ def parse_drift_workspace_to_hir(
 				origin_mod, origin_name = _resolve_trait_origin(mod, tr.name)
 				origin_pkg = module_packages_for_scope.get(origin_mod, package_id)
 				key = TraitKey(package_id=origin_pkg, module=origin_mod, name=origin_name)
+				# Line 0: the directive that error synthesis adds. The program did not write it, so it names nothing here.
+				if getattr(getattr(tr, "loc", None), "line", 0):
+					named = used_trait_names_by_module[mid].setdefault(tr.name, [])
+					if key not in named:
+						named.append(key)
 				seen = trait_scope_seen_by_module[mid]
 				if key in seen:
 					continue
@@ -3956,8 +3963,12 @@ def parse_drift_workspace_to_hir(
 		*,
 		allow_traits: bool = False,
 		names_trait: bool = False,
+		qualifies_member: bool = False,
 	) -> None:
-		"""`names_trait`: `te` itself is a trait reference; an unqualified one is resolved, and reported, with the trait worlds."""
+		"""
+		`names_trait`: `te` itself is a trait reference; an unqualified one is resolved, and reported, with the trait worlds.
+		`qualifies_member`: `te` is the base of `Base::member`; the call resolver reports an unqualified one that names nothing.
+		"""
 		if te is None:
 			return
 		# Slice 7a (0.31.62, 2026-05-05) → Slice 7c-3 (0.31.65,
@@ -4116,7 +4127,7 @@ def parse_drift_workspace_to_hir(
 						)
 					)
 		elif not names_trait:
-			if getattr(te, "module_id", None) is None:
+			if getattr(te, "module_id", None) is None and not qualifies_member:
 				_report_undeclared_type_name(path, file_aliases, te, allow_traits=allow_traits)
 			if not (allow_traits and te.name in module_trait_names):
 				_note_reserved_fixed_width(path, te)
@@ -4127,6 +4138,33 @@ def parse_drift_workspace_to_hir(
 	def _resolve_throws_types(path: Path, file_aliases: dict[str, str], decl: parser_ast.FunctionDef | parser_ast.TraitMethodSig | parser_ast.InterfaceMethodSig) -> None:
 		for te in decl.declared_throws_types:
 			_resolve_type_expr_in_file(path, file_aliases, te)
+
+	# Set for each module by the loop below: `used_trait_names_by_module` without the names that mean something nearer.
+	used_trait_names: dict[str, list[TraitKey]] = {}
+
+	def _resolve_qualified_member_base(path: Path, file_aliases: dict[str, str], qm: parser_ast.QualifiedMember) -> None:
+		"""Resolve the base of `Base::member`. A bare base that `use trait` brings into scope gets the module of that trait,
+		as the module-qualified spelling does; every later stage and a package payload then see one form."""
+		te = qm.base_type
+		if getattr(te, "module_alias", None) is None and getattr(te, "module_id", None) is None:
+			named = used_trait_names.get(te.name, [])
+			if len(named) > 1:
+				choices = sorted(f"{key.module}.{key.name}" for key in named)
+				diagnostics.append(
+					_p_diag(
+						message=f"ambiguous trait name '{te.name}' in '{te.name}::{qm.member}': `use trait` names {' and '.join(repr(c) for c in choices)}",
+						severity="error",
+						span=_span_in_file(path, getattr(te, "loc", None)),
+						code="E-QMEM-AMBIGUOUS-TRAIT",
+						notes=[f"write the module-qualified trait name, for example `{choices[0]}::{qm.member}(...)`"],
+					)
+				)
+			elif named:
+				te.module_id, te.name = named[0].module, named[0].name
+				for a in getattr(te, "args", []) or []:
+					_resolve_type_expr_in_file(path, file_aliases, a)
+				return
+		_resolve_type_expr_in_file(path, file_aliases, te, allow_traits=True, qualifies_member=True)
 
 	def _resolve_types_in_block(path: Path, file_aliases: dict[str, str], blk: parser_ast.Block) -> None:
 		for st in getattr(blk, "statements", []) or []:
@@ -4140,7 +4178,7 @@ def parse_drift_workspace_to_hir(
 			# `TypeRef::Ctor(...)` where `TypeRef` may include a module alias).
 			def _resolve_types_in_expr(expr: parser_ast.Expr) -> None:
 				if isinstance(expr, parser_ast.QualifiedMember):
-					_resolve_type_expr_in_file(path, file_aliases, expr.base_type, allow_traits=True)
+					_resolve_qualified_member_base(path, file_aliases, expr)
 					return
 				if isinstance(expr, parser_ast.Call):
 					# Note: unqualified `diagnostic_entry(...)` / `diagnostic_value(...)`
@@ -4165,6 +4203,7 @@ def parse_drift_workspace_to_hir(
 						_resolve_type_expr_in_file(path, file_aliases, t)
 					return
 				if isinstance(expr, parser_ast.MacroCall):
+					_resolve_types_in_expr(expr.func)
 					for a in expr.args:
 						_resolve_types_in_expr(a)
 					for kw in expr.kwargs:
@@ -4385,6 +4424,10 @@ def parse_drift_workspace_to_hir(
 			file_aliases = module_aliases_by_module.get(mid, {})
 			module_type_names = frozenset(d.name for decls in (prog.structs, prog.variants, prog.exceptions, prog.interfaces, prog.type_aliases) for d in decls) | ({"Ptr"} if mid == "std.mem" else set())
 			module_trait_names = frozenset(t.name for t in prog.traits)
+			# An item of the module itself and a builtin type keep their name: the trait is then written with its module.
+			own = merged_programs[mid]
+			own_names = {d.name for kind in ("traits", "structs", "variants", "exceptions", "interfaces", "type_aliases") for d in getattr(own, kind, []) or []}
+			used_trait_names = {name: keys for name, keys in used_trait_names_by_module[mid].items() if name not in own_names and name not in MODULELESS_TYPE_NAMES | PRELUDE_LANG_CORE_NOMINAL_NAMES}
 			# Top-level declarations.
 			type_params_in_scope = frozenset()
 			for c in getattr(prog, "consts", []) or []:

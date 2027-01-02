@@ -4498,6 +4498,31 @@ def _require_unknown_defer(ctx: MethodResolverContext, *, arg_types: list[TypeId
 	return False
 
 
+def _unresolved_qualifier_diag(ctx: MethodResolverContext, base_te: object, base_tid: TypeId | None, qm: object) -> object:
+	"""The error for a call `Base::member(...)` whose base is neither a type with such a member nor a trait known here."""
+	name = getattr(base_te, "name", None)
+	module = getattr(base_te, "module_id", None) or getattr(base_te, "module_alias", None)
+	base_loc = getattr(base_te, "loc", None)
+	span = Span.from_loc(base_loc) if base_loc is not None else getattr(qm, "loc", None) or Span()
+	kind = ctx.type_table.get(base_tid).kind if base_tid is not None else None
+	if kind is TypeKind.TYPEVAR:
+		return ctx.tc_diag(message=f"type parameter '{name}' cannot qualify a call: write `value.{qm.member}(...)` or `Trait::{qm.member}(value, ...)`", severity="error", span=span, code="E-QMEM-TYPE-PARAM")
+	if kind not in (None, TypeKind.UNKNOWN, TypeKind.FORWARD_NOMINAL):
+		return ctx.tc_diag(message=f"E-QMEM-NO-MEMBER: member '{qm.member}' not found on type '{name}'", severity="error", span=span)
+	if module is None:
+		visible = {mod for mod, mod_id in (ctx.module_ids_by_name or {}).items() if mod_id in (ctx.visible_modules or ())}
+		declared_in = sorted({key.module for key in ctx.trait_index.traits_by_id if key.name == name and key.module in visible})
+		if declared_in:
+			notes = [f"module '{mod}' declares a trait '{name}'; an exported trait is named with `use trait {mod}.{name};` or as `{mod}.{name}::{qm.member}(...)`" for mod in declared_in]
+			return ctx.tc_diag(message=f"trait '{name}' is not in scope in '{name}::{qm.member}'", severity="error", span=span, code="E-QMEM-TRAIT-NOT-IN-SCOPE", notes=notes)
+		typed_in = sorted(mod for mod in visible if any(ctx.type_table.get_nominal(kind=k, module_id=mod, name=name) is not None for k in (TypeKind.STRUCT, TypeKind.VARIANT, TypeKind.INTERFACE)) or ctx.type_table.lookup_type_alias(module_id=mod, name=name) is not None)
+		type_notes = [f"module '{mod}' declares a type '{name}'; an import binds a module, not its types, and an exported type is named as `{mod}.{name}::{qm.member}(...)`" for mod in typed_in]
+	else:
+		type_notes = []
+	spelled = f"{module}.{name}" if module is not None else name
+	return ctx.tc_diag(message=f"unknown type or trait '{spelled}' in '{spelled}::{qm.member}'", severity="error", span=span, code="E-QMEM-UNKNOWN-BASE", notes=type_notes)
+
+
 def resolve_qualified_member_ufcs(ctx: MethodResolverContext, expr: object, qm: object, *, expected_type: TypeId | None, type_arg_ids: list[TypeId] | None, call_type_args_span: Span | None, call_origin: str | None, recv_arg_type: TypeId | None, arg_type_ids: list[TypeId] | None) -> MethodCallResult | None:
 	diagnostics = ctx.diagnostics
 	_tc_diag = ctx.tc_diag
@@ -4620,6 +4645,11 @@ def resolve_qualified_member_ufcs(ctx: MethodResolverContext, expr: object, qm: 
 				)
 			)
 			return MethodCallResult(ctx.unknown_ty, None)
+		# A variant names a constructor: its resolver has reported what is wrong, or an argument whose error is known is the reason.
+		if base_tid is None or ctx.type_table.get(base_tid).kind is not TypeKind.VARIANT:
+			diagnostics.append(_unresolved_qualifier_diag(ctx, base_te, base_tid, qm))
+			_mark_unknown_cause(ctx, expr, "qualifier-unresolved")
+			expr._defer_probe_hard_error = True  # diagnosed; an enclosing call does not type it again
 		return MethodCallResult(ctx.unknown_ty, None)
 	if not getattr(expr, "args", None):
 		diagnostics.append(_tc_diag(message="UFCS call requires a receiver argument", severity="error", span=getattr(expr, "loc", Span())))

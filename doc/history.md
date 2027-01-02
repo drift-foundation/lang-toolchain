@@ -3385,3 +3385,49 @@ This closes the item on nested callbacks under "Not covered" of the section abov
 
 Tests: `lang/tests/driver/test_nested_callback_keeps_outer_capture.py` (compiled and run, also with
 a package).
+
+### `Trait::method(value)` accepts a trait named by `use trait`
+
+**LANGUAGE_BUG: an internal error on a valid program.**  With a trait of another module or package,
+
+```drift
+import acme.err as err;
+use trait err.Plain;
+fn go<T>(x: T) nothrow -> Int require T is err.Plain { return Plain::plain(move x); }
+```
+
+stopped with `internal: missing CallInfo for callsite_id in 'go'`.  It compiles now.  As the
+specification says (5.6.1, 22.2.4), a qualified call names its trait in one of two ways:
+
+- by its bare name, when the module has a `use trait` directive for it.  A type or trait of
+  the module itself, or a builtin type, with that name is the nearer one;
+- by its module-qualified name (`err.Plain::plain(move x)`), with or without a directive.
+
+A base that names nothing in scope was the same internal error.  Each case now has its own:
+
+- `trait 'Plain' is not in scope in 'Plain::plain'`, with a note that gives both spellings,
+  when an imported module declares such a trait and there is no directive;
+- `ambiguous trait name 'Plain' in 'Plain::plain'`, when directives name two traits `Plain`:
+  write the module-qualified name;
+- `unknown type or trait 'Nope' in 'Nope::plain'`;
+- `type parameter 'T' cannot qualify a call`, for `T::plain(x)`;
+- `member 'plain' not found on type 'Int'`, for a builtin type.
+
+A module-qualified type or trait name in an `assert`, in a map literal
+(`{"a": err.Plain::peek(&x)}`) or in an argument of a macro call
+(`log.info!(logger, err.Text::text(x))`) ended in the same internal error.  Both spellings
+work there now.
+
+This works next to "An unqualified type name that nothing declares is an error" above: the base
+of a qualified call (`Base::method(...)`) is reported once, by the call itself, with the messages
+listed here, and no longer as "unknown type"; its type arguments, and the base of a pattern
+(`Nope::B =>`), still follow that section.  For a type of an imported module the error has a note
+with the qualified spelling (`a.P::...`).
+
+**Not covered.**  A qualified call inside an f-string hole is still rejected: the `::` is read
+as the start of a format specification.  Bind the result to a `val` first.
+
+**Migration.**  None: every program affected was rejected before.  The package format is
+unchanged, so neither `PAYLOAD_VERSION` nor `DRIFT_RT_ABI_VERSION` changes.
+
+Tests: `lang/tests/driver/test_qualified_call_of_imported_trait.py`.
