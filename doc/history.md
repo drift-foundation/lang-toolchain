@@ -3046,3 +3046,47 @@ counted, as in struct fields and method signatures.
 Tests: `lang/tests/driver/test_interface_parent_type_argument_count.py` and
 `lang/tests/driver/test_interface_parent_type_alias.py` (the rejected parents; the right ones
 compiled and run).
+
+### An implementation of a generic interface is checked against the interface
+
+**LANGUAGE_BUG (invalid code accepted and miscompiled).**  Nothing was checked when the
+interface has type parameters.  This compiled, and the String passed to `k.i` was read as an
+Int:
+
+```drift
+pub interface I<T> { fn i(self: &Self, x: T) nothrow -> T }
+pub interface K<A, B> : I<B> { }
+implement K<Int, String> for W { pub fn i(self: &W, x: Int) nothrow -> Int { return x; } }
+```
+
+Now `implement I<Int> for W` is checked as for an interface without type parameters, with the
+type arguments of the header: a missing method, a method the interface does not have, and a
+wrong parameter count, parameter type, return type or terminal `throws` are errors, with the
+same codes (`E_INTERFACE_METHOD_*`).  The methods of a parent are checked with the type
+arguments that the child passes on (`String` above).
+
+**Type arguments of the header.**  A wrong number of them dropped the implementation without a
+diagnostic, and using it then failed in the compiler or was reported at the use.  It is reported
+at the header: `E_INTERFACE_IMPL_MISSING_TYPE_ARGS` if there are none, otherwise the new
+`E_INTERFACE_IMPL_TYPE_ARG_COUNT`, also for `implement N<Int> for W` when `N` has no type
+parameters.
+
+**`Int32` and `Uint32` in declarations (LANGUAGE_BUG, valid code rejected).**  A method of an
+interface, a field of a generic struct and a payload of a variant can have these types now.
+They were read as unknown types there: a plain interface could not be implemented ("expects
+Int32 but got Int32"), a call through a generic one was an argument type mismatch, and the
+field or payload could not be initialized or used.
+
+**Migration.**  Correct the implementations that are reported; they did not match their
+interface.  No in-tree Drift source needed a change.  This changes neither the package format
+nor the ABI.
+
+**Not covered.**  For every interface, generic or not, an implementation that takes `self: W` or
+`self: &mut W` where the interface says `&Self` is still accepted; the first reads garbage when
+it is called through the interface.
+
+This closes the second item under "Not covered" of "An interface can extend an interface of another
+module".
+
+Tests: `lang/tests/driver/test_generic_interface_impl_checked.py` (the rejected programs, also
+with the interface in another module and in a package; the valid ones compiled and run).

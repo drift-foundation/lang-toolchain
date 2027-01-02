@@ -1,0 +1,6 @@
+// Expected: rejected (the interface takes self by reference).  Observed: compiles; exits with 144, not 42
+module main;
+pub interface I { fn i(self: &Self) nothrow -> Int }
+pub struct W { pub t: Int }
+implement I for W { pub fn i(self: W) nothrow -> Int { return self.t; } }
+pub fn main() nothrow -> Int { val k: I = W(t = 42); return k.i(); }

@@ -1937,6 +1937,21 @@ class TypeChecker:
 			diags.append(_tc_diag(message=message, code="E_GENERIC_INTERFACE_IMPL", severity="error", span=span))
 		return diags
 
+	def _interface_impl_type_arg_count_diagnostics(self, impl: ImplMeta) -> list[Diagnostic]:
+		"""Report a header that names an interface with the wrong number of type
+		arguments. It resolves to no type, so the interface is looked up by its
+		declaration; a header that names a trait gives nothing."""
+		base_id = self.type_table.get_interface_base(module_id=getattr(impl.trait_expr, "module_id", None) or impl.def_module, name=impl.trait_expr.name)
+		if base_id is None:
+			return []
+		schema = self.type_table.interface_bases[base_id]
+		got, want = len(impl.trait_expr.args or []), len(schema.type_params)
+		if got == want:
+			return []
+		if not got:
+			return [_tc_diag(message=f"interface impl for '{schema.name}' must specify type arguments", code="E_INTERFACE_IMPL_MISSING_TYPE_ARGS", severity="error", span=impl.loc or Span())]
+		return [_tc_diag(message=f"interface impl for '{schema.name}' has {got} type argument(s), but the interface has {want} type parameter(s)", code="E_INTERFACE_IMPL_TYPE_ARG_COUNT", severity="error", span=impl.loc or Span())]
+
 	def validate_interface_impls(
 		self,
 		impls: Sequence[ImplMeta],
@@ -1948,36 +1963,23 @@ class TypeChecker:
 		for impl in impls:
 			if impl.trait_expr is None or impl.impl_type_params:
 				continue  # inherent impl; generic trait impl; generic interface header (reported above)
-			trait_type_id = resolve_opaque_type(impl.trait_expr, self.type_table, module_id=impl.def_module)
-			interface_inst = self.type_table.get_interface_instance(trait_type_id)
-			_rel_trait_ty = trait_type_id  # pre-rebase tid for the implements relation
-			trait_td = self.type_table.get(trait_type_id)
-			if trait_td.kind is not TypeKind.INTERFACE:
-				if interface_inst is None:
-					continue
-				trait_type_id = interface_inst.base_id
-				trait_td = self.type_table.get(trait_type_id)
-				if trait_td.kind is not TypeKind.INTERFACE:
-					continue
-			# Record the implements relation for coercion checking
-			# (borrowed views + owned-upcast verification) BEFORE the
-			# schema gate: generic-INSTANCE trait tids have no entry in
-			# `interface_bases` (keyed by base), so the `schema is None`
-			# continue below would skip them and the relation would be
-			# missing in this checker (the widen-then-reject split the
-			# 0.33.77 research traced).
-			self._record_iface_impl_relation(impl, resolved_trait_ty=_rel_trait_ty)
-			schema = self.type_table.interface_bases.get(trait_type_id)
+			iface_ty = resolve_opaque_type(impl.trait_expr, self.type_table, module_id=impl.def_module)
+			# `I<Int>` is a type of its own: the schema belongs to its base, the type arguments to the instance.
+			interface_inst = self.type_table.get_interface_instance(iface_ty)
+			base_id = interface_inst.base_id if interface_inst is not None else iface_ty
+			schema = self.type_table.interface_bases.get(base_id)
 			if schema is None:
-				continue
-			interface_type_args = list(getattr(interface_inst, "type_args", []) or [])
+				diagnostics.extend(self._interface_impl_type_arg_count_diagnostics(impl))
+				continue  # a trait, or a header without an interface type
+			self._record_iface_impl_relation(impl, resolved_trait_ty=iface_ty)
+			interface_type_args = list(interface_inst.type_args) if interface_inst is not None else []
 			try:
-				linear = self.type_table.interface_linearization(trait_type_id)
+				linear = self.type_table.interface_linearization(base_id)
 			except Exception:
-				linear = [trait_type_id]
+				linear = [base_id]
 			inst_map: dict[TypeId, TypeId] = {}
 			try:
-				inst_map = self.type_table.interface_instance_view_map(trait_type_id)
+				inst_map = self.type_table.interface_instance_view_map(iface_ty)
 			except Exception:
 				inst_map = {}
 			method_schemas: dict[str, tuple[TypeId, InterfaceMethodSchema]] = {}
@@ -1996,16 +1998,6 @@ class TypeChecker:
 							span=impl.loc or Span(),
 						)
 					)
-			if schema.type_params and not interface_type_args:
-				diagnostics.append(
-					_tc_diag(
-						message=f"interface impl for '{schema.name}' must specify type arguments",
-						code="E_INTERFACE_IMPL_MISSING_TYPE_ARGS",
-						severity="error",
-						span=impl.loc or Span(),
-					)
-				)
-				continue
 			for method in impl.methods:
 				method_owner = method_schemas.get(method.name)
 				if method_owner is None:
