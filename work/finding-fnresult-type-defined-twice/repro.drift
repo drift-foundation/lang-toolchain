@@ -1,0 +1,10 @@
+module main;
+
+fn first(xs: &Array<Int>) nothrow -> Optional<&Int> { return xs.get(0); }
+fn may_throw(xs: &Array<Int>) -> Optional<&Int> { return xs.get(0); }
+
+pub fn main() nothrow -> Int {
+	val xs = [1];
+	val f: Fn(&Array<Int>) nothrow -> Optional<&Int> = first;
+	return match f(xs) { Some(p) => { *p - 1 }, None => { 2 } };
+}

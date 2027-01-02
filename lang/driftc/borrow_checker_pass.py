@@ -12,9 +12,15 @@ Scope:
 - Adds explicit borrow handling (& / &mut) with shared-vs-mut conflicts.
 - Loan lifetimes: a reference held by a binding keeps its loans until the last
   use of the binding (liveness); temporary borrows end with their call,
-  condition or expression statement. A boxed callback (`core.callbackN`) that is
-  bound by `val` holds the loans of its lambda as a reference does. Other forms
-  (a reference inside a value) are function-wide or not tracked.
+  condition or expression statement. A binding whose type holds a reference (a
+  struct, an `Optional`, an array) keeps loans as a reference does, and so does a
+  boxed callback (`core.callbackN`) that is bound by `val`. When a destructor can
+  read the reference, the last use is the end of the scope.
+- What a call returns carries the loans of the operands it borrows from. Which
+  ones these are is the answer of the origin analysis (`stage1/ref_origins.py`,
+  `BorrowFacts`). Not tracked: a reference that a callee stores through an
+  argument (`refs.push(b.text())`), and one behind an interface value or a type
+  variable.
 - A block nested in an expression (match arm, `try` expression arm, unsafe
   expression) is checked as a flow of its own (`_run_flow`) whose exits join the
   state of the enclosing block.
@@ -60,6 +66,7 @@ from lang.driftc.checker import FnSignature, user_facing_binding_name
 from lang.driftc.method_registry import CallableDecl
 from lang.driftc.method_resolver import MethodResolution, SelfMode
 from lang.driftc.stage1.call_info import CallInfo, CallTargetKind, IntrinsicKind
+from lang.driftc.stage1.ref_origins import BorrowFacts, CallSource
 from lang.driftc.call_contract import explicit_arg_param_types
 from collections import deque
 from functools import cache, partial
@@ -158,12 +165,20 @@ _MAX_REBORROW_PROJECTIONS = 4
 _FIXED_POINT_SLACK = 16
 
 
-class _NotConverged(Exception):
-	"""A fixed-point analysis exceeded its bound: a defect of the compiler, reported by `check_block`."""
+class _CheckerDefect(Exception):
+	"""The borrow checker cannot check the function: a defect of the compiler, reported by `check_block`."""
+
+	def __init__(self, what: str, span: Span | None = None) -> None:
+		super().__init__(what)
+		self.what = what
+		self.span = span
+
+
+class _NotConverged(_CheckerDefect):
+	"""A fixed-point analysis exceeded its bound."""
 
 	def __init__(self, analysis: str) -> None:
-		super().__init__(analysis)
-		self.analysis = analysis
+		super().__init__(f"the borrow checker's analysis '{analysis}' did not converge")
 
 
 class LoanKind(Enum):
@@ -193,9 +208,9 @@ class Loan:
 	ref_binding_id: Optional[int] = None
 	max_escape: EscapeLevel = EscapeLevel.LOCAL
 	inside: bool = False  # The reference points somewhere inside `place`, not at `place` itself.
-	# Held by the iterator of a `for` loop, which itself checks for a change when it advances (spec 8.3): it conflicts with
-	# nothing, but the items it hands out borrow the same places.
-	by_iterator: bool = False
+	# The place is not where the references in the value point, but behind a reference stored there: with
+	# `val p = &view;`, `p` points at `view`, and the text that `view` borrows is behind it.
+	behind: bool = False
 
 
 def _loan_source_order(loan: Loan) -> tuple[int, int, int, int, int]:
@@ -251,8 +266,13 @@ class BorrowChecker:
 	# Bindings that are never used, with the blocks of their lexical scope; and those of the enclosing flows.
 	_unused_ref_scopes: Dict[int, frozenset[int]] = field(init=False, default_factory=dict, repr=False)
 	_outer_unused_refs: Set[int] = field(init=False, default_factory=set, repr=False)
+	# Bindings whose destructor reads what they borrow.  They are among the unused ones above, also when they are used: the
+	# last use is the end of the scope, unless the value is moved away before.
+	_read_when_destroyed: Set[int] = field(init=False, default_factory=set, repr=False)
 	# States that leave the current block before its end: (target block, state).
 	_early_exits: List[Tuple[int, "_FlowState"]] = field(init=False, default_factory=list, repr=False)
+	# The expressions that are statements of their own, by node identity: their value is dropped where it is made.
+	_discarded_values: Set[int] = field(init=False, default_factory=set, repr=False)
 	# The loans carried by the value of a match, `try`, unsafe or `replace` expression, by node identity.
 	_result_loans: Dict[int, Set["Loan"]] = field(init=False, default_factory=dict, repr=False)
 	# Reported once per lambda (its captures are cached), so kept when a block is checked again.
@@ -272,7 +292,12 @@ class BorrowChecker:
 	lambda_captures: Tuple[C.HCapture, ...] = ()
 	# Then also what that lambda keeps of them, for the implicit captures of the lambdas in the block.
 	enclosing_captures: Optional[EnclosingCaptures] = None
+	# What the origin analysis found: what the result of each call borrows, and which destructors read a reference.  None when
+	# it did not run (a unit test of this pass): only the built-in shapes are followed then.  Where it ran, a call that it has
+	# no answer for is a defect of the compiler (`_CheckerDefect`), never "borrows nothing".
+	borrow_facts: Optional[BorrowFacts] = None
 	_may_hold_ref_cache: Dict[TypeId, bool] = field(init=False, default_factory=dict, repr=False)
+	_visible_refs_cache: Dict[TypeId, Tuple[TypeId, ...]] = field(init=False, default_factory=dict, repr=False)
 
 	def __post_init__(self) -> None:
 		# Ensure we always have a binding_id -> TypeId mapping to avoid repeated scans.
@@ -676,7 +701,7 @@ class BorrowChecker:
 			place = self._place_from_capture_key(cap.key)
 			ty = self._type_of_place(place) if place is not None else None
 		else:
-			if self._is_ref_binding_id(int(cap.key.root_local)):
+			if int(cap.key.root_local) in self._synthetic_ref_binding_ids:
 				return True
 			ty = self.binding_types.get(int(cap.key.root_local)) if self.binding_types is not None else None
 		return ty is not None and capture_holds_reference(cap.kind, ty, self.type_table)
@@ -941,6 +966,7 @@ class BorrowChecker:
 		lambda_captures: Sequence[C.HCapture] = (),
 		lambda_expr: Optional[H.HLambda] = None,
 		outer_const_ids: Iterable[int] = (),
+		borrow_facts: Optional[BorrowFacts] = None,
 	) -> "BorrowChecker":
 		"""
 		Build a BorrowChecker from a TypedFn (binding-aware).
@@ -1007,6 +1033,7 @@ class BorrowChecker:
 			copy_type_params=getattr(typed_fn, "copy_type_params", frozenset()),
 			lambda_captures=tuple(lambda_captures),
 			enclosing_captures=enclosing_captures(lambda_expr, typed_fn.binding_types, type_table, captures=list(lambda_captures), copy_type_params=getattr(typed_fn, "copy_type_params", frozenset()), const_ids=frozenset(local_const_bids)) if lambda_expr is not None else None,
+			borrow_facts=borrow_facts,
 		)
 
 	def _is_copy(self, ty: Optional[TypeId]) -> bool:
@@ -1043,8 +1070,45 @@ class BorrowChecker:
 		return ty is not None and self._is_ref_value_type(ty)
 
 	def _is_ref_value_type(self, ty: TypeId) -> bool:
-		"""True for `&T`, `&mut T` and `Optional` of either."""
-		return self.type_table.get(ty).kind is TypeKind.REF or self._is_optional_ref_type(ty, is_mut=True) or self._is_optional_ref_type(ty, is_mut=False)
+		"""True for a type whose values hold a reference: `&T`, `Optional<&T>`, a struct with a `&T` field at any depth."""
+		return self.type_table.contains_ref(ty) is ContainsRef.YES
+
+	def _visible_refs(self, ty: TypeId) -> Tuple[TypeId, ...]:
+		"""The reference types that a value of type `ty` stores itself, as far as its type shows; not those behind one of them."""
+		hit = self._visible_refs_cache.get(ty)
+		if hit is not None:
+			return hit
+		seen: Set[TypeId] = set()
+		pending = [ty]
+		found: List[TypeId] = []
+		while pending:
+			part = pending.pop()
+			if part in seen:
+				continue
+			seen.add(part)
+			td = self.type_table.get(part)
+			if td.kind is TypeKind.REF:
+				found.append(part)
+			elif td.kind is TypeKind.STRUCT:
+				inst = self.type_table.get_struct_instance(part)
+				pending.extend([*inst.type_args, *inst.field_types] if inst is not None else td.param_types or [])
+			elif td.kind is TypeKind.VARIANT:
+				variant = self.type_table.get_variant_instance(part)
+				if variant is not None:
+					pending.extend([*variant.type_args, *(f for arm in variant.arms for f in arm.field_types)])
+			elif td.kind is not TypeKind.FUNCTION:
+				pending.extend(td.param_types or [])
+		self._visible_refs_cache[ty] = tuple(found)
+		return self._visible_refs_cache[ty]
+
+	def _holds_mut_ref(self, ty: TypeId) -> bool:
+		"""True if a value of type `ty` stores a `&mut`."""
+		return any(self.type_table.get(ref).ref_mut for ref in self._visible_refs(ty))
+
+	def _refs_lead_to_refs(self, ty: TypeId) -> bool:
+		"""False only if what the references in a value of type `ty` point at cannot hold a reference itself."""
+		refs = self._visible_refs(ty)
+		return not refs or any(not self.type_table.get(ref).param_types or self._type_may_hold_ref(self.type_table.get(ref).param_types[0]) for ref in refs)
 
 	def _state_for(self, state: _FlowState, place: Place) -> PlaceState:
 		"""
@@ -1285,7 +1349,7 @@ class BorrowChecker:
 
 	def _conflicting_loans(self, state: _FlowState, place: Place) -> List[Loan]:
 		"""The active loans that a use of `place` can conflict with, in source order: diagnostics report the first one."""
-		return sorted((ln for ln in state.loans if not ln.by_iterator and self._places_overlap(place, ln.place)), key=_loan_source_order)
+		return sorted((ln for ln in state.loans if self._places_overlap(place, ln.place)), key=_loan_source_order)
 
 	def _places_overlap(self, a: Place, b: Place) -> bool:
 		"""
@@ -1492,17 +1556,22 @@ class BorrowChecker:
 
 	def _reference_to_place(self, place: Place) -> Optional[Place]:
 		"""The last reference that is dereferenced to reach `place`, also implicitly (`p.n`); None if there is none."""
-		ref: Optional[Place] = None
+		refs = self._references_to_place(place)
+		return refs[-1][0] if refs else None
+
+	def _references_to_place(self, place: Place) -> List[Tuple[Place, Optional[bool]]]:
+		"""The references that are dereferenced to reach `place`, in order, each with whether it is `&mut` (None: not known)."""
+		refs: List[Tuple[Place, Optional[bool]]] = []
 		ty = self.fn_types.get(place.base)
 		for i, proj in enumerate(place.projections):
 			td = self.type_table.get(ty) if ty is not None else None
 			is_ref = td is not None and td.kind is TypeKind.REF
 			if is_ref or isinstance(proj, DerefProj):
-				ref = Place(place.base, place.projections[:i])
+				refs.append((Place(place.base, place.projections[:i]), bool(td.ref_mut) if is_ref else None))
 			if is_ref and not isinstance(proj, DerefProj):
 				ty = td.param_types[0] if td.param_types else None
 			ty = self._project_type(ty, proj) if ty is not None else None
-		return ref
+		return refs
 
 	def _reject_write_through_moved_ref(self, state: _FlowState, place: Place, span: Span) -> bool:
 		"""
@@ -1525,6 +1594,17 @@ class BorrowChecker:
 		"""
 		if place in state.place_states or self._reference_to_place(place) is None:
 			self._set_state(state, place, PlaceState.VALID)
+
+	def _end_loans_behind_rebound_ref(self, state: _FlowState, place: Place) -> None:
+		"""
+		`p = ..` for a reference `p` changes where `p` points, not what it pointed at.
+
+		A reference made through the old value (`val r = p.text();`) does not conflict with that, nor with what is done
+		through `p` afterwards.  It holds the loans that `p` had itself (`_loans_through_ref`).
+		"""
+		ty = self.fn_types.get(place.base)
+		if not place.projections and ty is not None and self.type_table.get(ty).kind is TypeKind.REF:
+			state.loans = {ln for ln in state.loans if ln.place.base != place.base or not ln.place.projections}
 
 	def _reject_write_while_borrowed(self, state: _FlowState, place: Place, span: Span | None = None) -> bool:
 		"""
@@ -1556,8 +1636,17 @@ class BorrowChecker:
 		"""Filter a loan set to those live at the given block."""
 		return {ln for ln in loans if self._loan_live_here(ln, block_id)}
 
+	def _destructor_reads_borrow(self, rid: int) -> bool:
+		"""True if destroying the value of `rid` can read a reference that it holds: `val g = b.guard();`."""
+		ty = self.binding_types.get(rid) if self.binding_types is not None else None
+		return ty is not None and self.borrow_facts is not None and self._is_ref_value_type(ty) and self.borrow_facts.destructor_reads(ty)
+
 	def _drop_dead_ref_bound_loans(self, state: _FlowState) -> None:
 		"""End the loans of refs that are not used after the current statement."""
+		if self._read_when_destroyed:
+			# Whoever got a value that was moved away destroys it.
+			moved = self._read_when_destroyed & self._moved_bindings(self._current_node)
+			state.loans = {ln for ln in state.loans if ln.ref_binding_id not in moved}
 		state.loans = {
 			ln
 			for ln in state.loans
@@ -1568,9 +1657,36 @@ class BorrowChecker:
 			or ln.ref_binding_id in self._current_live_after
 		}
 
+	@staticmethod
+	def _moved_bindings(node: object) -> Set[int]:
+		"""
+		The bindings whose whole value is moved away whenever `node` is evaluated.
+
+		A move on one path only does not count here: on the other path the binding still has its value.  (A nested block
+		ends the loans for its own statements, and a `match` by value those of its scrutinee.)
+		"""
+		moved: Set[int] = set()
+
+		def always(o: object) -> bool:
+			if isinstance(o, (H.HBlock, H.HMatchArm, H.HTryExpr, H.HTernary, H.HLambda)) or (isinstance(o, H.HBinary) and o.op in (H.BinaryOp.AND, H.BinaryOp.OR)):
+				return False
+			return default_should_descend(o)
+
+		for obj in iter_hir_walk(node, should_descend=always):
+			taken: object = None
+			if isinstance(obj, H.HMove):
+				taken = obj.subject
+			elif isinstance(obj, H.HLambda):
+				moved.update(int(cap.key.root_local) for cap in obj.captures if cap.kind is C.HCaptureKind.MOVE and not cap.key.proj)
+			if isinstance(taken, H.HPlaceExpr) and not taken.projections:
+				taken = taken.base
+			if isinstance(taken, H.HVar) and taken.binding_id is not None:
+				moved.add(int(taken.binding_id))
+		return moved
+
 	def _loans_through_ref(self, state: _FlowState, place: Place, *, is_mut: bool) -> Set[Loan]:
 		"""
-		The loans that a borrow of `place` keeps alive when `place` is reached through a ref binding.
+		The loans that a borrow of `place` keeps alive besides that of `place` itself, when the binding holds references.
 
 		With `p = &mut xs`, `&p[0]` points into `xs`: `xs` stays borrowed while the new reference is in use, even when `p`
 		is not used any more.
@@ -1579,26 +1695,49 @@ class BorrowChecker:
 		if not self._is_ref_binding_id(rid):
 			return set()
 		projections = place.projections[1:] if place.projections and isinstance(place.projections[0], DerefProj) else place.projections
+		refs = self._references_to_place(place)
+		base_ty = self.fn_types.get(place.base)
+		starts_at_ref = base_ty is None or self.type_table.get(base_ty).kind is TypeKind.REF
+		place_ty = self._type_of_place(place)
+		flat = bool(place.projections) and place_ty is not None and not self._type_may_hold_ref(place_ty)
 		loans: Set[Loan] = set()
 		for ln in state.loans:
 			if ln.ref_binding_id != rid:
 				continue
 			# `&p` itself (a reference to the reference) and a long path are only known to lead into the place.
-			exact = not ln.inside and bool(place.projections) and len(ln.place.projections) + len(projections) <= _MAX_REBORROW_PROJECTIONS
+			exact = starts_at_ref and not ln.behind and not ln.inside and bool(place.projections) and len(ln.place.projections) + len(projections) <= _MAX_REBORROW_PROJECTIONS
 			loans.add(replace(
 				ln,
 				place=Place(ln.place.base, ln.place.projections + projections) if exact else ln.place,
 				kind=ln.kind if is_mut else LoanKind.SHARED,
 				inside=not exact,
 			))
-		return loans
+		if not refs and place.projections and starts_at_ref:
+			return loans  # A path whose types are not known.
+		if not refs:
+			# A reference to the storage of the binding: what the binding borrows is behind it.
+			return set() if flat else {replace(ln, behind=True) for ln in loans}
+		if len(refs) > 1:
+			loans = self._loans_behind(loans, keep=refs[-1][1] is not False)
+		return {ln for ln in loans if not (flat and ln.behind)}
+
+	@staticmethod
+	def _loans_behind(loans: Set[Loan], *, keep: bool) -> Set[Loan]:
+		"""
+		The loans of what is reached through a reference stored behind a value that has `loans`.
+
+		How far behind is not recorded, so what is found there may lead further.  A shared reference that was read out of a
+		place does not depend on the place any more; with `keep` the loans of the place itself stay.
+		"""
+		found = {replace(ln, behind=far) for ln in loans if ln.behind for far in (False, True)}
+		return found | {ln for ln in loans if keep and not ln.behind}
 
 	def _carried_loans(self, state: _FlowState, expr: Optional[H.HExpr]) -> Set[Loan]:
 		"""
-		The loans that the reference (`&T` or `Optional<&T>`) produced by `expr` depends on.
+		The loans that the references in the value of `expr` depend on.
 
-		A binding that receives the value takes them over (`_bind_loans`).  Called after `expr` was checked.  A reference
-		returned by an ordinary call is not tracked, except `Optional<&mut T>`, which borrows the receiver or first argument.
+		A binding that receives the value takes them over (`_bind_loans`).  Called after `expr` was checked.  The result of
+		a call depends on what the callee returns (`_call_result_loans`).
 		"""
 		if expr is None:
 			return set()
@@ -1615,33 +1754,41 @@ class BorrowChecker:
 			return self._carried_loans(state, expr.expr.subject)
 		place = place_from_expr(expr, base_lookup=self.base_lookup)
 		if place is not None:
-			# Reading a reference: `r`, or `*rr` with `rr: & &T`.
-			if not self._is_ref_binding_id(place.base.local_id) or any(not isinstance(p, DerefProj) for p in place.projections):
+			# Reading a reference, or a value that holds one: `r`, `*rr` with `rr: & &T`, `view.name`.
+			if not self._is_ref_binding_id(place.base.local_id):
 				return set()
-			value_ty = self._type_of_place(place)
+			value_ty = self._type_of_expr(expr, place)
 			if value_ty is not None and not self._is_ref_value_type(value_ty):
 				return set()
-			return {replace(ln, inside=ln.inside or bool(place.projections)) for ln in state.loans if ln.ref_binding_id == place.base.local_id}
+			loans = {replace(ln, inside=ln.inside or bool(place.projections)) for ln in state.loans if ln.ref_binding_id == place.base.local_id}
+			if self._references_to_place(place):
+				loans = self._loans_behind(loans, keep=value_ty is None or self._holds_mut_ref(value_ty))
+			return loans
 		if isinstance(expr, H.HTernary):
 			return self._carried_loans(state, expr.then_expr) | self._carried_loans(state, expr.else_expr)
 		if id(expr) in self._result_loans:
 			return self._result_loans[id(expr)] | (self._carried_loans(state, expr.attempt) if isinstance(expr, H.HTryExpr) else set())
-		if isinstance(expr, (H.HField, H.HIndex)):
-			return self._carried_loans(state, expr.subject)
-		parts = self._literal_operands(expr)
-		if isinstance(expr, H.HCall) and self._call_info_is_constructor(expr):
-			parts = [*expr.args, *(kw.value for kw in expr.kwargs)]
-		if parts:
+		if isinstance(expr, (H.HField, H.HIndex)) or (isinstance(expr, H.HUnary) and expr.op is H.UnaryOp.DEREF):
+			# Read out of a value that is not stored anywhere: `b.view().name`, `*b.view_ref()`.
+			value_ty = self._type_of_expr(expr, None)
+			if value_ty is not None and not self._is_ref_value_type(value_ty):
+				return set()
+			return self._carried_loans(state, expr.expr if isinstance(expr, H.HUnary) else expr.subject)
+		constructs = isinstance(expr, H.HCall) and self._call_info_is_constructor(expr)
+		parts = [*expr.args, *(kw.value for kw in expr.kwargs)] if constructs else self._literal_operands(expr)
+		if parts or constructs:
 			return {ln for part in parts for ln in self._carried_loans(state, part)}
 		if self._boxed_borrows(expr):
 			return self._boxed_loans(state, expr)
+		if isinstance(expr, (H.HCall, H.HMethodCall, H.HInvoke)) and self.borrow_facts is not None:
+			return self._call_result_loans(state, expr)
 		if isinstance(expr, H.HCall) and expr.origin == "for_iter":
-			return {replace(ln, inside=True, by_iterator=True) for ln in self._iterated_loans(state, expr.args[0])}
+			return {replace(ln, inside=True) for ln in self._iterated_loans(state, expr.args[0])}
 		if isinstance(expr, H.HCall) and expr.origin == "for_next":
 			# The item borrows what the loop runs over.
 			iterator = expr.args[0].subject if isinstance(expr.args[0], H.HBorrow) else expr.args[0]
 			place = place_from_expr(iterator, base_lookup=self.base_lookup)
-			return {replace(ln, by_iterator=False) for ln in state.loans if place is not None and ln.ref_binding_id == place.base.local_id}
+			return {ln for ln in state.loans if place is not None and ln.ref_binding_id == place.base.local_id}
 		source: Optional[H.HExpr] = None
 		is_mut = False
 		if isinstance(expr, H.HMethodCall) and expr.borrows_receiver:
@@ -1657,6 +1804,74 @@ class BorrowChecker:
 			return {replace(ln, inside=True) for ln in self._carried_loans(state, source)} if source is not None and not is_mut else set()
 		direct = Loan(place=place, kind=LoanKind.MUT if is_mut else LoanKind.SHARED, origin_span=self._best_effort_expr_span(expr), inside=True)
 		return {direct} | {replace(ln, inside=True) for ln in self._loans_through_ref(state, place, is_mut=is_mut)}
+
+	def _type_of_expr(self, expr: H.HExpr, place: Optional[Place]) -> Optional[TypeId]:
+		"""The type of an expression; `place` is the one it names, if any."""
+		if place is not None and not place.projections:
+			# The body of a lambda sees a variable captured by borrow as a reference; the place is the variable.
+			return self.fn_types.get(place.base)
+		ty = self.expr_types.get(expr.node_id) if self.expr_types else None
+		return ty if ty is not None or place is None else self._type_of_place(place)
+
+	def _call_result_loans(self, state: _FlowState, call: H.HExpr) -> Set[Loan]:
+		"""
+		The loans that the result of `call` depends on: `val r = b.text();` borrows `b` for as long as `r` is used.
+
+		The origin analysis says which operands the callee can return a reference into, or a reference out of
+		(`CallSource`); this finds the places behind them.  An `&mut` in the result keeps the place borrowed `&mut`, a
+		result with shared references only `&`, also when the callee took the operand by `&mut`.
+		"""
+		info = self._call_info_for_expr(call)
+		result_ty = info.sig.user_ret_type if info is not None else self._type_of_expr(call, None)
+		if result_ty is None or not self._is_ref_value_type(result_ty):
+			return set()
+		if id(call) not in self.borrow_facts.call_sources:
+			raise _CheckerDefect("the origin analysis has no answer for what the result of this call borrows", self._best_effort_expr_span(call))
+		result_mut = self._holds_mut_ref(result_ty)
+		leads_further = self._refs_lead_to_refs(result_ty)
+		span = self._best_effort_expr_span(call)
+		loans: Set[Loan] = set()
+		for source in self.borrow_facts.call_sources[id(call)][1]:
+			given = self._operand_loans(state, source, span, is_mut=result_mut and source.by_mut)
+			if source.points or source.through:
+				# `through`: reached by a `&mut` or a raw pointer in the operand, it is valid only while nobody else uses that.
+				loans |= given
+			if source.holds:
+				loans |= self._loans_behind(given, keep=False)
+		return {replace(ln, inside=True, origin_span=span, kind=ln.kind if result_mut else LoanKind.SHARED) for ln in loans if leads_further or not ln.behind}
+
+	def _operand_loans(self, state: _FlowState, source: CallSource, span: Span, *, is_mut: bool) -> Set[Loan]:
+		"""The loans of the value that the callee gets for an operand: a place that is passed by reference is borrowed."""
+		operand = source.operand.subject if isinstance(source.operand, H.HBorrow) else source.operand
+		place = place_from_expr(operand, base_lookup=self.base_lookup)
+		ty = self._type_of_expr(operand, place)
+		is_ref = not isinstance(source.operand, H.HBorrow) and ty is not None and self.type_table.get(ty).kind is TypeKind.REF
+		if is_ref or not source.by_ref:
+			loans = self._carried_loans(state, source.operand)
+			if place is not None and is_ref and self.type_table.get(ty).ref_mut:
+				# `p.text()` with `p: &mut B`: no write through `p` while the result is used.
+				loans = loans | {Loan(place=place.with_projection(DerefProj()), kind=LoanKind.MUT if is_mut else LoanKind.SHARED, origin_span=span)}
+			return loans
+		if place is None:
+			# A temporary, or a place in what a temporary points at.
+			root = self._temporary_root(operand)
+			held = self._carried_loans(state, root)
+			return {replace(ln, behind=far) for ln in held for far in ((True,) if root is operand else (False, True))}
+		loans = self._loans_through_ref(state, place, is_mut=True)
+		if not self._leads_through_ref(place, shared_only=True):
+			loans = loans | {Loan(place=place, kind=LoanKind.MUT if is_mut else LoanKind.SHARED, origin_span=span)}
+		return loans
+
+	@staticmethod
+	def _temporary_root(expr: H.HExpr) -> H.HExpr:
+		"""The value that a field, an element or a dereference is read from: `f()` in `(*f()).name[0]`."""
+		while True:
+			if isinstance(expr, (H.HField, H.HIndex)):
+				expr = expr.subject
+			elif isinstance(expr, H.HUnary) and expr.op is H.UnaryOp.DEREF:
+				expr = expr.expr
+			else:
+				return expr
 
 	def _iterated_loans(self, state: _FlowState, source: H.HExpr) -> Set[Loan]:
 		"""The loans of what a `for` loop runs over; an iterable passed by value has none."""
@@ -1800,7 +2015,10 @@ class BorrowChecker:
 			# A binding without any use stays borrowed to the end of its lexical scope; `_`-prefixed names are treated as
 			# intentionally discarded and do not keep a borrow alive past the statement.
 			name = self.binding_names.get(rid) if self.binding_names is not None else None
-			if rid not in used and not (isinstance(name, str) and name.startswith("_")):
+			if self._destructor_reads_borrow(rid):
+				self._read_when_destroyed.add(rid)
+				self._unused_ref_scopes[rid] = frozenset(min((s for s in scopes if def_block in s), key=len))
+			elif rid not in used and not (isinstance(name, str) and name.startswith("_")):
 				self._unused_ref_scopes[rid] = frozenset(min((s for s in scopes if def_block in s), key=len))
 
 	def _find_use(self, flow: _Flow, start: int, step: Optional[int], rid: int) -> Optional[Span]:
@@ -2876,6 +3094,7 @@ class BorrowChecker:
 			# move, so the type checker rejects `match h.field` when the
 			# field is not Copy (`E_OWNED_FIELD_COPY`).
 			_scrut_place = place_from_expr(expr.scrutinee, base_lookup=self.base_lookup)
+			consumed: Optional[int] = None
 			if _scrut_place is not None and not _scrut_place.projections:
 				_scrut_ty = self._type_of_place(_scrut_place)
 				if _scrut_ty is not None:
@@ -2884,8 +3103,12 @@ class BorrowChecker:
 						self._force_move_place_use_implicit(
 							state, _scrut_place, getattr(expr, "loc", Span())
 						)
+						consumed = _scrut_place.base.local_id
 			live_after_match = self._live_after_nested(expr)
 			carried_loans = self._carried_loans(state, expr.scrutinee)
+			if consumed is not None and consumed in self._read_when_destroyed:
+				# The arms have the value now.
+				state.loans = {ln for ln in state.loans if ln.ref_binding_id != consumed}
 			new_loans = set(state.loans) - pre_scrut_loans
 			any_mut_loan = any(ln.kind is LoanKind.MUT for ln in new_loans)
 			any_escape = False
@@ -2983,6 +3206,11 @@ class BorrowChecker:
 		for operand in operands:
 			self._visit_expr(state, operand, consume=False, escapes=False)
 			held |= self._hold_operand(state, operand)
+			operand_ty = self._type_of_expr(operand, None)
+			if isinstance(expr, H.HFString) and isinstance(operand, (H.HCall, H.HMethodCall)) and operand_ty is not None and not self._type_may_hold_ref(operand_ty):
+				# `f"{bump(r)} {b.n}"`: the last use of `r` is over when the call has returned an owned value.
+				ended = set(self._ref_binding_ids_in_expr(operand)) - self._live_after_nested(operand)
+				state.loans = {ln for ln in state.loans if ln.ref_binding_id not in ended or ln.ref_binding_id in self._read_when_destroyed}
 		state.loans = state.loans - held
 		# Literals and names of functions and types need no action.
 
@@ -3057,8 +3285,11 @@ class BorrowChecker:
 
 		Judges the loans that are known for the value (`_carried_loans`).  The place must hold the referent itself: not
 		reached through a reference, and, for a reference that a call made from the place (`inside`), of a type that cannot
-		hold a reference or pointer to something else.
+		hold a reference or pointer to something else.  The value of an expression statement is dropped before the locals
+		are: `unsafe { val b = make(); b.text() };` (the origin analysis makes the same exception).
 		"""
+		if id(owner) in self._discarded_values:
+			return
 		owner_ty = self.expr_types.get(owner.node_id) if self.expr_types else None
 		if owner_ty is not None and self.type_table.contains_ref(owner_ty) is ContainsRef.NO:
 			# A plain value read through a reference: `{ val a = ...; (match 1 { default => { &a } }).n }`.
@@ -3252,6 +3483,7 @@ class BorrowChecker:
 									self._bind_loans(state, int(bid), reborrowed)
 								if tgt_place is not None:
 									self._set_state(state, tgt_place, PlaceState.VALID)
+								self._end_loans_behind_rebound_ref(state, Place(self._base_for_binding(bid)))
 								self._drop_dead_ref_bound_loans(state)
 								self._add_throw_exits(block, state)
 								continue
@@ -3265,8 +3497,12 @@ class BorrowChecker:
 							tgt_span = Span.from_loc(tgt_span)
 						if tgt_span.line is None and self._current_stmt_span is not None and self._current_stmt_span.line is not None:
 							tgt_span = self._current_stmt_span
+						self._end_loans_behind_rebound_ref(state, tgt_place)
 						if not self._reject_write_through_moved_ref(state, tgt_place, tgt_span) and self._reject_write_while_borrowed(state, tgt_place, tgt_span):
 							self._set_written(state, tgt_place)
+						if tgt_place.projections and self._is_ref_binding_id(tgt_place.base.local_id) and self._reference_to_place(tgt_place) is None:
+							# `view.name = b.text();`: `view` borrows `b` as well from here on.
+							self._bind_loans(state, tgt_place.base.local_id, self._carried_loans(state, stmt.value))
 					else:
 						tgt_span = getattr(stmt.target, "loc", None)
 						if not isinstance(tgt_span, Span):
@@ -3298,6 +3534,7 @@ class BorrowChecker:
 							self._report_lambda_escape_if_borrowed(stmt.value, span=getattr(stmt.value, "loc", Span()))
 						self._consume_expr(state, stmt.value, escapes=False)
 				elif isinstance(stmt, H.HExprStmt):
+					self._discarded_values.add(id(stmt.expr))
 					self._eval_temporary(state, stmt.expr)
 				elif isinstance(stmt, H.HThrow):
 					self._consume_expr(state, stmt.value, escapes=False)
@@ -3321,6 +3558,9 @@ class BorrowChecker:
 				self._current_live_after = self._ref_live_out[block.id]
 				self._later_use = partial(self._find_use, self._flow, block.id, len(block.statements))
 				self._statement_loans = set(state.loans)
+				cond_span = self._best_effort_expr_span(term.cond)
+				if cond_span.line is not None:
+					self._current_stmt_span = cond_span
 				self._eval_temporary(state, term.cond)
 			# return/throw values were evaluated (and temp-borrow dropped) in the stmt loop
 			if term and term.kind == "throw":
@@ -3369,9 +3609,11 @@ class BorrowChecker:
 		self._caught_errors_by_block = {}
 		self._collect_caught_errors(block)
 		self._synthetic_ref_binding_ids.clear()
+		self._read_when_destroyed.clear()
 		# A callback holds what its lambda borrows borrowed as a reference does, up to its last use.
 		self._synthetic_ref_binding_ids.update(int(stmt.binding_id) for stmt in iter_hir_walk(block) if isinstance(stmt, H.HLet) and stmt.binding_id is not None and self._boxed_borrows(stmt.value))
 		self._result_loans.clear()
+		self._discarded_values.clear()
 		self._capture_diagnostics.clear()
 		self._next_block_id = 0
 		# Parameters are initialized at function entry, and so is what a lambda body captured.
@@ -3387,9 +3629,9 @@ class BorrowChecker:
 				entry_state.loans.add(Loan(place=place, kind=LoanKind.SHARED, origin_span=cap.span))
 		try:
 			self._run_flow(block, entry_state, {_EXIT_NEXT: set()}, {}, nested=False)
-		except _NotConverged as err:
-			span = next((stmt.loc for stmt in block.statements if getattr(getattr(stmt, "loc", None), "line", None) is not None), Span())
-			message = f"internal compiler error: the borrow checker's analysis '{err.analysis}' did not converge in function '{self.fn_name or '<unknown>'}'; this is a defect of the compiler, not of the program: please report it with the source of this function"
+		except _CheckerDefect as err:
+			span = err.span if err.span is not None and err.span.line is not None else next((stmt.loc for stmt in block.statements if getattr(getattr(stmt, "loc", None), "line", None) is not None), Span())
+			message = f"internal compiler error: {err.what} in function '{self.fn_name or '<unknown>'}'; this is a defect of the compiler, not of the program: please report it with the source of this function"
 			return [Diagnostic(message=message, severity="error", phase="borrowcheck", span=span)]
 		return self.diagnostics
 
@@ -3524,6 +3766,14 @@ class BorrowChecker:
 				if isinstance(stmt, (H.HBlock, H.HUnsafeBlock)):
 					# Inline nested blocks so move/borrow tracking sees desugared constructs.
 					inner = stmt.block if isinstance(stmt, H.HUnsafeBlock) else stmt
+					if any(isinstance(s, H.HLet) and s.binding_id is not None and self._destructor_reads_borrow(int(s.binding_id)) for s in inner.statements):
+						# A destructor at the end of the block uses a borrow, so the block needs blocks of its own in the CFG.
+						before = [*prefix, *stmts[:idx]] if nested else []
+						rest_entry, rest_ids = build(stmts[idx + 1 :], cont, brk, cnt, handlers, [*before, stmt] if nested else [])
+						inner_entry, inner_ids = build(inner.statements, rest_entry, brk, cnt, handlers, before)
+						bb.terminator = Terminator(kind="jump", targets=[inner_entry])
+						ids.extend([*rest_ids, *inner_ids])
+						break
 					stmts = stmts[:idx] + inner.statements + stmts[idx + 1 :]
 					continue
 				if isinstance(stmt, (H.HIf, H.HLoop, H.HTry)):

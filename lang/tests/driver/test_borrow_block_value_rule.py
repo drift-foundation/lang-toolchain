@@ -47,7 +47,14 @@ pub fn main() nothrow -> Int { val a = Handle(tag = 42); val g = try boomh(a, tr
 
 
 def _check_without_the_origin_analysis(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, body: str) -> tuple[int, list[str]]:
-	monkeypatch.setattr(driftc, "analyze_ref_origins", lambda *args, **kwargs: [])
+	# The analysis still runs: the borrow checker needs what it found out (`borrow_facts_out`). Only its errors are dropped.
+	analyze = driftc.analyze_ref_origins
+
+	def without_errors(*args: object, **kwargs: object) -> list:
+		analyze(*args, **kwargs)
+		return []
+
+	monkeypatch.setattr(driftc, "analyze_ref_origins", without_errors)
 	src = tmp_path / "main.drift"
 	src.write_text(_PRELUDE + body, encoding="utf-8")
 	rc = driftc.main(["--stdlib-root", str(stdlib_root()), "--allow-unsafe", str(src), "--test-build-only"])

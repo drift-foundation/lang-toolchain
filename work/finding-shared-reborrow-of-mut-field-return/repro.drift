@@ -1,0 +1,13 @@
+module main;
+
+struct W { pub m: &mut Array<Int> }
+
+implement W {
+	pub fn arr(self: &W) nothrow -> &Array<Int> { return &*self.m; }
+}
+
+pub fn main() nothrow -> Int {
+	var xs = [1];
+	val w = W(m = &mut xs);
+	return w.arr().len() - 1;
+}

@@ -1,0 +1,11 @@
+module main;
+import std.console as console;
+struct B { pub s: String }
+implement B { pub fn text(self: &B) nothrow -> &String { return &self.s; } }
+struct Log { pub last: &String }
+implement Log { pub fn note(self: &mut Log, s: &String) nothrow -> Void { self.last = s; } }
+fn make(a: String) nothrow -> B { return B(s = a + " a long enough heap string"); }
+fn pushed() nothrow -> Int { val a = make("0"); val b = make("1"); var rs = [a.text()]; rs.push(b.text()); val z = move b; console.println(f"{*rs[1]}"); return z.s.byte_length(); }
+fn noted() nothrow -> Int { val a = make("0"); val b = make("1"); var log = Log(last = a.text()); log.note(b.text()); val z = move b; console.println(f"{*log.last}"); return z.s.byte_length(); }
+fn through_ref() nothrow -> Int { val a = make("0"); val b = make("1"); var log = Log(last = a.text()); val p = &mut log; p.last = b.text(); val z = move b; console.println(f"{*log.last}"); return z.s.byte_length(); }
+pub fn main() nothrow -> Int { return pushed() + noted() + through_ref(); }

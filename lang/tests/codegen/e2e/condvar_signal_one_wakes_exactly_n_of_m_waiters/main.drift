@@ -35,8 +35,7 @@ fn make_waiter(cv_arc: core.Arc<conc.Condvar>, pred_lock: core.Arc<conc.Mutex<Bo
 	val c1 = c_arc.clone();
 	return conc.spawn_cb(core.callback0(| | captures(move cv1, move m1, move c1) nothrow => {
 		var g = m1.get().lock();
-		val v = g.get_mut();
-		while not *v {
+		while not *g.get_mut() {
 			match cv1.get().wait(g) {
 				core.Result::Ok(_) => { },
 				core.Result::Err(e) => {

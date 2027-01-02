@@ -43,9 +43,28 @@ fn _outer(st: &mut rt.ScopedStack<String>) nothrow -> Int {
 	return 0;
 }
 
-fn _drained(st: &mut rt.ScopedStack<String>) nothrow -> Int {
-	val g = st.push("a" + "b");
-	match st.pop() {
+struct State { s: rt.ScopedStack<String> }
+
+fn _enter() nothrow -> Optional<rt.ScopeGuard<String>> {
+	match rt.get_mut<type State>(rt.thread_registry()) {
+		Some(t) => { return Optional::Some(t.s.push("a" + "b")); },
+		None => { return Optional::None(); }
+	}
+}
+
+fn _pop() nothrow -> Optional<String> {
+	match rt.get_mut<type State>(rt.thread_registry()) {
+		Some(t) => { return t.s.pop(); },
+		None => { return Optional::None(); }
+	}
+}
+
+// A stack in the registry can be drained while a guard of it is alive, because the compiler does not track references
+// from a registry; a local one is borrowed by the guard.
+fn _drained() nothrow -> Int {
+	val _ = rt.thread_registry().set<type State>(State(s = rt.scoped_stack<type String>()));
+	val g = _enter();
+	match _pop() {
 		Some(v) => {
 			if v.len != 2 {
 				return 8;
@@ -65,7 +84,7 @@ pub fn main() nothrow -> Int {
 	if not st.is_empty() {
 		return 10;
 	}
-	val rc2 = _drained(st);
+	val rc2 = _drained();
 	if rc2 != 0 {
 		return rc2;
 	}

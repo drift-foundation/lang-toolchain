@@ -2,12 +2,12 @@ module main;
 
 import std.runtime as rt;
 
-fn _with_inner(st: &mut rt.ScopedStack<Int>) nothrow -> Int {
-	val g2 = st.push(20);
-	if st.depth() != 2 {
+fn _with_inner(g1: &mut rt.ScopeGuard<Int>) nothrow -> Int {
+	val g2 = g1.push(20);
+	if g2.depth() != 2 {
 		return 10;
 	}
-	match st.peek() {
+	match g2.peek() {
 		Some(v4) => {
 			if *v4 != 20 {
 				return 11;
@@ -19,11 +19,11 @@ fn _with_inner(st: &mut rt.ScopedStack<Int>) nothrow -> Int {
 }
 
 fn _with_outer(st: &mut rt.ScopedStack<Int>) nothrow -> Int {
-	val g1 = st.push(10);
-	if st.depth() != 1 {
+	var g1 = st.push(10);
+	if g1.depth() != 1 {
 		return 4;
 	}
-	match st.peek() {
+	match g1.peek() {
 		Some(v) => {
 			if *v != 10 {
 				return 5;
@@ -31,13 +31,13 @@ fn _with_outer(st: &mut rt.ScopedStack<Int>) nothrow -> Int {
 		},
 		None => { return 6; }
 	}
-	match st.peek_mut() {
+	match g1.peek_mut() {
 		Some(v2) => {
 			*v2 = *v2 + 1;
 		},
 		None => { return 7; }
 	}
-	match st.peek() {
+	match g1.peek() {
 		Some(v3) => {
 			if *v3 != 11 {
 				return 8;
@@ -45,14 +45,14 @@ fn _with_outer(st: &mut rt.ScopedStack<Int>) nothrow -> Int {
 		},
 		None => { return 9; }
 	}
-	val inner_rc = _with_inner(st);
+	val inner_rc = _with_inner(g1);
 	if inner_rc != 0 {
 		return inner_rc;
 	}
-	if st.depth() != 1 {
+	if g1.depth() != 1 {
 		return 13;
 	}
-	match st.peek() {
+	match g1.peek() {
 		Some(v5) => {
 			if *v5 != 11 {
 				return 14;
@@ -60,18 +60,54 @@ fn _with_outer(st: &mut rt.ScopedStack<Int>) nothrow -> Int {
 		},
 		None => { return 15; }
 	}
-	match st.pop() {
-		Some(v6) => {
-			if v6 != 11 {
-				return 16;
+	return 0;
+}
+
+struct State { s: rt.ScopedStack<Int> }
+
+fn _enter() nothrow -> Optional<rt.ScopeGuard<Int>> {
+	match rt.get_mut<type State>(rt.thread_registry()) {
+		Some(t) => { return Optional::Some(t.s.push(10)); },
+		None => { return Optional::None(); }
+	}
+}
+
+fn _pop() nothrow -> Optional<Int> {
+	match rt.get_mut<type State>(rt.thread_registry()) {
+		Some(t) => { return t.s.pop(); },
+		None => { return Optional::None(); }
+	}
+}
+
+// A direct pop while the guard is alive gives the value as it was changed through the guard.  The stack is in the
+// registry, whose references the compiler does not track: a local one is borrowed by the guard.
+fn _popped_directly() nothrow -> Int {
+	val _ = rt.thread_registry().set<type State>(State(s = rt.scoped_stack<type Int>()));
+	match _enter() {
+		Some(entered) => {
+			var g = move entered;
+			match g.peek_mut() {
+				Some(v) => { *v = *v + 1; },
+				None => { return 21; }
+			}
+			match _pop() {
+				Some(v6) => {
+					if v6 != 11 {
+						return 22;
+					}
+				},
+				None => { return 17; }
+			}
+			if g.depth() != 0 {
+				return 18;
 			}
 		},
-		None => { return 17; }
+		None => { return 23; }
 	}
-	if not st.is_empty() {
-		return 18;
+	match _pop() {
+		Some(_v) => { return 24; },
+		None => { return 0; }
 	}
-	return 0;
 }
 
 fn _push_one(st: &mut rt.ScopedStack<Int>) nothrow -> Int {
@@ -95,8 +131,16 @@ fn run() nothrow -> Int {
 	if outer_rc != 0 {
 		return outer_rc;
 	}
+	match st.pop() {
+		Some(_v6) => { return 16; },
+		None => {}
+	}
 	if not st.is_empty() {
 		return 19;
+	}
+	val popped_rc = _popped_directly();
+	if popped_rc != 0 {
+		return popped_rc;
 	}
 	val one_rc = _push_one(st);
 	if one_rc != 0 {

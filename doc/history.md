@@ -3431,3 +3431,79 @@ as the start of a format specification.  Bind the result to a `val` first.
 unchanged, so neither `PAYLOAD_VERSION` nor `DRIFT_RT_ABI_VERSION` changes.
 
 Tests: `lang/tests/driver/test_qualified_call_of_imported_trait.py`.
+
+### What a reference borrows, and for how long
+
+**LANGUAGE_BUG: a value could be changed, moved or freed while a reference that a call had returned
+was in use (use after free in safe code).**  With `fn text(self: &B) nothrow -> &String { return &self.s; }`,
+`val r = b.text(); b = make("2"); .. *r ..` printed the string of the new value, and
+`val r = same(xs[0]); xs = [1]; return *r;` read freed memory.  The borrow checker ended the loans
+of a call with the call, although its result carries them.  The rule is now written down: spec §3.10
+(new), §4.9 and §8.3.
+
+- **The result of a call** borrows the arguments that the called function can return a reference into,
+  or out of, for as long as the result is used.  A change or move before the last use is rejected with
+  the messages that `val r = &b.s;` already gave: `cannot write to 'b' while it is borrowed`,
+  `cannot move 'b' while borrowed`, `cannot take mutable borrow while borrow active on 'b'`.  The
+  bodies decide, as for the return rule (`stage1/ref_origins.py`): `m.get(k)` borrows `m`, not `k`, and an
+  owned result borrows nothing.  This holds for methods, free and generic functions, interface
+  methods, function values and lambdas.
+- **Callables in a parameter.**  What `f` returns in `fn use_it(f: Fn(&Int) nothrow -> &Int)` is not known there: the
+  result of `f(a[0])` borrows every argument that a reference of its type can come out of.
+- **Through a `&mut` or a raw pointer.**  A reference reached through a `&mut` or a raw pointer inside an
+  argument keeps the argument itself borrowed: `val v = g.get_mut();` borrows the `MutexGuard` `g`,
+  `w.cur()` borrows `w` when `w` holds a `&mut` to what is returned, and `rt.downcast(b)` borrows the
+  box.  A shared reference that is only copied out (`deque_of_refs.pop_front()`) does not.  A guard that is
+  destroyed earlier than the variable which holds such a reference is rejected by the escape rules
+  (`cannot store a reference to 'g' in 'r': 'g' does not live as long as 'r'`).
+- **A value that holds a reference** (a struct, an `Optional` of one, an array, at any depth) keeps what it
+  borrows borrowed like a plain `&T` does, also when no call is involved: `val v = View(r = &b.s);`.  If
+  it holds an `&mut`, what that leads to cannot be read elsewhere either.
+- **Iterators and ranges** borrow their container like any other value, in a variable and in a `for` loop.
+  `for x in &xs { xs.push(*x); }`, `for x in &xs { xs[1] = 7; }`, and
+  `var it = m.iter(); m.insert(..); it.next()` compiled and stopped at run time, or went on over changed
+  elements; they are errors now.  A loop that is left after the change (`break`, `return`) is valid.  The
+  run-time check stays for a change that the compiler cannot see, such as one through a second
+  reference from a registry.
+- **Destructors.**  When the destructor of a value can read the reference, the value borrows until it is
+  destroyed, or moved away on every path: `val g = b.guard(); val z = move b;` is rejected also when `g` is
+  not used after it.
+- `p = ..` for a reference `p` no longer counts as a change of what `p` pointed at:
+  `val r = &p.s; p = same(c); .. *r ..` was rejected.
+- `share x` of a value whose type only names a reference (`Arc<Router<&Request>>`, whose router holds
+  callbacks) stays valid: a type argument is not a stored reference (§5.14.1).
+- A call for which the analysis has no answer is an internal compiler error, never "borrows nothing".
+
+**Not covered.**  (1) A reference that a callee stores through an argument (`refs.push(b.text())`), or that is
+stored through a local reference: the variable that receives it does not keep `b` borrowed.  (2) A reference that only an
+interface value or a value of a type variable holds: its type does not show it.  (3) An *unnamed* temporary with a
+destructor that reads a borrow: `val n = make_reader(xs[0]).get(); xs = [1];` is accepted, and the destructor
+runs at the end of the block.  Give such a value a name.  (4) References from the registries
+(`rt.get`, `rt.expect`): no value in the program owns their storage.
+
+**Migration.**  Finish with the result before the change: a smaller block, a copy (`val n = *b.num();`), or an
+owned value.
+
+- *Condition variables.*  Do not keep the `&mut` of the guard across the wait.  Instead of
+  `val v = g.get_mut(); while not *v { cv.wait(g); }` write
+
+  ```drift
+  while not *g.get_mut() { cv.wait(g); }
+  ```
+
+- *Containers changed in a loop.*  Collect the changes and make them after the loop, go through the
+  elements by index (`while i < xs.len() { xs[i] = ..; }`), use `for x in &mut xs { *x = ..; }` for element writes, or leave the
+  loop after the change.
+- *Iterators kept in a variable.*  Make a new one after the change.
+- *Guards, and other values with an `&mut` in them.*  What such a value borrows is used through it: while
+  `var g = st.push(..)` of a `std.runtime.ScopedStack` is alive, write `g.push(..)`, `g.peek()` and `g.depth()`, not
+  `st.depth()`, and `token.session.drops`, not `session.drops`.  Put a guard in a block of its own, or `move` it to its
+  consumer, before its referent is changed.
+
+The stdlib and the examples needed no change.  **Package format: `payload_version` 7.**  An origin summary says whether
+a result was reached through a `&mut` or a raw pointer.  A package built before has no such mark, and a
+call into it would borrow too little, so rebuild every package, those of earlier 0.41 builds included.  No
+runtime boundary changed: `DRIFT_RT_ABI_VERSION` stays 24.
+
+Tests: `lang/tests/driver/test_call_result_holds_borrow.py`, `test_iterator_changed_out_of_sight.py`,
+`test_package_result_keeps_argument_borrowed.py`, and `lang/tests/borrow_checker/test_call_without_borrow_fact.py`.

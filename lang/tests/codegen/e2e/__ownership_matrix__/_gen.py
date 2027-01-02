@@ -1178,15 +1178,16 @@ def _token_match_bind_reassignment_before_match() -> str:
 	{
 		var r: TokenMsg = TokenMsg::Payload(t = make_token(sess_old));
 		// Pre-reassignment: old token alive.
-		if sess_old.drops != 0 { return 1; }
+		match &r { TokenMsg::Payload(t) => { if t.session.drops != 0 { return 1; } }, default => { return 1; } }
 		r = TokenMsg::Payload(t = make_token(sess_new));
 		// Post-reassignment: old token dropped (sess_old.drops == 1),
-		// new token alive (sess_new.drops == 0).  Exercises the
+		// new token alive (drops == 0, read through the token, which
+		// borrows sess_new as long as it lives).  Exercises the
 		// MoveOut-zero-then-StoreLocal hardening in string_arc.py —
 		// the drop-before-overwrite must fire on the OLD value, not
 		// on the synthesized zero bytes.
 		if sess_old.drops != 1 { return 2; }
-		if sess_new.drops != 0 { return 3; }
+		match &r { TokenMsg::Payload(t) => { if t.session.drops != 0 { return 3; } }, default => { return 3; } }
 		match r {
 			TokenMsg::Payload(v) => {
 				if sess_new.drops != 0 { return 4; }
@@ -1265,15 +1266,15 @@ def _token_match_bind_value_producing_match() -> str:
 			// Crucial assertion: the returned Token is live; destroy
 			// has NOT fired.  If the compiler incorrectly dropped `v`
 			// at arm-end (instead of moving it into `returned`), this
-			// would already read sess.drops == 1.
-			if sess.drops != 0 { return 1; }
-			// Default arm was not taken → fallback session untouched.
-			if sess_fb.drops != 0 { return 2; }
+			// would already read drops == 1.  (`returned` may borrow
+			// either session, so both are read after it is gone.)
+			if returned.session.drops != 0 { return 1; }
 		}
 		// `returned` scope-dropped here → destroy fires once.
 		if sess.drops != 1 { return 3; }
 		// Scrutinee `m` was consumed by the Payload arm's move; its
 		// scope-drop below reads the tombstone bytes and is a no-op.
+		// The default arm was not taken: the fallback session is untouched.
 		if sess_fb.drops != 0 { return 4; }
 	}
 	// Post-scrutinee-scope: tombstone route means sess.drops stays 1.
@@ -1448,7 +1449,7 @@ def token_site_struct_ctor(shape: str) -> str:
     decls, access = token_access(shape)
     return f"""	{{
 {decls}		val bag: TokenBag = TokenBag(t = {access});
-		if sess.drops != 0 {{ return 1; }}
+		if bag.t.session.drops != 0 {{ return 1; }}
 	}}
 """
 
@@ -1488,7 +1489,7 @@ def token_site_return_value(shape: str) -> str:
     # wrapping block.
     return f"""	{{
 		val v: Token = produce_{shape}(sess);
-		if sess.drops != 0 {{ return 1; }}
+		if v.session.drops != 0 {{ return 1; }}
 	}}
 """
 
@@ -1503,7 +1504,7 @@ def token_site_local_assign(shape: str) -> str:
 		var dst_sess: Session = Session(drops = 0);
 		var dst: Token = make_token(dst_sess);
 {decls}		dst = {access};
-		if sess.drops != 0 {{ return 1; }}
+		if dst.session.drops != 0 {{ return 1; }}
 	}}
 """
 

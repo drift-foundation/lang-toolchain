@@ -338,7 +338,7 @@ def test_operand_of_a_type_parameter_is_checked_per_instantiation(tmp_path: Path
 	src.write_text(_PRE + "fn swap_in<T>(r: &T, var x: T) nothrow -> Int { val old = mem.replace(x, *r); return 1; }\npub fn main() nothrow -> Int { val a = 1; val b = Res(n = 0); return swap_in(a, 2) + swap_in(b, Res(n = 1)); }\n", encoding="utf-8")
 	res = _compile(tmp_path, [str(src)])
 	assert res.returncode == 1 and res.stderr.count(_MOVE_OF_A_PLACE[1]) == 1, (res.returncode, res.stdout[-1500:], res.stderr[-1500:])
-	src.write_text(_REF_PRE + "fn use_it<T>(g: &Gen<T>) nothrow -> Int { return eat_any(g.v); }\npub fn main() nothrow -> Int { var c = Cell(n = 0); val a = Gen(v = &c); val b = Gen(v = &mut c); return use_it(a) + use_it(b); }\n", encoding="utf-8")
+	src.write_text(_REF_PRE + "fn use_it<T>(g: &Gen<T>) nothrow -> Int { return eat_any(g.v); }\npub fn main() nothrow -> Int { val c = Cell(n = 0); var d = Cell(n = 0); val a = Gen(v = &c); val b = Gen(v = &mut d); return use_it(a) + use_it(b); }\n", encoding="utf-8")
 	res = _compile(tmp_path, [str(src)])
 	assert res.returncode == 1 and res.stderr.count("cannot copy field 'g.v' through a reference: type 'RefMut<Cell>' is not Copy (reborrow it with &*g.v)") == 1, (res.returncode, res.stdout[-1500:], res.stderr[-1500:])
 

@@ -311,9 +311,16 @@ def _user_main_ir(ir: str) -> str:
 	return "\n".join(out)
 
 
+# These programs read `sess` while an unnamed temporary whose destructor uses `sess` is still alive: a temporary is
+# released at the end of its block.  The borrow checker rejects the read in the explicit form (spec 3.10).  Both forms
+# become valid, with different drop counts, once a temporary is released at the end of its statement.
+_TEMP_LIVES_TO_BLOCK_END = pytest.mark.xfail(strict=True, raises=AssertionError, reason="056: an unnamed temporary with a destructor is released at the end of its block, not of its statement")
+
+
 # --- R-2 whole-call baseline (unchanged D5 gate) -------------------------
 
 
+@_TEMP_LIVES_TO_BLOCK_END
 def test_r2_programmatic_baseline_full_pipeline_plain_and_memcheck(tmp_path: Path) -> None:
 	"""Baseline (source_written=False, explicit whole-call shape) compiles
 	through the full pipeline and EXECUTES with the pinned drop behavior;
@@ -325,6 +332,7 @@ def test_r2_programmatic_baseline_full_pipeline_plain_and_memcheck(tmp_path: Pat
 	_valgrind(binary)
 
 
+@_TEMP_LIVES_TO_BLOCK_END
 def test_r2_programmatic_baseline_full_pipeline_asan(tmp_path: Path) -> None:
 	"""ASan/UBSan half of the gate for the same baseline binary."""
 	archive = _rt_archive("asan_ubsan")
@@ -359,10 +367,10 @@ _AB_CASES = [
 	("cf_field", _cf_program, _CF_BARE, _CF_EXPLICIT),
 	("idx_index", _idx_program, _IDX_BARE, _IDX_EXPLICIT),
 ]
+_AB_PARAMS = [pytest.param(*c, id=c[0], marks=[_TEMP_LIVES_TO_BLOCK_END] if c[0] == "cf_field" else []) for c in _AB_CASES]
 
 
-@pytest.mark.parametrize("label,builder,bare,explicit", _AB_CASES,
-                         ids=[c[0] for c in _AB_CASES])
+@pytest.mark.parametrize("label,builder,bare,explicit", _AB_PARAMS)
 def test_ab_ownership_parity_base_and_memcheck(tmp_path: Path, label, builder, bare, explicit) -> None:
 	"""Bare and programmatic explicit-baseline routes of the SAME shape
 	must produce the identical observable result and exactly-one-drop
@@ -387,8 +395,7 @@ def test_ab_ownership_parity_base_and_memcheck(tmp_path: Path, label, builder, b
 	_valgrind(expl_bin)
 
 
-@pytest.mark.parametrize("label,builder,bare,explicit", _AB_CASES,
-                         ids=[c[0] for c in _AB_CASES])
+@pytest.mark.parametrize("label,builder,bare,explicit", _AB_PARAMS)
 def test_ab_ownership_parity_asan(tmp_path: Path, label, builder, bare, explicit) -> None:
 	"""ASan/UBSan half: both routes are free of use-after-free / double
 	free on the owned payload (the exactly-one-drop proof for the

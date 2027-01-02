@@ -44,8 +44,7 @@ fn make_consumer(cv_arc: core.Arc<conc.Condvar>, s_arc: core.Arc<Shared>, slot: 
 		var consumed = 0;
 		while true {
 			var g = s1.get().counter.lock();
-			val c = g.get_mut();
-			while *c == 0 {
+			while *g.get_mut() == 0 {
 				// Check exit condition.  We must NOT hold the
 				// producer_done MutexGuard across the wait call —
 				// `wait` releases the counter guard `g` but cannot
@@ -64,6 +63,7 @@ fn make_consumer(cv_arc: core.Arc<conc.Condvar>, s_arc: core.Arc<Shared>, slot: 
 					core.Result::Err(_) => { return -91; }
 				}
 			}
+			val c = g.get_mut();
 			*c = *c - 1;
 			consumed = consumed + 1;
 		}

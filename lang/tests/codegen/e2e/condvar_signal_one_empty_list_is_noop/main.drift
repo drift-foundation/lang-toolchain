@@ -27,8 +27,7 @@ pub fn main() nothrow -> Int {
 	val m1 = pred_lock.clone();
 	var waiter = conc.spawn_cb(core.callback0(| | captures(move cv1, move m1) nothrow => {
 		var g = m1.get().lock();
-		val v = g.get_mut();
-		while not *v {
+		while not *g.get_mut() {
 			match cv1.get().wait(g) {
 				core.Result::Ok(_) => { },
 				core.Result::Err(_) => { return 91; }

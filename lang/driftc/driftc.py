@@ -138,7 +138,7 @@ from lang.driftc.stage1.call_info import CallInfo, CallSig, CallTarget, CallTarg
 from lang.driftc.call_contract import intrinsic_call_issues
 from lang.driftc.stage1.lambda_validate import validate_lambdas_non_retaining
 from lang.driftc.stage1.non_retaining_analysis import analyze_non_retaining_params
-from lang.driftc.stage1.ref_origins import TOOLCHAIN_PACKAGES, analyze_ref_origins, origin_summaries_problem, package_functions_to_check_again
+from lang.driftc.stage1.ref_origins import TOOLCHAIN_PACKAGES, BorrowFacts, analyze_ref_origins, origin_summaries_problem, package_functions_to_check_again
 from lang.driftc.stage1.shared_storage import ProgramView, SharedStorageChecker, check_shared_storage
 from lang.driftc.stage2 import HIRToMIR, make_builder, mir_nodes as M
 from lang.driftc.stage2.mir_lowering_error import MirLoweringError
@@ -2951,6 +2951,7 @@ class Pass1State:
 	visibility_provenance_by_id: dict  # int -> tuple[str, ...]
 	lambda_fn_specs: dict | None = None  # FunctionId -> LambdaFnSpec from Pass 1 type checker
 	pkg_unsafe_modules: set | None = None  # set[str] — package modules needing unsafe permission only
+	borrow_facts: "BorrowFacts | None" = None  # What the origin analysis of Pass 1 found, for the lambda bodies checked again
 
 
 def _format_param_drop_diagnostic(
@@ -3383,13 +3384,14 @@ def _lambda_body_captures(lam: H.HLambda) -> list[C.HCapture]:
 	return [cap if cap.span.line is not None else replace(cap, span=lam.loc) for cap in lam.captures]
 
 
-def _borrow_check_lambda_definitions(typed_fns, lambda_specs, signatures_by_id, semantic_world) -> list[Diagnostic]:
+def _borrow_check_lambda_definitions(typed_fns, lambda_specs, signatures_by_id, semantic_world, borrow_facts) -> list[Diagnostic]:
 	"""Check each lambda in the type environment of its definition, before choosing an output.
 
 	At this point node and binding ids are local to the enclosing named function. Keep its
 	type tables (including generic Copy bounds), but give every body its own flow state.
 	Stored function pointers have already replaced their lambdas in the HIR. Their specs
-	retain the original bodies and the call info partitioned out of the enclosing function.
+	retain the bodies, as the origin analysis walked them (`checked_lambda`), and the call
+	info partitioned out of the enclosing function.
 	"""
 	from lang.driftc.stage1.node_ids import iter_hir_walk
 
@@ -3415,7 +3417,7 @@ def _borrow_check_lambda_definitions(typed_fns, lambda_specs, signatures_by_id, 
 			for cap in captures:
 				kinds[cap.key.root_local] = PlaceKind.CAPTURE
 			view = replace(origin, body=body, binding_place_kind=kinds, call_info_by_callsite_id=call_info)
-			bc = BorrowChecker.from_typed_fn(view, type_table=table, signatures_by_id=signatures_by_id, semantic_world=semantic_world, lambda_captures=captures, lambda_expr=lam, outer_const_ids=const_ids)
+			bc = BorrowChecker.from_typed_fn(view, type_table=table, signatures_by_id=signatures_by_id, semantic_world=semantic_world, lambda_captures=captures, lambda_expr=lam, outer_const_ids=const_ids, borrow_facts=borrow_facts)
 			for diag in bc.check_block(body):
 				diags.append(diag if diag.span.line is not None else replace(diag, span=lam.loc))
 
@@ -3424,8 +3426,10 @@ def _borrow_check_lambda_definitions(typed_fns, lambda_specs, signatures_by_id, 
 	for spec in lambda_specs:
 		origin = typed_fns[spec.origin_fn_id]
 		# Settles the captures of the lambdas inside, as was done for the bodies of `typed_fns`.  Lowering reports their errors.
-		validate_lambdas_non_retaining(spec.lambda_expr, binding_types=origin.binding_types, type_table=table, copy_type_params=origin.copy_type_params)
-		check_tree(origin, spec.lambda_expr, spec.call_info_by_callsite_id)
+		# `checked_lambda` is the body that the origin analysis walked: its facts are about the calls in that one.
+		for body in (spec.lambda_expr, spec.checked_lambda):
+			validate_lambdas_non_retaining(body, binding_types=origin.binding_types, type_table=table, copy_type_params=origin.copy_type_params)
+		check_tree(origin, spec.checked_lambda, spec.call_info_by_callsite_id)
 	return diags
 
 
@@ -5956,9 +5960,11 @@ def compile_stubbed_funcs(
 	# One origin analysis checks the return and store rules of every function and of every lambda body written in one
 	# (`stage1/ref_origins.py`). The driver's Pass 1 has already run it when it hands over its typed functions. Here it
 	# also runs on a program with type errors, so that this entry point reports both kinds at once.
+	# What the results of calls borrow, for the borrow checker; with `pass1_state` the driver has run that check as well.
+	borrow_facts = pass1_state.borrow_facts if pass1_state is not None else BorrowFacts()
 	if pass1_state is None:
 		with _timed("ref_origins"):
-			type_diags.extend(analyze_ref_origins(typed_fns_by_id, signatures_by_id, type_table=shared_type_table, function_keys_by_fn_id=function_keys_by_fn_id, lenient=_has_error(type_diags), external_summaries=origin_summaries, lambda_specs=type_checker.lambda_fn_specs()))
+			type_diags.extend(analyze_ref_origins(typed_fns_by_id, signatures_by_id, type_table=shared_type_table, function_keys_by_fn_id=function_keys_by_fn_id, lenient=_has_error(type_diags), external_summaries=origin_summaries, lambda_specs=type_checker.lambda_fn_specs(), borrow_facts_out=borrow_facts))
 	if type_diags:
 		checked.diagnostics.extend(type_diags)
 	typevar_diags: list[Diagnostic] = []
@@ -6089,21 +6095,6 @@ def compile_stubbed_funcs(
 			type_table=shared_type_table,
 			semantic_world=semantic_world,
 		)
-		_bc_signatures = _nonretaining_sigs
-		borrow_diags: list[Diagnostic] = []
-		with _timed("borrow_check"):
-			for _fn_id, typed_fn in typed_fns_by_id.items():
-				bc = BorrowChecker.from_typed_fn(
-					typed_fn,
-					type_table=shared_type_table,
-					signatures_by_id=_bc_signatures,
-					enable_auto_borrow=True,
-					semantic_world=semantic_world,
-				)
-				borrow_diags.extend(bc.check_block(typed_fn.body))
-		if borrow_diags:
-			_assert_all_phased(borrow_diags, context="borrowcheck")
-			checked.diagnostics.extend(borrow_diags)
 
 	def _prove_instance_params() -> tuple[dict[FunctionId, FnSignature], dict[FunctionId, dict[int, object]]]:
 		"""Prove on the instances which callable parameters they do not keep.
@@ -6245,6 +6236,24 @@ def compile_stubbed_funcs(
 		checked.diagnostics.extend(check_shared_storage(source_fns, signatures_by_id, type_table=shared_type_table, semantic_world=semantic_world, package_body=package_body))
 	if not _has_error(checked.diagnostics):
 		_validate_instance_captures(checked.diagnostics)
+	# After the capture and storage checks, as in the driver's Pass 1. An `Arc` whose value holds a reference is the error
+	# to report, not that its handles, made in a library function, then borrow each other.
+	if _nonretaining_sigs is not None and not _has_error(checked.diagnostics):
+		borrow_diags: list[Diagnostic] = []
+		with _timed("borrow_check"):
+			for _fn_id, typed_fn in typed_fns_by_id.items():
+				bc = BorrowChecker.from_typed_fn(
+					typed_fn,
+					type_table=shared_type_table,
+					signatures_by_id=_nonretaining_sigs,
+					enable_auto_borrow=True,
+					semantic_world=semantic_world,
+					borrow_facts=borrow_facts,
+				)
+				borrow_diags.extend(bc.check_block(typed_fn.body))
+		if borrow_diags:
+			_assert_all_phased(borrow_diags, context="borrowcheck")
+			checked.diagnostics.extend(borrow_diags)
 	if any(d.severity == "error" for d in checked.diagnostics):
 		if return_checked:
 			if return_ssa:
@@ -6798,6 +6807,8 @@ def compile_stubbed_funcs(
 
 		The CLI already checked the definition. Check the concrete body again after specialization,
 		normalization and capture remapping, including for callers that enter directly at lowering."""
+		if borrow_facts is not None and borrow_facts.note_body is not None:
+			borrow_facts.note_body(typed_fn.fn_id, typed_fn)
 		bc = BorrowChecker.from_typed_fn(
 			typed_fn,
 			type_table=shared_type_table,
@@ -6807,6 +6818,7 @@ def compile_stubbed_funcs(
 			lambda_captures=_lambda_body_captures(lam) if lam is not None else (),
 			lambda_expr=lam,
 			outer_const_ids=captured_const_ids,
+			borrow_facts=borrow_facts,
 		)
 		found = bc.check_block(typed_fn.body)
 		_assert_all_phased(found, context="borrowcheck")
@@ -13383,13 +13395,14 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 	# returned or stored past what the reference points at (`stage1/ref_origins.py`). It covers the lambda bodies too. It
 	# runs after the capture checks above, which name an escaping callback more precisely.
 	_beyond_types: set[FunctionId] = set()
-	origin_diags = analyze_ref_origins(typed_fns, signatures_by_id_all, type_table=type_table, function_keys_by_fn_id=pass1_function_keys, external_summaries=_pkg_origin_summaries, package_functions=external_template_keys_by_fn_id, checked_again=_checked_again, lambda_specs=_lambda_specs_to_analyse(), summaries_out=_origin_summaries_out, beyond_types_out=_beyond_types)
+	_borrow_facts = BorrowFacts()
+	origin_diags = analyze_ref_origins(typed_fns, signatures_by_id_all, type_table=type_table, function_keys_by_fn_id=pass1_function_keys, external_summaries=_pkg_origin_summaries, package_functions=external_template_keys_by_fn_id, checked_again=_checked_again, lambda_specs=_lambda_specs_to_analyse(), summaries_out=_origin_summaries_out, beyond_types_out=_beyond_types, borrow_facts_out=_borrow_facts)
 	# A trait method called on a type variable in a function of a package: the summaries of the package cover what the
 	# parameter types say. For an implementation that does more than that, as only the analysis can tell, the bodies are
 	# needed too. Again until nothing is added: an implementation in a package may do more once its body is analysed here.
 	while _beyond_types and external_template_keys_by_fn_id and _check_package_functions_again(_beyond_types):
 		_origin_summaries_out.clear()
-		origin_diags = analyze_ref_origins(typed_fns, signatures_by_id_all, type_table=type_table, function_keys_by_fn_id=pass1_function_keys, external_summaries=_pkg_origin_summaries, package_functions=external_template_keys_by_fn_id, checked_again=_checked_again, lambda_specs=_lambda_specs_to_analyse(), checked_again_for_trait=True, summaries_out=_origin_summaries_out, beyond_types_out=_beyond_types)
+		origin_diags = analyze_ref_origins(typed_fns, signatures_by_id_all, type_table=type_table, function_keys_by_fn_id=pass1_function_keys, external_summaries=_pkg_origin_summaries, package_functions=external_template_keys_by_fn_id, checked_again=_checked_again, lambda_specs=_lambda_specs_to_analyse(), checked_again_for_trait=True, summaries_out=_origin_summaries_out, beyond_types_out=_beyond_types, borrow_facts_out=_borrow_facts)
 	if origin_diags:
 		_assert_all_phased(origin_diags, context="typecheck")
 		if args.json:
@@ -13681,10 +13694,11 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 			signatures_by_id=signatures_by_id_all,
 			enable_auto_borrow=True,
 			semantic_world=semantic_world,
+			borrow_facts=_borrow_facts,
 		)
 		borrow_diags.extend(bc.check_block(typed_fn.body))
 
-	borrow_diags.extend(_borrow_check_lambda_definitions(typed_fns, type_checker.lambda_fn_specs(), signatures_by_id_all, semantic_world))
+	borrow_diags.extend(_borrow_check_lambda_definitions(typed_fns, type_checker.lambda_fn_specs(), signatures_by_id_all, semantic_world, _borrow_facts))
 	if borrow_diags:
 		_assert_all_phased(borrow_diags, context="borrowcheck")
 		if args.json:
@@ -14528,6 +14542,7 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 			function_keys_by_fn_id=pass1_function_keys,
 			visibility_provenance_by_id=_p1_vis_prov_by_id,
 			lambda_fn_specs=dict(type_checker._lambda_fn_specs) if type_checker._lambda_fn_specs else None,
+			borrow_facts=_borrow_facts,
 		)
 		_events.phase_end("pre_csf_setup")
 		src_mir, checked_src, ssa_src = compile_stubbed_funcs(

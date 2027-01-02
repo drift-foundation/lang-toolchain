@@ -467,7 +467,7 @@ _BAD_PRIVATE_TRAIT = "has a `private_traits` entry this compiler cannot read; re
 
 
 @pytest.mark.parametrize("edit, problem", [
-	pytest.param(_as_version_3, "payload_version 3); this compiler reads only payload_kind 'provisional-dmir', payload_version 6: rebuild the package with this compiler", id="version_3"),
+	pytest.param(_as_version_3, "payload_version 3); this compiler reads only payload_kind 'provisional-dmir', payload_version 7: rebuild the package with this compiler", id="version_3"),
 	pytest.param(_without_list, "has no `struct_requires` list; rebuild the package with this compiler", id="no_list"),
 	pytest.param(_unreadable_entry, "has a `struct_requires` entry this compiler cannot read; rebuild the package with this compiler", id="unreadable_entry"),
 	pytest.param(_private_traits(lambda e: [None]), _BAD_PRIVATE_TRAIT, id="private_trait_null"),

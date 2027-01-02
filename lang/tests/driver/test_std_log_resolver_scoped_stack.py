@@ -154,7 +154,7 @@ pub fn main() nothrow -> Int {
 			val guard = mutst.ctx.push(move ctx);
 
 			// Sanity: depth should be 1 while guard is live.
-			if mutst.ctx.depth() != 1 { return 20; }
+			if guard.depth() != 1 { return 20; }
 
 			// Bare emit: ambient ctx from the stack is picked up.
 			logger.info("inside-request");

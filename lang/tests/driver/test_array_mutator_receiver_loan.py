@@ -354,8 +354,9 @@ def test_mutation_is_rejected_while_borrowed(tmp_path: Path, capsys: pytest.Capt
 
 
 def test_mutation_is_accepted_without_a_live_borrow(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+	# `range_mut()` borrows `xs`; a binding that is never used does so to the end of its scope, unless it is named `_..` (spec 3.10).
 	functions = {
-		**{f"unborrowed_{m}": _fn(f"unborrowed_{m}", f"{_XS}{code} return xs.len;") for m, code in _MUTATIONS.items()},
+		**{f"unborrowed_{m}": _fn(f"unborrowed_{m}", f"{_XS}{code.replace('val o', 'val _o')} return xs.len;") for m, code in _MUTATIONS.items()},
 		**{f"ended_{m}": _fn(f"ended_{m}", f"{_XS}val r = &xs[0]; val k = *r; {code} return k;") for m, code in _MUTATIONS.items()},
 		**{f"get_ended_{m}": _fn(f"get_ended_{m}", f"{_XS}val q = xs.get(0); val k = match q {{ Some(p) => {{ *p }}, None => {{ 0 }} }}; {code} return k;") for m, code in _MUTATIONS.items()},
 		**{site: _fn(site, body) for site, body in _ACCEPTED_SHAPES.items()},

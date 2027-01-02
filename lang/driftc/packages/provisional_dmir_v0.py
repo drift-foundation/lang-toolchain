@@ -61,8 +61,12 @@ from lang.driftc.traits.world import TraitKey, TypeKey, names_type_param, resolv
 #    `__lambda_fn_<function>.<N>`.  A version-5 package may hold a generic
 #    function whose lambda returns a reference to its own local: its summary
 #    does not say that the lambda was never checked.
+# 7: an entry of `origin_summaries` marks a result that leads through a `&mut`
+#    or a raw pointer inside an argument (atom `M`): such a result keeps the
+#    argument itself borrowed.  A version-6 package has no mark where one
+#    belongs, and a consumer would let the argument change under the result.
 PAYLOAD_KIND: str = "provisional-dmir"
-PAYLOAD_VERSION: int = 6
+PAYLOAD_VERSION: int = 7
 
 
 def payload_refusal(payload_kind: object, payload_version: object) -> str | None:

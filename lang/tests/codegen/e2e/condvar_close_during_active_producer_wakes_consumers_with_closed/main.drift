@@ -32,8 +32,7 @@ pub fn main() nothrow -> Int {
 		var consumed = 0;
 		while true {
 			var g = cnt1.get().lock();
-			val c = g.get_mut();
-			while *c == 0 {
+			while *g.get_mut() == 0 {
 				match cv1.get().wait<type Int>(g) {
 					core.Result::Ok(_) => { },
 					core.Result::Err(e) => {
@@ -49,6 +48,7 @@ pub fn main() nothrow -> Int {
 					}
 				}
 			}
+			val c = g.get_mut();
 			*c = *c - 1;
 			consumed = consumed + 1;
 		}
@@ -62,8 +62,7 @@ pub fn main() nothrow -> Int {
 		var consumed = 0;
 		while true {
 			var g = cnt2.get().lock();
-			val c = g.get_mut();
-			while *c == 0 {
+			while *g.get_mut() == 0 {
 				match cv2.get().wait<type Int>(g) {
 					core.Result::Ok(_) => { },
 					core.Result::Err(e) => {
@@ -79,6 +78,7 @@ pub fn main() nothrow -> Int {
 					}
 				}
 			}
+			val c = g.get_mut();
 			*c = *c - 1;
 			consumed = consumed + 1;
 		}

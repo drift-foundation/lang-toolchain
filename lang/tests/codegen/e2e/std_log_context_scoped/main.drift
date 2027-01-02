@@ -9,10 +9,10 @@ fn _with_ctx(main: &log.Logger, st: &mut rt.ScopedStack<log.LogContext>) nothrow
 	ctx.put("user", "u-1");
 	ctx.put("req", "r-1");
 	val g = st.push(move ctx);
-	if st.depth() != 1 {
+	if g.depth() != 1 {
 		return 2;
 	}
-	match st.peek() {
+	match g.peek() {
 		Some(top) => {
 			main.info("auth-start", top);
 			main.info("auth-failed", top, {"user": core.diagnostic_json_string("u-override"), "code": core.diagnostic_json_int(401)});

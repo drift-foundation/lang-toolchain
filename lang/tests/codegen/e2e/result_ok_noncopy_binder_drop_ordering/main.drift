@@ -43,8 +43,8 @@ pub fn main() nothrow -> Int {
 		core.Result::Err(_) => { return 10; },
 		core.Result::Ok(v) => {
 			var conn = move v;
-			if not alive { return 21; }
-			if drops != 0 { return 22; }
+			if not *conn.session.alive_flag { return 21; }
+			if *conn.session.drop_count != 0 { return 22; }
 			if not conn.session.state.reusable { return 23; }
 			if conn.session.state.autocommit_enabled { return 24; }
 			if conn.session.state.in_transaction { return 25; }

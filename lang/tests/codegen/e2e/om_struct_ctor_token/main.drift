@@ -44,7 +44,7 @@ fn scenario_hvar_move() nothrow -> Int {
 	{
 	val tok: Token = make_token(sess);
 		val bag: TokenBag = TokenBag(t = move tok);
-		if sess.drops != 0 { return 1; }
+		if bag.t.session.drops != 0 { return 1; }
 	}
 	// destination container scope-dropped above; destructor
 	// must have run exactly once.
@@ -55,7 +55,7 @@ fn scenario_hcall_rvalue() nothrow -> Int {
 	var sess: Session = Session(drops = 0);
 	{
 		val bag: TokenBag = TokenBag(t = make_token(sess));
-		if sess.drops != 0 { return 1; }
+		if bag.t.session.drops != 0 { return 1; }
 	}
 	// destination container scope-dropped above; destructor
 	// must have run exactly once.

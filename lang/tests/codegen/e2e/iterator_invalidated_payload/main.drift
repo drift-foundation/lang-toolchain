@@ -1,12 +1,29 @@
 module main;
 
 import std.iter as iter;
+import std.runtime as rt;
 use trait iter.SinglePassIterator;
 
+struct Held { pub arr: Array<Int> }
+
+// The compiler does not follow references from a registry, so it does not see that this changes the array that `main`
+// iterates over.  The iterator finds out when it is used.
+fn push_to_held() nothrow -> Void {
+	match rt.get_mut<type Held>(rt.thread_registry()) {
+		Some(h) => { h.arr.push(3); },
+		None => { }
+	}
+}
+
 pub fn main() nothrow -> Int {
-	var arr = [1, 2];
-	var it = iter.Iterable::iter(&arr);
-	arr.push(3);
-	val _v = it.next();
-	return 0;
+	val _ = rt.thread_registry().set<type Held>(Held(arr = [1, 2]));
+	match rt.get<type Held>(rt.thread_registry()) {
+		Some(h) => {
+			var it = iter.Iterable::iter(&h.arr);
+			push_to_held();
+			val _v = it.next();
+			return 0;
+		},
+		None => { return 1; }
+	}
 }

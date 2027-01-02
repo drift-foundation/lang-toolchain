@@ -71,6 +71,16 @@ opportunistic uplifts)" for the full rule.
   diagnostic provenance; a `(found, span, path)` return shape
   enables better notes.
 
+- **Considered, not fired (2027-01-02, 0.41.0, what a reference borrows):**
+  the second trigger describes the "proper liveness" that loans of call
+  results and of values that hold references now have. It came from facts of
+  the origin analysis (`stage1/ref_origins.py`, `BorrowFacts`) and the
+  liveness that was there, not from a new walker, so there is nothing to
+  consolidate with. `_arm_binder_escapes` and `_expr_passes_binder_to_call`
+  stay: they are what rejects `store(slot, x)` with a match binder `x`, a
+  reference that a callee stores through an argument, which takes no loan
+  yet. They can go, and this entry fires, when such stores take loans.
+
 - **Concrete plan when triggered (drafted 2026-04-30, parked
   pending trigger).** Start narrow at HIR — MIR / full-pass refactor
   is out of scope. Single new file

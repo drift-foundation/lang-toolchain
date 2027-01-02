@@ -422,10 +422,10 @@ fn f(x: Int) nothrow -> Int { val a = [9]; val b = [42, 1, 2]; var r = &a; val g
 pub fn main() nothrow -> Int { return f(1); }
 """,
 	"scope_guard_declared_after_its_stack": """
-pub fn main() nothrow -> Int { var s = rt.scoped_stack<type String>(); var o: Optional<rt.ScopeGuard<String>> = Optional::None(); o = Optional::Some(s.push("x")); return s.depth() + 41; }
+pub fn main() nothrow -> Int { var s = rt.scoped_stack<type String>(); var o: Optional<rt.ScopeGuard<String>> = Optional::None(); o = Optional::Some(s.push("x")); match o { Some(g) => { return g.depth() + 41; }, None => { return 1; } } }
 """,
 	"scope_guard_of_a_stack_in_an_earlier_struct": _TK + """
-pub fn main() nothrow -> Int { var t = St(s = rt.scoped_stack<type Tk>()); var o: Optional<rt.ScopeGuard<Tk>> = Optional::None(); o = Optional::Some(t.s.push(Tk(n = 5))); return t.s.depth() + 41; }
+pub fn main() nothrow -> Int { var t = St(s = rt.scoped_stack<type Tk>()); var o: Optional<rt.ScopeGuard<Tk>> = Optional::None(); o = Optional::Some(t.s.push(Tk(n = 5))); match o { Some(g) => { return g.depth() + 41; }, None => { return 1; } } }
 """,
 	"scope_guard_stored_by_a_callee_in_a_later_variable": _TK + _POINT_AT + """
 pub fn main() nothrow -> Int { var t = rt.scoped_stack<type Tk>(); var o: Optional<rt.ScopeGuard<Tk>> = Optional::None(); point_at(o, t); return t.depth() + 41; }

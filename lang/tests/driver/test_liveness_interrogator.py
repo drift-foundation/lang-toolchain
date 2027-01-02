@@ -62,8 +62,7 @@ pub fn main() nothrow -> Int {
 \tval m1 = pred_lock.clone();
 \tvar waiter = conc.spawn_cb(core.callback0(| | captures(move cv1, move m1) nothrow => {
 \t\tvar g = m1.get().lock();
-\t\tval v = g.get_mut();
-\t\twhile not *v {
+\t\twhile not *g.get_mut() {
 \t\t\tmatch cv1.get().wait(g) {
 \t\t\t\tcore.Result::Ok(_) => { },
 \t\t\t\tcore.Result::Err(_) => { return 1; }

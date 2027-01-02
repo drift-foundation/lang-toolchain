@@ -4,13 +4,13 @@ import std.core as core;
 import std.log as log;
 import std.runtime as rt;
 
-fn _inner(main: &log.Logger, st: &mut rt.ScopedStack<log.LogContext>) nothrow -> Int {
+fn _inner(main: &log.Logger, g1: &mut rt.ScopeGuard<log.LogContext>) nothrow -> Int {
 	var inner = log.log_context();
 	inner.put("user", "u-inner");
 	inner.put("req", "r-inner");
 	inner.put("span", "s1");
-	val g2 = st.push(move inner);
-	match st.peek() {
+	val g2 = g1.push(move inner);
+	match g2.peek() {
 		Some(top) => {
 			main.info("inner", top, {"req": core.diagnostic_json_string("r-override"), "code": core.diagnostic_json_int(500)});
 		},
@@ -25,8 +25,8 @@ fn _outer(main: &log.Logger, st: &mut rt.ScopedStack<log.LogContext>) nothrow ->
 	var outer = log.log_context();
 	outer.put("user", "u-outer");
 	outer.put("req", "r-outer");
-	val g1 = st.push(move outer);
-	match st.peek() {
+	var g1 = st.push(move outer);
+	match g1.peek() {
 		Some(top) => {
 			main.info("outer-before", top);
 		},
@@ -34,11 +34,11 @@ fn _outer(main: &log.Logger, st: &mut rt.ScopedStack<log.LogContext>) nothrow ->
 			return 22;
 		}
 	}
-	val rc = _inner(main, st);
+	val rc = _inner(main, g1);
 	if rc != 0 {
 		return rc;
 	}
-	match st.peek() {
+	match g1.peek() {
 		Some(top2) => {
 			main.info("outer-after", top2);
 		},

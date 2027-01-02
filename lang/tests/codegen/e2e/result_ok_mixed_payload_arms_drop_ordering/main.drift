@@ -42,8 +42,8 @@ fn check(copy_arm: Bool) nothrow -> Int {
 		core.Result::Err(_) => { return 10; },
 		core.Result::Ok(v) => {
 			var conn = move v;
-			if not alive { return 11; }
-			if drops != 0 { return 12; }
+			if not *conn.tracker.alive { return 11; }
+			if *conn.tracker.drops != 0 { return 12; }
 			match &conn.resp {
 				Resp::Copy(id) => {
 					if not copy_arm { return 13; }
@@ -53,8 +53,8 @@ fn check(copy_arm: Bool) nothrow -> Int {
 					if copy_arm { return 15; }
 				}
 			}
-			if not alive { return 17; }
-			if drops != 0 { return 18; }
+			if not *conn.tracker.alive { return 17; }
+			if *conn.tracker.drops != 0 { return 18; }
 			return 0;
 		}
 	}

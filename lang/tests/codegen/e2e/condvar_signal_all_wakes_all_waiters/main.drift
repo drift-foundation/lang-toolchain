@@ -22,8 +22,7 @@ pub fn main() nothrow -> Int {
 	val wc1 = woke_count.clone();
 	var w1 = conc.spawn_cb(core.callback0(| | captures(move cv1, move m1, move wc1) nothrow => {
 		var g = m1.get().lock();
-		val v = g.get_mut();
-		while not *v {
+		while not *g.get_mut() {
 			match cv1.get().wait(g) {
 				core.Result::Ok(_) => { },
 				core.Result::Err(_) => { return 91; }
@@ -40,8 +39,7 @@ pub fn main() nothrow -> Int {
 	val wc2 = woke_count.clone();
 	var w2 = conc.spawn_cb(core.callback0(| | captures(move cv2, move m2, move wc2) nothrow => {
 		var g = m2.get().lock();
-		val v = g.get_mut();
-		while not *v {
+		while not *g.get_mut() {
 			match cv2.get().wait(g) {
 				core.Result::Ok(_) => { },
 				core.Result::Err(_) => { return 92; }
@@ -58,8 +56,7 @@ pub fn main() nothrow -> Int {
 	val wc3 = woke_count.clone();
 	var w3 = conc.spawn_cb(core.callback0(| | captures(move cv3, move m3, move wc3) nothrow => {
 		var g = m3.get().lock();
-		val v = g.get_mut();
-		while not *v {
+		while not *g.get_mut() {
 			match cv3.get().wait(g) {
 				core.Result::Ok(_) => { },
 				core.Result::Err(_) => { return 93; }
@@ -76,8 +73,7 @@ pub fn main() nothrow -> Int {
 	val wc4 = woke_count.clone();
 	var w4 = conc.spawn_cb(core.callback0(| | captures(move cv4, move m4, move wc4) nothrow => {
 		var g = m4.get().lock();
-		val v = g.get_mut();
-		while not *v {
+		while not *g.get_mut() {
 			match cv4.get().wait(g) {
 				core.Result::Ok(_) => { },
 				core.Result::Err(_) => { return 94; }

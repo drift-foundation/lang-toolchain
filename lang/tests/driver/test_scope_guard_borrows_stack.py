@@ -62,10 +62,10 @@ _VALID: dict[str, str] = {
 pub fn main() nothrow -> Int {
 	var st = rt.scoped_stack<type String>();
 	if true {
-		val g = st.push("a" + "b");
-		if st.depth() != 1 { return 1; }
-		val g2 = st.push("c" + "d");
-		if st.depth() != 2 { return 2; }
+		var g = st.push("a" + "b");
+		if g.depth() != 1 { return 1; }
+		val g2 = g.push("c" + "d");
+		if g2.depth() != 2 { return 2; }
 	}
 	return st.depth();
 }
@@ -87,15 +87,26 @@ pub fn main() nothrow -> Int {
 	return st.depth();
 }
 """,
+	# A stack in the registry can be popped while a guard of it is alive, because references from a registry are not tracked;
+	# a local one is borrowed by the guard.
 	"guard_after_a_direct_pop": """
+struct State { s: rt.ScopedStack<String> }
+fn enter() nothrow -> Optional<rt.ScopeGuard<String>> {
+	match rt.get_mut<type State>(rt.thread_registry()) { Some(s) => { return Optional::Some(s.s.push("a" + "b")); }, None => { return Optional::None(); } }
+}
+fn pop() nothrow -> Optional<String> {
+	match rt.get_mut<type State>(rt.thread_registry()) { Some(s) => { return s.s.pop(); }, None => { return Optional::None(); } }
+}
 pub fn main() nothrow -> Int {
-	var st = rt.scoped_stack<type String>();
-	if true {
-		val g = st.push("a" + "b");
-		match st.pop() { Some(v) => { if v.len != 2 { return 1; } }, None => { return 2; } }
-		match g.peek() { Some(_v) => { return 3; }, None => {} }
+	val _ = rt.thread_registry().set<type State>(State(s = rt.scoped_stack<type String>()));
+	match enter() {
+		Some(g) => {
+			match pop() { Some(v) => { if v.len != 2 { return 1; } }, None => { return 2; } }
+			match g.peek() { Some(_v) => { return 3; }, None => {} }
+		},
+		None => { return 4; }
 	}
-	return st.depth();
+	match pop() { Some(_v) => { return 5; }, None => { return 0; } }
 }
 """,
 	"guard_returned_to_the_owner_of_the_stack": """
@@ -105,7 +116,7 @@ fn enter(st: &mut rt.ScopedStack<String>) nothrow -> Optional<rt.ScopeGuard<Stri
 }
 pub fn main() nothrow -> Int {
 	var st = rt.scoped_stack<type String>();
-	if true { val g = enter(st); if st.depth() != 1 { return 1; } }
+	if true { match enter(st) { Some(g) => { if g.depth() != 1 { return 1; } }, None => { return 2; } } }
 	return st.depth();
 }
 """,

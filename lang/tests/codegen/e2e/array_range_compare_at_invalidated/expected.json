@@ -1,3 +1,10 @@
 {
-  "expect": 0
+  "description": "Negative: a range borrows its container (spec 8.3), so a method that takes the container as &mut is rejected while range is used later. The run-time check: driver/test_iterator_changed_out_of_sight.py.",
+  "diagnostics": [
+    {
+      "message_contains": "cannot take mutable borrow while borrow active on 'arr'",
+      "phase": "borrowcheck"
+    }
+  ],
+  "exit_code": 1
 }

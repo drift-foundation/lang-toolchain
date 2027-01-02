@@ -1,3 +1,10 @@
 {
-  "exit_code": 0
+  "description": "Negative: an iterator borrows its container (spec 8.3), so a method that takes the container as &mut is rejected while iterator is used later, also when the change would not invalidate it. The run-time check: driver/test_iterator_changed_out_of_sight.py.",
+  "diagnostics": [
+    {
+      "message_contains": "cannot take mutable borrow while borrow active on 'm'",
+      "phase": "borrowcheck"
+    }
+  ],
+  "exit_code": 1
 }

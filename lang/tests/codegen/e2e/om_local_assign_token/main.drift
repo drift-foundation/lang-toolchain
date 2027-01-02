@@ -43,7 +43,7 @@ fn scenario_hvar_move() nothrow -> Int {
 		var dst: Token = make_token(dst_sess);
 	val tok: Token = make_token(sess);
 		dst = move tok;
-		if sess.drops != 0 { return 1; }
+		if dst.session.drops != 0 { return 1; }
 	}
 	// destination container scope-dropped above; destructor
 	// must have run exactly once.
@@ -56,7 +56,7 @@ fn scenario_hcall_rvalue() nothrow -> Int {
 		var dst_sess: Session = Session(drops = 0);
 		var dst: Token = make_token(dst_sess);
 		dst = make_token(sess);
-		if sess.drops != 0 { return 1; }
+		if dst.session.drops != 0 { return 1; }
 	}
 	// destination container scope-dropped above; destructor
 	// must have run exactly once.

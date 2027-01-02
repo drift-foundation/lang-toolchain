@@ -653,6 +653,14 @@ Tooling/packaging note:
   the module interface recorded in DMIR/DMIR-PKG (§20), so importing modules do
   not need access to source to type-check and inline the constant.
 
+### 3.10. What a reference borrows, and for how long
+
+**The result of a call** borrows from an argument if it may hold a reference that the called function took from that argument. If it may come from several arguments, it borrows from all of them. An argument that cannot reach the result is not borrowed once the call has returned. The bodies of the called functions decide. Where the function is not known (a parameter of function or callback type, an interface method), the result borrows from every argument that a function possible there could return a reference from. If the reference was reached through a `&mut` or a raw pointer inside the argument, the argument itself is borrowed too.
+
+**A value that holds references** (a struct, a variant, an array, a closure, an iterator) borrows what they borrow. Each place is borrowed exclusively if the value may hold a `&mut` to it, otherwise shared.
+
+**The borrow lasts** to the last use of the value or of anything taken from it. A value whose type has a destructor that can read the reference borrows until it is destroyed, or moved away on every path. A binding that is never used borrows to the end of its scope, unless its name starts with `_`.
+
 
 ## 4. Ownership and move semantics (`move x`)
 
@@ -843,7 +851,7 @@ fill(f); // auto-borrows &mut f
 upload(move f); // move after borrow ends
 ```
 
-Borrow lifetimes are scoped to braces; once the borrow ends, moving is allowed again.
+A borrow ends with its last use (§3.10); then moving is allowed again.
 
 ---
 
@@ -2438,7 +2446,7 @@ for item in collection {
 **Iterator throw contract (normative):**
 
 - `SinglePassIterator.next()` and related advancement methods (`prev()` for bidirectional iterators) are `nothrow`. A `for` loop body may appear inside a `nothrow` function without triggering throw-contract diagnostics from the iteration machinery itself.
-- **Iterator invalidation** (e.g., modifying a container's structure during iteration) is treated as an invariant violation. Invalidated iterators abort the process via `assert`-style failure with a diagnostic message, not via a typed `throw` from `next()`. This is deterministic and non-recoverable.
+- **Iterator invalidation.** An iterator or range borrows its container (§3.10), and a `for` loop uses its iterator until the loop ends. Changing the container while the iterator is used later is a compile-time error: calling a method that takes it as `&mut`, writing an element, replacing it or moving it. A change after which the loop is left (`break`, `return`) is allowed. Where the compiler cannot see a structural change, the iterator detects it and aborts the process via `assert`-style failure with a diagnostic message, not via a typed `throw` from `next()`. This is deterministic and non-recoverable.
 
 ### 8.3a. Counted `for` loops
 

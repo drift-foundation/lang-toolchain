@@ -25,12 +25,11 @@ pub fn main() nothrow -> Int {
 	val m1 = pred_lock.clone();
 	var waiter = conc.spawn_cb(core.callback0(| | captures(move cv1, move m1) nothrow => {
 		var g = m1.get().lock();
-		val v = g.get_mut();
 		// deadline = now + 2 s.  Captured here so each wait round
 		// uses the same absolute deadline (canonical wait_until
 		// pattern).
 		val deadline = thread.now_ms() + 2000;
-		while not *v {
+		while not *g.get_mut() {
 			match cv1.get().wait_until<type Bool>(g, deadline) {
 				core.Result::Ok(_) => { },
 				core.Result::Err(e) => {
