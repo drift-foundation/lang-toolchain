@@ -3261,3 +3261,34 @@ a `match` binder, `Some(var x)`.  No runtime boundary or package format changed.
 Tests: `lang/tests/driver/test_assignment_to_an_immutable_binding.py` (the accepted forms are
 compiled and run).  The fixtures `string_array_store_len` and `string_array_store_read` wrote to an
 element of a `val`, which §12.2 forbids; they declare a `var` now.
+
+### An interface cannot inherit one interface with different type arguments
+
+**LANGUAGE_BUG (type confusion in safe code).**  This was accepted, and a `J` converted to `L`
+passed a String to the method that takes an Int:
+
+```drift
+interface M : I<Int> { }
+interface L : I<String> { }
+interface J : M, L { }
+```
+
+Only the direct form, `J : I<Int>, I<String>`, was rejected.  The compiler followed the first
+path to `I` and ignored the type arguments of the others.  The declaration of `J` is now an
+error (`E_INTERFACE_PARENT_TYPE_ARGS_CONFLICT`), at any depth and across modules and packages:
+
+```
+interface 'main::J' inherits 'main::I' with different type arguments: I<Int> through M, I<String> through L
+```
+
+A type parameter differs from every other type: `J<T> : M<T>, L<Int>` is rejected when both
+reach `I`, although a `J<Int>` would be consistent.  Paths that reach the same instantiation
+lead to one ancestor and stay valid (`J : M<Int>, N<Int>`); a type alias counts as the type it
+names.  The error is reported once, where the paths meet, not again at the children of `J`.
+"has duplicate parent entries", for the direct form, now has a source location.
+
+**Migration.**  Split an interface that is rejected, and implement the parts separately for the
+type.  Neither the package format nor the ABI changed.
+
+Tests: `lang/tests/driver/test_interface_parent_type_argument_conflict.py` (the valid programs
+compiled and run, also with parents from a package).

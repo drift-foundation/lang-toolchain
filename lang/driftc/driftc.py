@@ -12804,7 +12804,9 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 	# (or impl conflicts) against it would only cascade: stop at the header.
 	_generic_iface_diags = type_checker.generic_interface_impl_diagnostics(impl for exp in (module_exports or {}).values() if isinstance(exp, dict) for impl in exp.get("impls", []) or [])
 	_generic_iface_diags.extend(type_checker.generic_interface_impl_diagnostics(external_impl_metas, external=True))
-	if _generic_iface_diags:
+	# Nor does an interface that inherits one interface with different type
+	# arguments convert to its parents: stop at its declaration.
+	if _generic_iface_diags or any(d.code == "E_INTERFACE_PARENT_TYPE_ARGS_CONFLICT" for d in type_diags):
 		type_diags.extend(_generic_iface_diags)
 		return _report_type_diags()
 

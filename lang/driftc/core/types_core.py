@@ -1213,34 +1213,65 @@ class TypeTable:
 				return 1 + idx
 		raise ValueError("interface method not found in owner schema")
 
+	def _interface_base_and_args(self, iface_ty: TypeId) -> tuple[TypeId, list[TypeId]]:
+		inst = self.get_interface_instance(iface_ty)
+		return (inst.base_id, list(inst.type_args)) if inst is not None else (iface_ty, [])
+
+	def _interface_parent_types(self, base_id: TypeId, type_args: list[TypeId]) -> list[TypeId]:
+		"""The declared parents of an interface with these type arguments, in declaration order."""
+		schema = self.interface_bases.get(base_id)
+		return [self._eval_generic_type_expr(p, type_args, module_id=schema.module_id) for p in schema.parents] if schema is not None else []
+
+	def interface_ancestor_conflicts(self, base_id: TypeId) -> dict[TypeId, list[tuple[TypeId, TypeId]]]:
+		"""
+		The ancestors of a declared interface that it inherits with more than one set of type arguments.
+
+		Maps the base of such an ancestor to its instantiations, each with the
+		direct parent that leads to it first (the instantiation itself when it is
+		a direct parent). Type parameters of the interface stand for themselves:
+		`T` differs from every other type. The arguments are compared as types, so
+		all type aliases must be defined, and the inheritance must have no cycle.
+		"""
+		found: dict[TypeId, dict[TypeId, TypeId]] = {}
+
+		def _walk(ty: TypeId, direct_parent: TypeId) -> None:
+			cur_base, cur_args = self._interface_base_and_args(ty)
+			instances = found.setdefault(cur_base, {})
+			if ty in instances:
+				return
+			instances[ty] = direct_parent
+			for parent in self._interface_parent_types(cur_base, cur_args):
+				_walk(parent, direct_parent)
+
+		for parent in self._interface_parent_types(base_id, [self.ensure_typevar(p) for p in self.interface_type_param_ids.get(base_id, [])]):
+			_walk(parent, parent)
+		return {base: list(instances.items()) for base, instances in found.items() if len(instances) > 1}
+
 	def interface_instance_view_map(self, iface_ty: TypeId) -> dict[TypeId, TypeId]:
 		"""
 		Return base_id -> concrete interface TypeId for a given interface instance.
+
+		An interface that inherits one base with different type arguments has no
+		such map. Its declaration is rejected (`TypeChecker.validate_interface_schemas`).
 		"""
-		inst = self.get_interface_instance(iface_ty)
-		base_id = inst.base_id if inst is not None else iface_ty
-		type_args = list(inst.type_args) if inst is not None else []
 		out: dict[TypeId, TypeId] = {}
 		visiting: set[TypeId] = set()
 
 		def _walk(cur_base: TypeId, cur_args: list[TypeId]) -> None:
 			if cur_base in visiting:
 				raise ValueError("interface inheritance cycle detected")
+			cur_inst = self.ensure_interface_instantiated(cur_base, cur_args)
 			if cur_base in out:
+				if out[cur_base] != cur_inst:
+					raise ValueError(f"interface '{self.get(iface_ty).name}' inherits '{self.get(cur_base).name}' with different type arguments")
 				return
 			visiting.add(cur_base)
-			cur_inst = self.ensure_interface_instantiated(cur_base, cur_args)
 			out[cur_base] = cur_inst
-			schema = self.interface_bases.get(cur_base)
-			for parent_expr in list(getattr(schema, "parents", []) or []):
-				parent_ty = self._eval_generic_type_expr(parent_expr, cur_args, module_id=schema.module_id)
-				parent_inst = self.get_interface_instance(parent_ty)
-				parent_base = parent_inst.base_id if parent_inst is not None else parent_ty
-				parent_args = list(parent_inst.type_args) if parent_inst is not None else []
-				_walk(parent_base, parent_args)
+			for parent_ty in self._interface_parent_types(cur_base, cur_args):
+				_walk(*self._interface_base_and_args(parent_ty))
 			visiting.remove(cur_base)
 
-		_walk(base_id, type_args)
+		_walk(*self._interface_base_and_args(iface_ty))
 		return out
 
 	def get_interface_type_param_ids(self, base_id: TypeId) -> list[TypeParamId] | None:

@@ -1706,6 +1706,7 @@ class TypeChecker:
 			for arg in expr.args:
 				_scan_generic(arg, module_name=module_name, span=span)
 
+		linear_by_base: dict[TypeId, list[TypeId]] = {}
 		for _base_id, schema in (getattr(self.type_table, "interface_bases", {}) or {}).items():
 			module_id = schema.module_id
 			methods = list(getattr(schema, "methods", []) or [])
@@ -1809,7 +1810,7 @@ class TypeChecker:
 					_tc_diag(
 						message=f"interface '{schema.name}' has duplicate parent entries",
 						severity="error",
-						span=None,
+						span=Span.from_loc(schema.decl_loc),
 					)
 				)
 			for pid in parent_ids:
@@ -1823,7 +1824,7 @@ class TypeChecker:
 						)
 					)
 			try:
-				linear = self.type_table.interface_linearization(_base_id)
+				linear = linear_by_base[_base_id] = self.type_table.interface_linearization(_base_id)
 			except ValueError as err:
 				diagnostics.append(
 					_tc_diag(
@@ -1849,6 +1850,45 @@ class TypeChecker:
 								span=None,
 							)
 						)
+
+		self._validate_interface_ancestor_instances(linear_by_base, diagnostics=diagnostics)
+
+	def _validate_interface_ancestor_instances(self, linear_by_base: Mapping[TypeId, list[TypeId]], *, diagnostics: list[Diagnostic]) -> None:
+		"""
+		Reject an interface that inherits one interface with different type arguments.
+
+		A vtable, and the view of an ancestor, have one set of type arguments for
+		each interface. Each conflict is reported once: at the interface where the
+		paths meet, not again at its children, and not for the ancestors of an
+		interface that is in conflict itself.
+		"""
+		table = self.type_table
+		conflicts = {base_id: table.interface_ancestor_conflicts(base_id) for base_id in linear_by_base}
+		for base_id, found in conflicts.items():
+			schema = table.interface_bases[base_id]
+			if len(schema.parent_base_ids) != len(set(schema.parent_base_ids)):
+				continue  # reported as duplicate parent entries
+
+			def _name(ty: TypeId) -> str:
+				return self._pretty_type_name(ty, current_module=schema.module_id)
+
+			for ancestor in linear_by_base[base_id]:
+				if ancestor not in found:
+					continue
+				if any(ancestor in conflicts.get(parent, {}) for parent in schema.parent_base_ids):
+					continue
+				if any(other != ancestor and ancestor in linear_by_base.get(other, []) for other in found):
+					continue
+				owner = table.interface_bases[ancestor]
+				paths = ", ".join(f"{_name(ty)} directly" if via == ty else f"{_name(ty)} through {_name(via)}" for ty, via in found[ancestor])
+				diagnostics.append(
+					_tc_diag(
+						message=f"interface '{schema.module_id}::{schema.name}' inherits '{owner.module_id}::{owner.name}' with different type arguments: {paths}",
+						code="E_INTERFACE_PARENT_TYPE_ARGS_CONFLICT",
+						severity="error",
+						span=Span.from_loc(schema.decl_loc),
+					)
+				)
 
 	def _iface_rel_key(self, ty: TypeId) -> str:
 		try:

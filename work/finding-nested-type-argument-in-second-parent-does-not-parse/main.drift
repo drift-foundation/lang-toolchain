@@ -1,0 +1,6 @@
+module main;
+pub struct Box<T> { pub v: T }
+interface I<T> { }
+interface N<T> { }
+interface C : I<Int>, N<Box<Int>> { }
+pub fn main() nothrow -> Int { return 42; }
