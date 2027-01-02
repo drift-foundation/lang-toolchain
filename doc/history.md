@@ -3153,3 +3153,20 @@ package format is unchanged, and no runtime boundary changed.
 
 Tests: `lang/tests/driver/test_fixed_width_reserved_in_declarations.py` (every rejected place, also for
 a package; the accepted programs are compiled and run).
+
+### Constant arrays that are lent: more tests
+
+"A method that reads an array takes an array that a call returns" fixed the crash.  The programs of
+the separate report are tests now: a constant array of the module, of a block or of another module as
+an argument, as `&T`, as a method receiver, in `for x in &T`, captured by borrow in an immediately
+invoked lambda, and `&T[i]`.  This closes the constant-array item under "Not covered" of "A local with
+the name of a constant is the local".  No behaviour changed.
+
+**Not covered** (older, independent):
+
+- A block constant of type `Array<Uint>` or `Array<Uint64>` is an error of clang wherever it is used.
+- A program cannot use a package that exports a constant array ("unsupported literal value kind").
+- `val r = &T; r[1]` is rejected with "indexing requires an Array value"; `val r: &Array<Int> = &T`
+  and `(*r)[1]` work.
+
+Tests: `lang/tests/driver/test_constant_array_lent.py` (compiled and run, also with a package).

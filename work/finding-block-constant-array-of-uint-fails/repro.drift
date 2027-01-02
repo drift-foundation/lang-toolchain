@@ -1,0 +1,5 @@
+module main;
+pub fn main() nothrow -> Int {
+	const B: Array<Uint> = [1u, 7u];
+	return cast<Int>(B[1]);
+}

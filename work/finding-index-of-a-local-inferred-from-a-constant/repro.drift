@@ -1,0 +1,3 @@
+module main;
+const T: Array<Int> = [4, 7];
+pub fn main() nothrow -> Int { val r = &T; return r[1]; }
