@@ -4,8 +4,9 @@
 CLI entrypoint for `python -m lang.driftc`.
 """
 
-from .driftc import main
-
 if __name__ == "__main__":
+	from . import stack_dump
+	stack_dump.install()
 	import sys
+	from .driftc import main
 	sys.exit(main())

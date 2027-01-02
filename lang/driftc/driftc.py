@@ -19,6 +19,10 @@ handling and diagnostics. For now it exposes a single helper
 
 from __future__ import annotations
 
+if __name__ == "__main__":
+	from lang.driftc import stack_dump
+	stack_dump.install()
+
 import argparse
 import copy
 import heapq

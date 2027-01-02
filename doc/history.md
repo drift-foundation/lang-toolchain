@@ -3326,3 +3326,19 @@ header under "Not covered".
 The package format is unchanged, and no runtime boundary changed.
 
 Tests: `lang/tests/driver/test_implement_header_type_params.py` (compiled and run, also from a package).
+
+### `SIGUSR2` shows where a running `driftc` is
+
+`kill -USR2 <pid>` on a `driftc` prints the Python stack of the compiler on stderr, and the compile
+goes on with the same output and exit status.  Before, the signal ended the compile (exit status
+140), and `PYTHONFAULTHANDLER` was no help, because the Python of the deployed `driftc` is isolated
+and ignores it.  It is the signal that dumps the scheduler of a running Drift program.
+
+For the deployed `bin/driftc` the signal goes to the process that was started.  Only while the
+launcher is still starting its bundled Python does `SIGUSR2` end the process.  Details, and how to
+read the stack: `doc/liveness.md`, "A slow or hung `driftc`".
+
+**Migration.**  None.  Artifacts, the package format and the ABI do not change.
+
+Tests: `tools/deploy/test_driftc_stack_dump.py` (the front end as a Python module and the deployed
+`bin/driftc`, signalled from its first step until it has exited).

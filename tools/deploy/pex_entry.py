@@ -26,8 +26,10 @@ resolve correctly.
 
 from __future__ import annotations
 
+import faulthandler
 import os
 import shutil
+import signal
 import sys
 from pathlib import Path
 
@@ -75,7 +77,16 @@ def _peek_stdlib_dep(stdlib_dir: Path) -> str | None:
 	return None
 
 
+def _install_stack_dump() -> None:
+	"""`lang/driftc/stack_dump.py` install(), for the time before `lang` can be imported."""
+	signal.signal(signal.SIGUSR2, signal.SIG_IGN)
+	if sys.stderr is not None:
+		faulthandler.register(signal.SIGUSR2, file=sys.stderr, all_threads=True)
+
+
 def main() -> None:
+	_install_stack_dump()
+
 	# Resolve the deploy tree root from the scie launcher's real path.
 	dist_root = _resolve_dist_root()
 

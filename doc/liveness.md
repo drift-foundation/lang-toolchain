@@ -195,6 +195,47 @@ Key fields:
   report as `condvar` because channels block on an internal condvar.
 - **Linux only.**
 
+## A slow or hung `driftc`
+
+The compiler answers the same signal. It is a Python program, so what it prints
+is not the scheduler snapshot above but its Python stack, and then the compile
+goes on:
+
+```bash
+kill -USR2 <pid of driftc>
+```
+
+```
+Current thread 0x00007f6a739f6bc0 [python3] (most recent call first):
+  File ".../lang/driftc/checker/__init__.py", line 1844 in _infer_expr_type
+  ...
+  File ".../lang/driftc/driftc.py", line 14766 in _run_compile_cli
+```
+
+- The stack goes to stderr only. No file is written, the `DRIFT_LIVENESS_*`
+  variables have no effect, and the output and the exit status of the compile
+  are those of a compile without the signal.
+- It works while the compiler is busy in one place, and as often as you like.
+  Two or three dumps a few seconds apart tell a hang (the same frames near the
+  top each time) from slow progress. Attach them to the report.
+- If the frames above `_run_compile_cli` are all in `subprocess.py`, `driftc`
+  is waiting for `clang`: the time is spent there, not in the front end.
+- A dump shows the innermost 100 frames. It is taken at any instruction, so now
+  and then one is cut short by `<invalid frame>`; send the signal again.
+- For the deployed `bin/driftc`, signal the process you started: the launcher
+  becomes the compiler and keeps its pid. Signal that pid, not the process
+  group, because `SIGUSR2` ends a `clang` that `driftc` is running.
+- `drift build` runs `driftc` as a child process, keeps its stderr, and prints it
+  only if the compile fails. Run `driftc` directly to see the stack.
+
+The front end takes the signal from its first step. Before that, while the
+deployed launcher starts its bundled Python (about 0.15 s, or a few seconds the
+first time, when it unpacks it), and while `python -m lang.driftc` starts Python,
+`SIGUSR2` still ends the process (exit status 140 in a shell).
+
+`PYTHONFAULTHANDLER` does nothing for the deployed `driftc`: its Python is
+isolated (`-I`) and ignores `PYTHON*` variables.
+
 ## What to include in a bug report / incident
 
 - The full JSON dump file (the path on the `[drift:liveness] json=` line).
