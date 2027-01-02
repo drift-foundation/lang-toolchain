@@ -3090,3 +3090,36 @@ module".
 
 Tests: `lang/tests/driver/test_generic_interface_impl_checked.py` (the rejected programs, also
 with the interface in another module and in a package; the valid ones compiled and run).
+
+### A `nothrow` function can be used as a value in more than one function
+
+**LANGUAGE_BUG (valid code rejected).**  This stopped in clang with "invalid redefinition of
+function '__nothrow_wrap_six'"; with one of `ca` and `cb` it compiled:
+
+```drift
+fn six(x: Int) nothrow -> Int { return x + 6; }
+fn a(f: Fn(Int) nothrow -> Int) nothrow -> Int { return f(1); }
+fn ca() nothrow -> Int { return a(six); }
+fn cb() nothrow -> Int { return a(six); }
+```
+
+Code generation makes a can-throw wrapper for each `nothrow` function that is used as a value.
+It remembered the wrappers per function, but wrote them to the module.  The module remembers
+them now.  This closes the "invalid redefinition" item under "Not covered" of "A local with the name
+of a constant is the local".
+
+Fixed with it, each an error of clang as well:
+
+- `b_c` of module `a` and `c` of module `a_b`, both used as values: their wrappers had the same
+  name.
+- The second and later overloads of a function used as a value, and a `nothrow` function outside
+  `main` stored in a `Fn(...) -> T` field: the name of the wrapper was not a name in LLVM.
+- A `nothrow` function with a `Bool` result used as a value or stored in a `Fn(...) -> Bool`
+  field, and a `nothrow` implementation of an interface method `-> Bool` that may throw: the
+  wrapper stored the result as one bit where the carrier has a byte.
+
+**Migration.**  None.  No runtime boundary or package format changed.
+
+Refactor-triggers scan (`doc/refactor_triggers.md`): no entry fires.
+
+Tests: `lang/tests/driver/test_nothrow_function_value_wrappers.py` (compiled and run, also with a package).

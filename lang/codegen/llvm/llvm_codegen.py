@@ -292,6 +292,17 @@ def _llvm_fn_sym(name: str) -> str:
 	return f"@\"{escaped}\""
 
 
+def _llvm_ident_part(raw: str) -> str:
+	"""Make a name that can stand unquoted inside an LLVM identifier.
+
+	`::` and all characters except ASCII letters, digits and `_` become `_`.  A
+	name that changed gets a hash of the original, so that two names stay different
+	(`a::b_c` and `a_b::c`).
+	"""
+	safe = re.sub(r"::|[^A-Za-z0-9_]", "_", raw)
+	return safe if safe == raw else f"{safe}_{hash64(raw.encode()):016x}"
+
+
 def _llvm_comdat_sym(name: str) -> str:
 	"""
 	Render a COMDAT group symbol for LLVM IR.
@@ -849,6 +860,9 @@ class LlvmModuleBuilder:
 	iface_vtable_sizes: Dict[str, int] = field(default_factory=dict)
 	nothrow_thunk_cache: Dict[tuple[str, str], str] = field(default_factory=dict)
 	_variant_type_cache: Dict[str, bool] = field(default_factory=dict)
+	# Function symbol -> can-throw wrapper (`_ensure_nothrow_wrap_thunk`).  A wrapper is
+	# a function of the module: every function that uses the value shares it.
+	nothrow_wrap_thunks: Dict[str, str] = field(default_factory=dict)
 	fat_fnptr_wrap_thunks: Dict[str, str] = field(default_factory=dict)
 	fat_fnptr_fwd_thunks: Dict[str, str] = field(default_factory=dict)
 	_dbg_next_id: int = 0
@@ -2104,7 +2118,6 @@ class _FuncBuilder:
 	# pointers both map to "ptr" in value_types, so we need this side channel
 	# for ConstructStruct fn-ptr adaptation logic.
 	_value_fn_throws: Dict[str, bool] = field(default_factory=dict)
-	_nothrow_wrap_thunks: Dict[str, bool] = field(default_factory=dict)
 	_nothrow_wrap_for: Dict[str, str] = field(default_factory=dict)
 	# Slice 7c-3 (ABI 14): `dv_type_id` field deleted along with
 	# `TypeKind.DIAGNOSTICVALUE`.
@@ -7286,6 +7299,27 @@ class _FuncBuilder:
 		lines.append("}")
 		self.module.emit_func("\n".join(lines))
 
+	def _ok_wrapped_call_lines(self, callee: str, args: str, ret_tid: TypeId, fnres_llty: str) -> list[str]:
+		"""Body of a thunk that calls a nothrow function and returns its value as Ok.
+
+		`callee` is the return type or signature and the function, as in
+		`i64 @f`.  The Ok field of a Bool is its storage byte, not `i1`.
+		"""
+		if self.type_table.is_void(ret_tid):
+			lines = [f"  call {callee}({args})"]
+			ok = "i8 0"
+		else:
+			lines = [f"  %raw = call {callee}({args})"]
+			ok = f"{self._llty(self._llvm_type_for_typeid(ret_tid))} %raw"
+			if self._is_bool_type(ret_tid):
+				lines.append("  %raw_byte = zext i1 %raw to i8")
+				ok = "i8 %raw_byte"
+		lines.append(f"  %ok0 = insertvalue {fnres_llty} zeroinitializer, i8 0, 0")
+		lines.append(f"  %ok1 = insertvalue {fnres_llty} %ok0, {ok}, 1")
+		lines.append(f"  %res = insertvalue {fnres_llty} %ok1, {DRIFT_ERROR_PTR} null, 2")
+		lines.append(f"  ret {fnres_llty} %res")
+		return lines
+
 	def _emit_nothrow_to_throwing_thunk(self, arg_sym: str, field_ty: TypeId) -> str:
 		"""Emit a module-level thunk wrapping a nothrow fn to match a throwing fn-ptr ABI.
 
@@ -7298,8 +7332,7 @@ class _FuncBuilder:
 		td = self.type_table.get(field_ty)
 		param_tids = list(td.param_types[:-1])
 		user_ret_tid = td.param_types[-1]
-		nothrow_ret_llty = self._llty(self._llvm_type_for_typeid(user_ret_tid, allow_void_ok=True))
-		is_void_ret = self.type_table.is_void(user_ret_tid)
+		nothrow_ret_llty = "void" if self.type_table.is_void(user_ret_tid) else self._llty(self._llvm_type_for_typeid(user_ret_tid))
 		err_tid = self.type_table.ensure_error()
 		fnres_tid = self.type_table.ensure_fnresult(user_ret_tid, err_tid)
 		fnres_llty = self._llty(self._llvm_type_for_typeid(fnres_tid))
@@ -7307,7 +7340,7 @@ class _FuncBuilder:
 		cached = self.module.nothrow_thunk_cache.get(cache_key)
 		if cached is not None:
 			return cached
-		thunk_name = f"__fnthunk_{arg_sym.lstrip('@').replace('.', '_')}_{len(self.module.nothrow_thunk_cache)}"
+		thunk_name = f"__fnthunk_{_llvm_ident_part(arg_sym.lstrip('@').strip(chr(34)))}_{len(self.module.nothrow_thunk_cache)}"
 		self.module.nothrow_thunk_cache[cache_key] = thunk_name
 		arg_defs: list[str] = ["ptr %env"]
 		call_args: list[str] = []
@@ -7318,18 +7351,7 @@ class _FuncBuilder:
 		lines: list[str] = []
 		lines.append(f"define internal {fnres_llty} @{thunk_name}({', '.join(arg_defs)}) {{")
 		lines.append("__bb_entry:")
-		if is_void_ret:
-			lines.append(f"  call void {arg_sym}({', '.join(call_args)})")
-			ok_val = "0"
-			ok_llty = "i8"
-		else:
-			lines.append(f"  %raw = call {nothrow_ret_llty} {arg_sym}({', '.join(call_args)})")
-			ok_val = "%raw"
-			ok_llty = nothrow_ret_llty
-		lines.append(f"  %ok0 = insertvalue {fnres_llty} zeroinitializer, i8 0, 0")
-		lines.append(f"  %ok1 = insertvalue {fnres_llty} %ok0, {ok_llty} {ok_val}, 1")
-		lines.append(f"  %res = insertvalue {fnres_llty} %ok1, {DRIFT_ERROR_PTR} null, 2")
-		lines.append(f"  ret {fnres_llty} %res")
+		lines.extend(self._ok_wrapped_call_lines(f"{nothrow_ret_llty} {arg_sym}", ", ".join(call_args), user_ret_tid, fnres_llty))
 		lines.append("}")
 		self.module.emit_func("\n".join(lines))
 		return thunk_name
@@ -7344,8 +7366,6 @@ class _FuncBuilder:
 		td = self.type_table.get(field_ty)
 		param_tids = list(td.param_types[:-1])
 		user_ret_tid = td.param_types[-1]
-		nothrow_ret_llty = self._llty(self._llvm_type_for_typeid(user_ret_tid, allow_void_ok=True))
-		is_void_ret = self.type_table.is_void(user_ret_tid)
 		err_tid = self.type_table.ensure_error()
 		fnres_tid = self.type_table.ensure_fnresult(user_ret_tid, err_tid)
 		fnres_llty = self._llty(self._llvm_type_for_typeid(fnres_tid))
@@ -7365,18 +7385,7 @@ class _FuncBuilder:
 		lines: list[str] = []
 		lines.append(f"define internal {fnres_llty} @{thunk_name}({', '.join(arg_defs)}) {{")
 		lines.append("__bb_entry:")
-		if is_void_ret:
-			lines.append(f"  call {nothrow_fn_sig} %env({', '.join(call_args)})")
-			ok_val = "0"
-			ok_llty = "i8"
-		else:
-			lines.append(f"  %raw = call {nothrow_fn_sig} %env({', '.join(call_args)})")
-			ok_val = "%raw"
-			ok_llty = nothrow_ret_llty
-		lines.append(f"  %ok0 = insertvalue {fnres_llty} zeroinitializer, i8 0, 0")
-		lines.append(f"  %ok1 = insertvalue {fnres_llty} %ok0, {ok_llty} {ok_val}, 1")
-		lines.append(f"  %res = insertvalue {fnres_llty} %ok1, {DRIFT_ERROR_PTR} null, 2")
-		lines.append(f"  ret {fnres_llty} %res")
+		lines.extend(self._ok_wrapped_call_lines(f"{nothrow_fn_sig} %env", ", ".join(call_args), user_ret_tid, fnres_llty))
 		lines.append("}")
 		self.module.emit_func("\n".join(lines))
 		return thunk_name
@@ -7679,27 +7688,11 @@ class _FuncBuilder:
 			# Call impl with its plain ABI, wrap raw return in
 			# Ok(...) FnResult to bridge to the interface's ABI.
 			#
-			# Inline the insertvalue chain (mirrors
-			# `_wrap_ok_fnresult` shape).  Don't call that helper
-			# directly here: it appends to `self.lines` (the active
-			# function body), but this thunk emits into a LOCAL
-			# `lines` buffer that's flushed via
-			# `self.module.emit_func` at the end.  Mixing the two
-			# scribbles thunk IR into the wrong function.
-			if inner_ret_llty == "void":
-				# impl returns void; wrap as Ok(Void).
-				# zeroinitializer already supplies is_err=0 (i8 0
-				# at slot 0) and err_ptr=null (ptr null at slot 2);
-				# Void's ok-payload slot is an i8 placeholder that
-				# stays zero from the initializer.
-				lines.append(f"  call {emit_inner_ret_llty} {target_call_sym}({args_str})")
-				lines.append(f"  ret {emit_outer_ret_llty} zeroinitializer")
-			else:
-				lines.append(f"  %raw = call {emit_inner_ret_llty} {target_call_sym}({args_str})")
-				lines.append(f"  %ok0 = insertvalue {emit_outer_ret_llty} zeroinitializer, i8 0, 0")
-				lines.append(f"  %ok1 = insertvalue {emit_outer_ret_llty} %ok0, {emit_inner_ret_llty} %raw, 1")
-				lines.append(f"  %ok2 = insertvalue {emit_outer_ret_llty} %ok1, ptr null, 2")
-				lines.append(f"  ret {emit_outer_ret_llty} %ok2")
+			# Don't call `_wrap_ok_fnresult` here: it appends to
+			# `self.lines` (the active function body), but this thunk
+			# emits into a LOCAL `lines` buffer that's flushed via
+			# `self.module.emit_func` at the end.
+			lines.extend(self._ok_wrapped_call_lines(f"{emit_inner_ret_llty} {target_call_sym}", args_str, user_ret_type, emit_outer_ret_llty))
 		lines.append("}")
 		self.module.emit_func("\n".join(lines))
 
@@ -8214,38 +8207,23 @@ class _FuncBuilder:
 
 	def _ensure_nothrow_wrap_thunk(self, sym: str, call_sig) -> str:
 		"""Generate a can-throw wrapper thunk for a nothrow function pointer."""
-		wrap_name = f"@__nothrow_wrap_{sym.strip('@').replace('::', '_')}"
-		if wrap_name in self._nothrow_wrap_thunks:
-			return wrap_name
-		param_lltys = [self._llvm_type_for_typeid(t) for t in call_sig.param_types]
+		cached = self.module.nothrow_wrap_thunks.get(sym)
+		if cached is not None:
+			return cached
+		wrap_name = f"@__nothrow_wrap_{_llvm_ident_part(sym)}"
+		self.module.nothrow_wrap_thunks[sym] = wrap_name
 		ret_tid = call_sig.user_ret_type
-		is_void = self.type_table.is_void(ret_tid)
-		if is_void:
-			ok_llty = "i8"
-			ok_key = "Void"
+		ret_llty = "void" if self.type_table.is_void(ret_tid) else self._llvm_type_for_typeid(ret_tid)
+		if ret_llty == "void":
+			fnres_llty = self.module._declare_fnresult_named_type("Void", "i8")
 		else:
-			ok_llty = self._llvm_type_for_typeid(ret_tid)
-			ok_key = self.type_table.type_key_string(ret_tid)
-		fnres_llty = self.module._declare_fnresult_named_type(ok_key, ok_llty, ok_typeid=ret_tid if not is_void else None)
-		param_strs = ", ".join(f"{self._llty(t)} %a{i}" for i, t in enumerate(param_lltys))
-		arg_strs = ", ".join(f"{self._llty(t)} %a{i}" for i, t in enumerate(param_lltys))
-		lines = [f"define {fnres_llty} {wrap_name}({param_strs}) {{"]
-		lines.append("__bb_entry:")
-		if is_void:
-			lines.append(f"  call void {_llvm_fn_sym(sym)}({arg_strs})")
-			ok_val = "0"
-		else:
-			emit_ret = self._llty(ok_llty)
-			lines.append(f"  %raw = call {emit_ret} {_llvm_fn_sym(sym)}({arg_strs})")
-			ok_val = "%raw"
-		emit_ok = self._llty(ok_llty)
-		lines.append(f"  %ok0 = insertvalue {fnres_llty} zeroinitializer, i8 0, 0")
-		lines.append(f"  %ok1 = insertvalue {fnres_llty} %ok0, {emit_ok} {ok_val}, 1")
-		lines.append(f"  %res = insertvalue {fnres_llty} %ok1, {DRIFT_ERROR_PTR} null, 2")
-		lines.append(f"  ret {fnres_llty} %res")
+			ok_llty = "i8" if self._is_bool_type(ret_tid) else ret_llty
+			fnres_llty = self.module._declare_fnresult_named_type(self.type_table.type_key_string(ret_tid), ok_llty, ok_typeid=ret_tid)
+		params = ", ".join(f"{self._llty(self._llvm_type_for_typeid(t))} %a{i}" for i, t in enumerate(call_sig.param_types))
+		lines = [f"define internal {fnres_llty} {wrap_name}({params}) {{", "__bb_entry:"]
+		lines.extend(self._ok_wrapped_call_lines(f"{self._llty(ret_llty)} {_llvm_fn_sym(sym)}", params, ret_tid, fnres_llty))
 		lines.append("}")
-		self.module.funcs.append("\n".join(lines))
-		self._nothrow_wrap_thunks[wrap_name] = True
+		self.module.emit_func("\n".join(lines))
 		return wrap_name
 
 	def _lower_fnptr_const(self, instr: FnPtrConst) -> None:
