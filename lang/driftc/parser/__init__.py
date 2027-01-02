@@ -3885,8 +3885,7 @@ def parse_drift_workspace_to_hir(
 	module_type_names: frozenset[str] = frozenset()
 	module_trait_names: frozenset[str] = frozenset()
 	type_params_in_scope: frozenset[str] = frozenset()
-	# The `implement` header around the walk if it has no parameter list, and the bare names among its type arguments.
-	unlisted_header: parser_ast.ImplementDef | None = None
+	# The bare names among the type arguments of an `implement` header without a parameter list, for a note.
 	unlisted_header_names: frozenset[str] = frozenset()
 
 	def _type_params_of(*decls: object) -> frozenset[str]:
@@ -3895,19 +3894,23 @@ def parse_drift_workspace_to_hir(
 	def _is_bare_name(te: parser_ast.TypeExpr) -> bool:
 		return not te.args and te.module_alias is None and te.module_id is None
 
-	def _is_unlisted_header_param(file_aliases: dict[str, str], outer: parser_ast.TypeExpr, arg: parser_ast.TypeExpr) -> bool:
+	def _introduce_header_type_params(file_aliases: dict[str, str], impl: parser_ast.ImplementDef) -> None:
 		"""
-		Whether `arg` of `outer` is the `T` that spec 5.4.1 writes in `implement Debug for Box<T>`, without `implement<T>`.
+		`implement Debug for Box<T>` (spec 5.4.1) declares `T`, as `implement<T> Debug for Box<T>` does.
 
-		Only that form is spared: a trait implementation, and there only the target type itself, in the header or
-		repeated in a method. The name is still no type parameter for later stages, so any other use of it is reported,
-		and so is a name that is reserved, a trait of the module or a type of an imported one.
+		Recorded in the parsed declaration, so every later stage sees one form. A header with a list declares exactly what
+		the list says. Without one, only a direct argument of a named target type is a parameter, and only if its name means
+		nothing else: a type or trait of the module, the prelude, a reserved name. A type that an imported module exports
+		is taken as a missing qualifier and reported.
 		"""
-		if unlisted_header is None or unlisted_header.trait is None or not _is_bare_name(arg) or arg.name not in unlisted_header_names:
-			return False
-		if arg.name in FIXED_WIDTH_TYPE_NAMES or arg.name in module_trait_names or any(arg.name in _exported_types_for_module(mod) for mod in file_aliases.values()):
-			return False
-		return outer is unlisted_header.target or _type_expr_key(outer) == _type_expr_key(unlisted_header.target)
+		if impl.type_params or impl.trait is None or impl.target.name in ("&", "&mut", "fn"):
+			return
+		taken = module_type_names | module_trait_names | _UNQUALIFIED_TYPE_NAMES | FIXED_WIDTH_TYPE_NAMES | {"Self"}
+		for arg in impl.target.args:
+			if not _is_bare_name(arg) or arg.name in taken or arg.name in impl.type_params or any(arg.name in _exported_types_for_module(mod) for mod in file_aliases.values()):
+				continue
+			impl.type_params.append(arg.name)
+			impl.type_param_locs.append(arg.loc)
 
 	def _report_undeclared_type_name(path: Path, file_aliases: dict[str, str], te: parser_ast.TypeExpr, *, allow_traits: bool) -> None:
 		if te.name in type_params_in_scope or te.name in module_type_names or te.name in _UNQUALIFIED_TYPE_NAMES:
@@ -4119,8 +4122,7 @@ def parse_drift_workspace_to_hir(
 				_note_reserved_fixed_width(path, te)
 		for a in getattr(te, "args", []) or []:
 			# Only the head can be a trait.
-			if not _is_unlisted_header_param(file_aliases, te, a):
-				_resolve_type_expr_in_file(path, file_aliases, a)
+			_resolve_type_expr_in_file(path, file_aliases, a)
 
 	def _resolve_throws_types(path: Path, file_aliases: dict[str, str], decl: parser_ast.FunctionDef | parser_ast.TraitMethodSig | parser_ast.InterfaceMethodSig) -> None:
 		for te in decl.declared_throws_types:
@@ -4419,10 +4421,9 @@ def parse_drift_workspace_to_hir(
 					_resolve_type_expr_in_file(path, file_aliases, getattr(msig, "return_type", None))
 					_resolve_throws_types(path, file_aliases, msig)
 			for impl in getattr(prog, "implements", []) or []:
+				_introduce_header_type_params(file_aliases, impl)
 				type_params_in_scope = _type_params_of(impl) | {"Self"}
-				if not impl.type_params:
-					unlisted_header = impl
-					unlisted_header_names = frozenset(a.name for a in impl.target.args if _is_bare_name(a))
+				unlisted_header_names = frozenset() if impl.type_params else frozenset(a.name for a in impl.target.args if _is_bare_name(a))
 				_resolve_type_expr_in_file(path, file_aliases, impl.target)
 				_resolve_type_expr_in_file(path, file_aliases, getattr(impl, "trait", None), allow_traits=True, names_trait=True)
 				_resolve_trait_expr_in_file(path, file_aliases, getattr(impl, "require", None).expr if getattr(impl, "require", None) is not None else None)
@@ -4479,7 +4480,7 @@ def parse_drift_workspace_to_hir(
 					_resolve_throws_types(path, file_aliases, mfn)
 					_resolve_trait_expr_in_file(path, file_aliases, getattr(mfn, "require", None).expr if getattr(mfn, "require", None) is not None else None)
 					_resolve_types_in_block(path, file_aliases, mfn.body)
-				unlisted_header, unlisted_header_names = None, frozenset()
+				unlisted_header_names = frozenset()
 			for s in getattr(prog, "structs", []) or []:
 				# The struct face of an error shares the types of the error, walked below.
 				if s.is_synthesized_for_error:

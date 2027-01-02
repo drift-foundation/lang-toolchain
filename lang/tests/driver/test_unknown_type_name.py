@@ -140,9 +140,9 @@ def test_reported_program(tmp_path: Path, std: list[str]) -> None:
 	assert [(e.get("line"), e["message"]) for e in _errors(tmp_path, std, {"main.drift": source})] == [(2, "unknown type 'Nope'")]
 
 
-# Spec 5.4.1 writes `implement Tr for Box<T>` without `implement<T>`: that `T` is not reported where the target type is
-# written. Any other use of it is, and so is a name that means something else. The first two crashed the code generator,
-# the third was an internal error.
+# Spec 5.4.1 writes `implement Tr for Box<T>` without `implement<T>`: that `T` is a type parameter of the block. It is none
+# in a block without a trait or deeper in the target type, and a name that means something else is reported. The first
+# two crashed the code generator, the third was an internal error.
 def test_implement_header_without_a_parameter_list(tmp_path: Path, std: list[str]) -> None:
 	source = """\
 module main;
@@ -151,7 +151,7 @@ struct Box<T> { v: T }
 struct Wrap<T> { v: T }
 struct Cup<T> { v: T }
 trait Tr { fn tr(self: &Self) nothrow -> Int }
-implement Tr for Box<T> { pub fn tr(self: &Box<T>) nothrow -> Int { val z: Optional<@T> = Optional::None(); return 1; } }
+implement Tr for Box<T> { pub fn tr(self: &Box<T>) nothrow -> Int { val z: Optional<T> = Optional::None(); return 1; } }
 implement Box<@Nope> { pub fn q(self: &Box<@Nope>, i: Optional<@Nope>) nothrow -> Int { return 1; } }
 implement Box<@P> { pub fn r(self: &Box<@P>, i: &@P) nothrow -> Int { return i.x; } }
 implement Tr for Wrap<@P> { pub fn tr(self: &Wrap<@P>) nothrow -> Int { return 1; } }
@@ -161,7 +161,7 @@ implement Tr for Cup<Array<@T>> { pub fn tr(self: &Cup<Array<@T>>) nothrow -> In
 	errors = _errors(tmp_path, std, {"a.drift": _A, "main.drift": source.replace("@", "") + _MAIN})
 	assert sorted((e.get("line"), e["message"]) for e in errors) == [(number, f"unknown type '{name}'") for number, name in expected]
 	notes = {e.get("line"): e.get("notes") for e in errors}
-	assert notes[7] == ["to make 'T' a type parameter, write 'implement<T>'"]
+	assert notes[8] == ["to make 'Nope' a type parameter, write 'implement<Nope>'"]
 	assert notes[9] == notes[10] == ["an import binds a module, not its types; write 'm.P'"]
 
 

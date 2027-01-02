@@ -3292,3 +3292,37 @@ type.  Neither the package format nor the ABI changed.
 
 Tests: `lang/tests/driver/test_interface_parent_type_argument_conflict.py` (the valid programs
 compiled and run, also with parents from a package).
+
+### `implement Debug for Box<T>` declares the type parameter `T`
+
+**LANGUAGE_BUG.**  Spec §5.4.1 writes a generic trait implementation without a list after
+`implement`:
+
+```drift
+implement Debug for Box<T> require T is Debug { ... }
+```
+
+The header was accepted, but `T` was no type parameter.  The implementation applied to no `Box` ("no
+matching method" at the call), a method that used the field of type `T` was rejected, and one that
+needed the layout of `T` ended in an internal error, called or not.  The header now means the same as
+`implement<T> Debug for Box<T> ...`, which stays valid.
+
+Without a list, a name is a parameter if it is a direct argument of the target type and means nothing
+else: no type or trait of the module, no name of the prelude, no reserved name.  A type that an
+imported module exports is still reported ("write 'a.P'").  A header with a list declares what the
+list says, and nothing more.
+
+This replaces what "An unqualified type name that nothing declares is an error" above says of this
+header under "Not covered".
+
+**Migration.**
+- A misspelled type there (`implement Q for Box<Strng>`) is a type parameter, so the implementation is
+  for every `Box`; beside another one for a `Box` it is reported as overlapping (`E-IMPL-OVERLAP`).
+- `implement I for Box<T>` with an undeclared `T` and an interface `I` was accepted and had no effect.
+  It is now rejected like `implement<T> I for Box<T>` (`E_GENERIC_INTERFACE_IMPL`): implement the
+  interface for each concrete type.
+- `implement Q for &T` with an undeclared `T` is "unknown type 'T'"; write `implement<T> Q for &T`.
+
+The package format is unchanged, and no runtime boundary changed.
+
+Tests: `lang/tests/driver/test_implement_header_type_params.py` (compiled and run, also from a package).
