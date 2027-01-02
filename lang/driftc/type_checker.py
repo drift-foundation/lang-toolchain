@@ -15,6 +15,7 @@ checker integration will consume TypedFn once this matures.
 
 from __future__ import annotations
 
+import copy
 import os
 import sys
 from collections import ChainMap
@@ -169,6 +170,7 @@ from lang.driftc.core.function_id import (
 	function_symbol,
 )
 from lang.driftc.core.function_key import FunctionKey
+from lang.driftc.core.internal_names import lambda_fn_name
 from lang.driftc.core.type_resolve_common import FIXED_WIDTH_TYPE_NAMES, resolve_opaque_type
 from lang.driftc.core.type_subst import Subst, apply_subst
 from lang.driftc.core.generic_type_expr import GenericTypeExpr
@@ -794,6 +796,12 @@ class LambdaFnSpec:
 	return_type: TypeId
 	can_throw: bool
 	call_info_by_callsite_id: dict[int, "CallInfo"]
+	# Like the call info, the live map of the enclosing check: the `TypedFn` keeps only the entries of its own body.
+	instantiations_by_callsite_id: dict[int, "CallInstantiation"]
+	# The lambda as the checked body of a function would hold it: every function used as a value (a named function, or
+	# another such lambda) is an `HFnPtrConst`. Set at the end of the check of the enclosing function. `lambda_expr` keeps
+	# the names, because its body is type-checked again as a function of its own.
+	checked_lambda: "H.HLambda | None" = None
 
 
 class TypeChecker:
@@ -2997,8 +3005,7 @@ class TypeChecker:
 				# Retract the invalid-ABI publication `type_expr` made: an
 				# Unknown-component LambdaFnSpec / fnptr const must never
 				# stay lowering-consumable behind the poisoned binding.
-				_enclosing = function_symbol(fn_id).replace("::", "_").replace("#", "_")
-				_lam_fn_id = FunctionId(module=current_module_name, name=f"__lambda_fn_{_enclosing}_{getattr(lam, 'node_id', None)}", ordinal=0)
+				_lam_fn_id = FunctionId(module=current_module_name, name=lambda_fn_name(function_symbol(fn_id), getattr(lam, 'node_id', None)), ordinal=0)
 				self._lambda_fn_specs.pop(_lam_fn_id, None)
 				fnptr_consts_by_node_id.pop(getattr(lam, "node_id", None), None)
 				binding_types[bid] = self._unknown
@@ -8638,8 +8645,7 @@ class TypeChecker:
 							)
 						)
 						return record_expr(expr, self._unknown)
-					enclosing = function_symbol(fn_id).replace("::", "_").replace("#", "_")
-					name = f"__lambda_fn_{enclosing}_{expr.node_id}"
+					name = lambda_fn_name(function_symbol(fn_id), expr.node_id)
 					lambda_fn_id = FunctionId(module=current_module_name, name=name, ordinal=0)
 					if lambda_fn_id not in self._lambda_fn_specs:
 						self._lambda_fn_specs[lambda_fn_id] = LambdaFnSpec(
@@ -8650,6 +8656,7 @@ class TypeChecker:
 							return_type=exp_ret,
 							can_throw=exp_throw,
 							call_info_by_callsite_id=call_info_by_callsite_id,
+							instantiations_by_callsite_id=instantiations_by_callsite_id,
 						)
 					fn_ref = FunctionRefId(fn_id=lambda_fn_id, kind=FunctionRefKind.IMPL, has_wrapper=False)
 					call_sig = CallSig(param_types=tuple(exp_params), user_ret_type=exp_ret, can_throw=bool(exp_throw))
@@ -8664,8 +8671,7 @@ class TypeChecker:
 					expr.captures = res.captures
 				if captures or expr.explicit_captures:
 					return record_expr(expr, self._unknown)
-				enclosing = function_symbol(fn_id).replace("::", "_").replace("#", "_")
-				name = f"__lambda_fn_{enclosing}_{expr.node_id}"
+				name = lambda_fn_name(function_symbol(fn_id), expr.node_id)
 				lambda_fn_id = FunctionId(module=current_module_name, name=name, ordinal=0)
 				exp_params = list(lambda_param_types)
 				exp_ret = lambda_ret_type if lambda_ret_type is not None else self._unknown
@@ -8680,6 +8686,7 @@ class TypeChecker:
 						return_type=exp_ret,
 						can_throw=exp_throw,
 						call_info_by_callsite_id=call_info_by_callsite_id,
+						instantiations_by_callsite_id=instantiations_by_callsite_id,
 					)
 				fn_ref = FunctionRefId(fn_id=lambda_fn_id, kind=FunctionRefKind.IMPL, has_wrapper=False)
 				call_sig = CallSig(param_types=tuple(exp_params), user_ret_type=exp_ret, can_throw=exp_throw)
@@ -14415,6 +14422,13 @@ class TypeChecker:
 		# Before the rewrite below: it takes stored lambda bodies out of this HIR.
 		_check_owned_field_call_operands(body)
 		if fnptr_consts_by_node_id:
+			for spec in self.lambda_fn_specs():
+				if spec.origin_fn_id == fn_id and spec.checked_lambda is None:
+					checked_lambda = copy.deepcopy(spec.lambda_expr)
+					# The parts, not the lambda: the lambda itself has an entry too.
+					checked_lambda.body_expr = _apply_fnptr_consts(checked_lambda.body_expr)
+					checked_lambda.body_block = _apply_fnptr_consts(checked_lambda.body_block)
+					self._lambda_fn_specs[spec.fn_id] = replace(spec, checked_lambda=checked_lambda)
 			_apply_fnptr_consts(body)
 		if drift_debug.enabled("local_types_trace") and getattr(fn_id, "module", None) == "main" and getattr(fn_id, "name", None) == "run":
 			_check_dup_expr_ids("post_fnptr")

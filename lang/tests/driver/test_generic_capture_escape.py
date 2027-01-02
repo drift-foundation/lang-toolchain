@@ -75,6 +75,11 @@ def _position_of(source: str, marker: str) -> tuple[int, int]:
 	return source.count("\n", 0, offset) + 1, offset - (source.rfind("\n", 0, offset) + 1) + 1
 
 
+# The origin analysis (return and store rules) runs before the per-instance capture check. Where a program returns the
+# escaping callback, its return rule reports first and the capture check is not reached.
+_RETURN_RULE = "returned value holds a reference to"
+
+
 def _note_position(source: str, marker: str) -> tuple[int, int]:
 	"""Where the compiler places a call: after the callee's name. A marker `fn name` is that declaration."""
 	line, column = _position_of(source, marker)
@@ -93,11 +98,6 @@ def _assert_rejected(built: tuple[int, list[dict], Path], source: str, *, messag
 	assert (error["line"], error["column"]) == _position_of(source, at), error
 	assert [(n["line"], n["column"]) for n in notes] == [_note_position(source, m) for m in instantiated_at], notes
 	assert all("is instantiated" in n["message"] for n in notes), notes
-
-
-# The origin analysis (return and store rules) runs before the per-instance capture check. Where a program returns the
-# escaping callback, its return rule reports first and the capture check is not reached.
-_RETURN_RULE = "returned value holds a reference to"
 
 
 def _assert_rejected_by_return_rule(built: tuple[int, list[dict], Path]) -> None:
@@ -164,17 +164,13 @@ fn make() nothrow -> core.Callback0<Int> {
 }
 
 # These return the escaping callback from `make`, so the return rule reports them (see `_RETURN_RULE`).
-_REJECTED_BY_RETURN_RULE = frozenset(name for name in _REJECTED if name != "called_in_a_stored_function")
+_REJECTED_BY_RETURN_RULE = frozenset(_REJECTED)
 
 
-@pytest.mark.parametrize("name", sorted(_REJECTED))
+@pytest.mark.parametrize("name", sorted(_REJECTED_BY_RETURN_RULE))
 def test_instance_with_an_escaping_reference_capture_is_rejected(tmp_path: Path, name: str) -> None:
-	body, message, at, notes = _REJECTED[name]
-	source = _PRELUDE + body + _MAIN
-	if name in _REJECTED_BY_RETURN_RULE:
-		_assert_rejected_by_return_rule(_build(tmp_path, source))
-		return
-	_assert_rejected(_build(tmp_path, source), source, message=message, at=at, instantiated_at=notes)
+	body = _REJECTED[name][0]
+	_assert_rejected_by_return_rule(_build(tmp_path, _PRELUDE + body + _MAIN))
 
 
 # Every one of these is compiled, linked and run, and must exit 42.

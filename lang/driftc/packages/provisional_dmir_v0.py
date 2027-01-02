@@ -56,8 +56,13 @@ from lang.driftc.traits.world import TraitKey, TypeKey, names_type_param, resolv
 # 5: `HThrow` has no `bare_name`.  In a version-4 payload a bare `throw e` is
 #    an `HMove` with that mark, which this compiler would read as the source's
 #    own `throw move e`: it would move a Copy error and accept any other.
+# 6: the bodies of lambdas that became functions are checked by the origin
+#    analysis, and `origin_summaries` has the ones a summary names under
+#    `__lambda_fn_<function>.<N>`.  A version-5 package may hold a generic
+#    function whose lambda returns a reference to its own local: its summary
+#    does not say that the lambda was never checked.
 PAYLOAD_KIND: str = "provisional-dmir"
-PAYLOAD_VERSION: int = 5
+PAYLOAD_VERSION: int = 6
 
 
 def payload_refusal(payload_kind: object, payload_version: object) -> str | None:

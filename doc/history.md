@@ -2869,3 +2869,58 @@ is still not reported by the checker and ends in a clang error.
 **Migration.**  A destructor that did not run before now runs when a variable of interface or
 `CallbackN` type is assigned again.  Rebuild packages to get the fix in their code.  The payload
 format and the runtime boundary are unchanged (ABI 24).
+
+### The body of a lambda used as a function value is checked for escaping references
+
+**LANGUAGE_BUG (use after free accepted from safe code).**  A lambda without captures
+that is given a function type becomes a function of its own.  The origin analysis (see
+"A value that holds a reference cannot be returned or stored past its referent" above)
+never saw the body of such a function, so all of these compiled and read freed memory:
+
+```drift
+val f: Fn(Int) nothrow -> Optional<&Array<Int> > = |n: Int| nothrow => { val h = [n, 1, 2]; return Optional::Some(&h); };
+val g: Fn(Int) nothrow -> &Array<Int> = |n: Int| nothrow => { val h = [n, 1, 2]; return &h; };
+val s: Fn(&mut Optional<&Array<Int> >) nothrow -> Int = |out: &mut Optional<&Array<Int> >| nothrow => { val h = [42, 1, 2]; *out = Optional::Some(&h); return 0; };
+```
+
+The body is now analysed like the body of a named function: the return, store and block
+rules apply to it, with the messages they have elsewhere
+(`returned value holds a reference to 'h', which does not outlive the function (MVP escape rule)`,
+`cannot store a reference to 'h' through parameter 'out': 'h' does not outlive the call`).
+It does not matter whether the lambda is called, where it is stored (a local, a field, the
+result of a function), or whether it stands in another lambda or in a generic function.
+A named function that the body uses as a value counts there as it does in a named function:
+`return apply(some, h);` is rejected when `some` hands its argument back.
+
+- **Calls.**  A call of such a function value does what the body does; it was judged by
+  its parameter types.  Newly rejected: a call that hands a reference to a local to a
+  body that keeps it for the life of the program
+  (`cannot pass a reference to 'h' to retaining parameter 'v': ..`), and a call that
+  makes the body hold a reference to its own local through a callable or a type argument
+  (`call result holds a reference to a local of the called function, ..`).  Newly accepted:
+  a use of the result that is wrong only for an argument the body does not hand back.
+  With `val first: Fn(&Handle, &Handle) nothrow -> &Handle = |a: &Handle, _b: &Handle| nothrow => a;`
+  the result of `first(&outer, &inner)` may be kept as long as `outer` lives.
+- **Generic functions.**  An escape in such a body is reported once, in the generic
+  function, with and without instances.
+- **Packages.**  A package with such an escape is not built.  When a function of a package
+  returns such a lambda, `origin_summaries` has an entry for the lambda too, under its
+  generated name.  A call of one without an entry is an error that says to rebuild the
+  package (`the package of the called function '__lambda_fn_..' carries no origin summary for it; ..`).
+- **Package format: `payload_version` 6.**  A generic function of a package may use such a
+  lambda only inside its own body.  No summary names that lambda, so the package cannot
+  show that it was never checked, and the instance made from it read freed memory.  The
+  compiler therefore reads version 6 only and refuses every package built before this
+  change, those of earlier 0.41 builds (versions 3 to 5) included.
+- **Names of generated functions.**  The function made from a lambda was called
+  `__lambda_fn_<function>_<N>`.  A source function can have that name, and the lambdas of
+  the second overload of `f` (`f#1`) and of a function `f_1` got the same one: such a
+  program did not link, or one lambda ran in place of the other.  The name is now
+  `__lambda_fn_<function>.<N>`, with `.o` for `#`, `.m` for `::` and `..` for a dot, which no
+  source function can have and no two lambdas share.
+
+**Migration.**  Return or store the owned value, or take the referent as a `&T` parameter.
+No in-tree Drift source needed a change.  Rebuild every package built by an earlier 0.41
+compiler.  No runtime boundary changed, so `DRIFT_RT_ABI_VERSION` stays 24.
+
+Tests: `lang/tests/driver/test_stored_function_body_origins.py`.

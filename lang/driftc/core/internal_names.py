@@ -1,9 +1,9 @@
 # vim: set noexpandtab: -*- indent-tabs-mode: t -*-
-"""Names the compiler invents for locals, in a form no program can write.
+"""Names the compiler invents for locals and functions, in a form no program can write.
 
 The grammar's identifier rule (`NAME`, `lang/driftc/parser/grammar.lark`)
 accepts only `[A-Za-z0-9_]`.  A name with a `.` in it can therefore never be
-the name of a source binding, and LLVM accepts the dot in a local name.
+the name of a source binding or function, and LLVM accepts the dot in a name.
 
 A `__` prefix alone does not give that guarantee: the grammar accepts
 `val __x = ...`, so an invented name that is a plain identifier can meet a
@@ -63,3 +63,25 @@ def immediate_env_local_name(lambda_id: int) -> str:
 def hidden_env_param_name(lambda_id: int) -> str:
 	"""Hidden env parameter of a lambda's lowered function."""
 	return f"__env_.{int(lambda_id)}"
+
+
+_LAMBDA_FN_PREFIX = "__lambda_fn_"
+
+
+def lambda_fn_name(enclosing: str, node_id: int | None) -> str:
+	"""Name of the function made from a lambda without captures that is used as
+	a function value. `enclosing` is the symbol of the function it is written
+	in (`function_symbol`), `node_id` the lambda's id there.
+
+	Two lambdas never get the same name. The parts of the symbol that are not
+	identifier characters are written with a dot (`.` as `..`, `::` as `.m`,
+	`#` as `.o`), so `f#1` and `f_1` stay different, and a dot before the
+	node id ends the symbol. The name is also the linker symbol: ELF and LLVM
+	accept the dot."""
+	return f"{_LAMBDA_FN_PREFIX}{enclosing.replace('.', '..').replace('::', '.m').replace('#', '.o')}.{node_id}"
+
+
+def is_lambda_fn_name(name: str) -> bool:
+	"""True only for a name made by `lambda_fn_name`: a source function can be
+	called `__lambda_fn_main_3`, but its name has no dot."""
+	return name.startswith(_LAMBDA_FN_PREFIX) and "." in name

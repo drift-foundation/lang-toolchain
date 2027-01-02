@@ -87,7 +87,9 @@ whose module payload has no such list, or whose list holds an entry or an
 atom this compiler does not know (`origin_summaries_problem`), and asks for
 the package to be rebuilt. A call of a generic function of a package that
 the list has no entry for is an error too (`MSG_PACKAGE_NO_SUMMARY`). There is
-no second way to read a package.
+no second way to read a package. When a summary names a lambda that became a
+function (a function that returns one), the list has an entry for that lambda
+as well, and a call of one without an entry is the same error.
 
 A summary read from a package knows the interface implementations its own
 build had. The program that uses the package may have more: its own, or those
@@ -111,7 +113,15 @@ that the place that calls it, directly or by handing it to a function that
 calls it, applies what the body does to the arguments: a store into a
 captured variable is held against that variable there.
 
-A named function used as a value carries `FN(n)` in the same way. A summary
+A lambda without captures that is given a function type is a function of its
+own: the type checker takes it out of the enclosing body and leaves a function
+value there (`HFnPtrConst`; the lambda is kept in a `LambdaFnSpec`, where the
+functions its own body uses as values are `HFnPtrConst` too). Its body
+is analysed like the body of a named function, with the types of the function
+it was written in (`lambda_specs`), and has a summary under its generated name.
+
+A named function used as a value carries `FN(n)` in the same way, and so does
+a lambda that became a function. A summary
 also says which callable parameters the function calls, and with what
 (`K(i, pos)`; `KM` when the callable takes that argument by `&mut`), and that
 the result holds what such a call gives (`KR(i)`), so that a lambda or a
@@ -209,6 +219,7 @@ from typing import Iterable, Mapping
 
 from lang.driftc.core.diagnostics import Diagnostic
 from lang.driftc.core.function_id import FunctionId, function_id_from_obj, function_id_to_obj
+from lang.driftc.core.internal_names import is_lambda_fn_name
 from lang.driftc.core.span import Span
 from lang.driftc.core.types_core import ContainsRef, TypeId, TypeKind, TypeTable
 from lang.driftc.stage1 import hir_nodes as H
@@ -473,6 +484,7 @@ class RefOriginAnalysis:
 		external_summaries: Mapping[FunctionId, object] | None = None,
 		package_functions: Iterable[FunctionId] = (),
 		checked_again: Mapping[FunctionId, object | None] | None = None,
+		lambda_specs: Iterable[object] = (),
 	) -> None:
 		self.type_table = type_table
 		# The program already has type errors. Its typed bodies may be incomplete, so a form the analysis cannot
@@ -520,6 +532,8 @@ class RefOriginAnalysis:
 		self.checked_again: Mapping[FunctionId, object | None] = checked_again or {}
 		for fn_id in self.checked_again:
 			self.summaries.pop(fn_id, None)
+		# The lambdas that became functions of their own, by generated name.
+		self.lambda_specs: dict[FunctionId, object] = {spec.fn_id: spec for spec in lambda_specs}
 
 	# ── summaries in a package ───────────────────────────────────────────
 
@@ -989,6 +1003,20 @@ class RefOriginAnalysis:
 					raise
 				continue
 			self.summaries[fn_id] = _EMPTY_SUMMARY
+		for fn_id, spec in self.lambda_specs.items():
+			typed_fn = typed_fns.get(spec.origin_fn_id)
+			if typed_fn is None:
+				continue
+			try:
+				assert spec.checked_lambda is not None, f"the check of the function around {fn_id.name} did not finish"
+				passes[fn_id] = _FnPass(self, spec.origin_fn_id, replace(typed_fn, call_info_by_callsite_id=spec.call_info_by_callsite_id, instantiations_by_callsite_id=spec.instantiations_by_callsite_id), lam=spec.checked_lambda, return_type=spec.return_type)
+			except Exception:
+				if not self.lenient:
+					raise
+				continue
+			# A generated name has a node id in it. If a package names a lambda the same (one of a function whose body is
+			# analysed again here), what the package says about it stays part of the answer.
+			self.summaries[fn_id] = self.summaries.get(fn_id, _EMPTY_SUMMARY)
 		pending = list(passes)
 		# No round limit: a summary only grows (each result is joined with the one before), and the atoms a summary can
 		# be made of are a finite set, so the loop ends. One round moves a fact one call up: a chain of calls needs as
@@ -1028,15 +1056,25 @@ class RefOriginAnalysis:
 				package = _package_of_module(self.type_table, fn_id.module)
 				p.diagnostics = [replace(d, message=d.message + MSG_IN_PACKAGE_SUFFIX.format(package=package), code=None) for d in p.diagnostics]
 			diagnostics.extend(p.diagnostics)
-		self._analysed = list(passes)
+		# A lambda that became a function goes with the summaries that name it: nobody else can call it.
+		self._analysed = [fn_id for fn_id in passes if fn_id not in self.lambda_specs]
+		listed = set(self._analysed)
+		for fn_id in self._analysed:
+			summary = self.summaries[fn_id]
+			for atom in sorted(summary.ret | {a for edge in summary.stores for a in edge}):
+				target = self.fn_refs[atom[1]] if atom[0] == "FN" else None
+				if target in passes and target not in listed:
+					listed.add(target)
+					self._analysed.append(target)
 		return diagnostics
 
 class _FnPass:
 	"""The analysis of one function body."""
 
-	def __init__(self, an: RefOriginAnalysis, fn_id: FunctionId, typed_fn: object, *, lam: H.HLambda | None = None) -> None:
+	def __init__(self, an: RefOriginAnalysis, fn_id: FunctionId, typed_fn: object, *, lam: H.HLambda | None = None, return_type: TypeId | None = None) -> None:
 		"""`lam` selects the body of a lambda written in `typed_fn`: its parameters are the parameters, the bindings of
-		the enclosing function it uses outlive it, and its returns are checked against its own result type."""
+		the enclosing function it uses outlive it, and its returns are checked against its own result type:
+		`return_type`, for a lambda that became a function, else the one recorded for the lambda."""
 		self.an = an
 		self.tt = an.type_table
 		self.fn_id = fn_id
@@ -1060,7 +1098,7 @@ class _FnPass:
 			self.params = [int(p.binding_id) for p in lam.params if p.binding_id is not None]
 			lam_ty = self.expr_types.get(lam.node_id)
 			lam_td = self.tt.get(lam_ty) if lam_ty is not None else None
-			self.return_type = lam_td.param_types[-1] if lam_td is not None and lam_td.kind is TypeKind.FUNCTION and lam_td.param_types else None
+			self.return_type = return_type if return_type is not None else lam_td.param_types[-1] if lam_td is not None and lam_td.kind is TypeKind.FUNCTION and lam_td.param_types else None
 			if lam.body_expr is not None:
 				self.tail = lam.body_expr
 			elif self.body is not None and self.body.statements and isinstance(self.body.statements[-1], H.HExprStmt):
@@ -2718,6 +2756,9 @@ class _FnPass:
 		if summary is None:
 			target = self.an.resolve(fn_id, None)
 			if target is None:
+				if is_lambda_fn_name(fn_id.name) and self.report and not self.an.lenient:
+					# A lambda in the summary of a package function, and the package has no entry for the lambda.
+					self._diag(MSG_PACKAGE_NO_SUMMARY.format(name=fn_id.name), span)
 				return None
 			self.callees.add(target)
 			summary = self._summary_of(target, span)
@@ -2725,9 +2766,15 @@ class _FnPass:
 				return None
 		sig = self.an.signatures_by_id.get(target if target is not None else fn_id)
 		width = max(len(args), len(getattr(sig, "param_type_ids", None) or []) if every else 0)
+		if every and is_lambda_fn_name(fn_id.name):
+			# No signature is recorded under a generated name: as many arguments as the summary speaks of.
+			atoms = summary.ret | {a for edge in summary.stores for a in edge}
+			width = max([width] + [i + 1 for i in summary.retained] + [(a[1] // 256 if a[0] in ("K", "KM") else a[1]) + 1 for a in atoms if a[0] not in ("RAW", "LOC", "FN", "UKF", "CLOC", "CX")])
 		padded = [(args[pos] if pos < len(args) else set()) | every for pos in range(width)]
 		self._apply_retaining(target, summary, padded, span)
-		return self._apply_summary(summary, padded, span)
+		spec = self.an.lambda_specs.get(fn_id)
+		# Called in the function it was written in, a lambda has that function's type variables: they are still open here.
+		return self._apply_summary(summary, padded, span, cond="conditional" if spec is not None and spec.origin_fn_id == self.fn_id else "holds")
 
 	def _summary_of(self, callee_id: FunctionId, span: Span | None) -> OriginSummary | None:
 		"""The summary of a called function; None when it has none. A generic function of a package without one is an
@@ -2757,6 +2804,9 @@ class _FnPass:
 		return self.an.resolve(fn_id, None)
 
 	def _callee_param_names(self, callee_id: FunctionId | None) -> list[str]:
+		spec = self.an.lambda_specs.get(callee_id)
+		if spec is not None:
+			return [p.name for p in spec.lambda_expr.params]
 		sig = self.an.signatures_by_id.get(callee_id) if callee_id is not None else None
 		return list(getattr(sig, "param_names", None) or [])
 
@@ -3068,6 +3118,7 @@ def analyze_ref_origins(
 	external_summaries: Mapping[FunctionId, object] | None = None,
 	package_functions: Iterable[FunctionId] = (),
 	checked_again: Mapping[FunctionId, object | None] | None = None,
+	lambda_specs: Iterable[object] = (),
 	summaries_out: dict[FunctionId, dict] | None = None,
 ) -> list[Diagnostic]:
 	"""Run the origin analysis over all typed function bodies, lambda bodies included, and return the violations.
@@ -3076,8 +3127,9 @@ def analyze_ref_origins(
 	packages say about their functions, for those whose body is not in `typed_fns`. `package_functions`: the generic
 	functions of the loaded packages; a call of one that has no summary is an error. `checked_again`: the typed bodies of
 	those that had to be type-checked here (`package_functions_to_check_again`), None for one that could not be.
-	`summaries_out` receives the summaries of the functions analysed here, in the form a package carries them."""
-	analysis = RefOriginAnalysis(type_table=type_table, signatures_by_id=signatures_by_id, function_keys_by_fn_id=function_keys_by_fn_id, lenient=lenient, external_summaries=external_summaries, package_functions=package_functions, checked_again=checked_again)
+	`lambda_specs`: the lambdas that the type checker made functions of their own (`TypeChecker.lambda_fn_specs`); their
+	bodies are not in `typed_fns`. `summaries_out` receives the summaries of the functions analysed here, in the form a package carries them."""
+	analysis = RefOriginAnalysis(type_table=type_table, signatures_by_id=signatures_by_id, function_keys_by_fn_id=function_keys_by_fn_id, lenient=lenient, external_summaries=external_summaries, package_functions=package_functions, checked_again=checked_again, lambda_specs=lambda_specs)
 	diagnostics = analysis.analyze_program(typed_fns)
 	if summaries_out is not None:
 		summaries_out.update(analysis.export_summaries())

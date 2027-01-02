@@ -5950,7 +5950,7 @@ def compile_stubbed_funcs(
 	# also runs on a program with type errors, so that this entry point reports both kinds at once.
 	if pass1_state is None:
 		with _timed("ref_origins"):
-			type_diags.extend(analyze_ref_origins(typed_fns_by_id, signatures_by_id, type_table=shared_type_table, function_keys_by_fn_id=function_keys_by_fn_id, lenient=_has_error(type_diags), external_summaries=origin_summaries))
+			type_diags.extend(analyze_ref_origins(typed_fns_by_id, signatures_by_id, type_table=shared_type_table, function_keys_by_fn_id=function_keys_by_fn_id, lenient=_has_error(type_diags), external_summaries=origin_summaries, lambda_specs=type_checker.lambda_fn_specs()))
 	if type_diags:
 		checked.diagnostics.extend(type_diags)
 	typevar_diags: list[Diagnostic] = []
@@ -13305,7 +13305,7 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 	if type_diags:
 		# The return and store rules are reported together with the type errors (the origin analysis runs again below,
 		# after the capture checks, on a program without type errors).
-		type_diags.extend(analyze_ref_origins(typed_fns, signatures_by_id_all, type_table=type_table, function_keys_by_fn_id=pass1_function_keys, lenient=True, external_summaries=_pkg_origin_summaries, package_functions=external_template_keys_by_fn_id))
+		type_diags.extend(analyze_ref_origins(typed_fns, signatures_by_id_all, type_table=type_table, function_keys_by_fn_id=pass1_function_keys, lenient=True, external_summaries=_pkg_origin_summaries, package_functions=external_template_keys_by_fn_id, lambda_specs=type_checker.lambda_fn_specs()))
 		return _report_type_diags()
 
 	# `post_check_analysis` covers post-typecheck infrastructure work:
@@ -13355,7 +13355,7 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 	# One origin analysis checks the return and store rules of every function: a value that holds a reference may not be
 	# returned or stored past what the reference points at (`stage1/ref_origins.py`). It covers the lambda bodies too. It
 	# runs after the capture checks above, which name an escaping callback more precisely.
-	origin_diags = analyze_ref_origins(typed_fns, signatures_by_id_all, type_table=type_table, function_keys_by_fn_id=pass1_function_keys, external_summaries=_pkg_origin_summaries, package_functions=external_template_keys_by_fn_id, checked_again=_checked_again, summaries_out=_origin_summaries_out)
+	origin_diags = analyze_ref_origins(typed_fns, signatures_by_id_all, type_table=type_table, function_keys_by_fn_id=pass1_function_keys, external_summaries=_pkg_origin_summaries, package_functions=external_template_keys_by_fn_id, checked_again=_checked_again, lambda_specs=type_checker.lambda_fn_specs(), summaries_out=_origin_summaries_out)
 	if origin_diags:
 		_assert_all_phased(origin_diags, context="typecheck")
 		if args.json:
