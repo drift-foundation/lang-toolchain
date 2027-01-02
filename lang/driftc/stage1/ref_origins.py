@@ -77,6 +77,23 @@ method may do what any implementation of that method in the program does.
 Generic functions are analysed once, as templates; a type variable counts as
 a type that can hold a reference.
 
+A trait method called on a type variable is judged by its parameter types.
+They do not show everything: an implementation can store an argument through
+a shared receiver (in a `core.Cell`) or keep it for good. The implementations
+that do such a thing are found with the summaries (`beyond_types`); most
+programs have none. When there is one, every generic function gets a second
+summary (`involved_summaries`), in which a trait method called on a type
+variable also does what any implementation of the trait does. A call uses the
+second summary when one of its type arguments is, or is built from, a type
+that such an implementation is written for, or when its type arguments are not
+known (`_involved_call`). In the second summary the type variables are not told
+apart, nor the traits. An error in the body of a generic function that only
+the second pass over it finds is reported when a call reaches that pass.
+A lambda without captures that became a function (below) belongs to the
+function it is written in: in a generic function it has a second summary too,
+its second pass counts when that of the function does, and the function value
+says which of the two passes made it (`involved_fn_refs`).
+
 A package carries the summaries of its functions (`origin_summaries` in the
 module payload, `export_summaries`). A compilation that loads the package
 does not type-check the bodies of its generic functions again and takes
@@ -104,6 +121,14 @@ method: one that calls a function that calls the method has a summary that
 depends on it too. When a body
 cannot be checked here, its summary is not used, and a call of the function is
 an error (`MSG_PACKAGE_NOT_CHECKED`).
+
+A package does not carry the second summary of a generic function
+(`involved_summaries`), nor does it know the trait implementations of the
+program. When the analysis has found an implementation that does more than its
+types say (`implementations_beyond_types`) and a package calls a method of
+that name, the driver type-checks the generic functions in the same way and
+runs the analysis again, until no such implementation is new.
+The lambdas in these bodies that became functions are analysed with them.
 
 A lambda body is checked where it is written, as a function of its own: its
 parameters are the parameters, its returns are held against its own result
@@ -294,9 +319,9 @@ MSG_RETAIN_UNTRACED = "value passed to retaining parameter '{target}' may hold a
 MSG_STORE_NO_PLACE = "internal compiler error: the escape analysis cannot name the place this assignment writes; the program is not accepted (MVP escape rule)"
 MSG_SCOPE_UNKNOWN = "internal compiler error: the escape analysis does not know how long {what} lives; the program is not accepted (MVP escape rule)"
 MSG_PACKAGE_NO_SUMMARY = "the package of the called function '{name}' carries no origin summary for it; rebuild the package with this compiler (MVP escape rule)"
-MSG_PACKAGE_NOT_CHECKED = "the program implements an interface that a package calls, and the body of the called package function '{name}' cannot be checked with that implementation; the program is not accepted (MVP escape rule)"
+MSG_PACKAGE_NOT_CHECKED = "the program implements {what} that a package calls, and the body of the called package function '{name}' cannot be checked with that implementation; the program is not accepted (MVP escape rule)"
 # Appended to a violation found in the body of a package function that is checked again.
-MSG_IN_PACKAGE_SUFFIX = " (in a function of package '{package}', with the interface implementations of this program)"
+MSG_IN_PACKAGE_SUFFIX = " (in a function of package '{package}', with the {what} implementations of this program)"
 MSG_CALL_RETURNS_LOCAL = "call result holds a reference to a local of the called function, which does not outlive the call (MVP escape rule)"
 MSG_CALL_GENERIC_KEEPS = "the called generic function keeps a reference to a local of its own longer than that local when a type argument holds a reference, as one does at this call (MVP escape rule)"
 MSG_CALL_TOO_DEEP = "this call applies callables inside callables more than {limit} levels deep; the compiler cannot follow references through it (MVP escape rule)"
@@ -485,6 +510,7 @@ class RefOriginAnalysis:
 		package_functions: Iterable[FunctionId] = (),
 		checked_again: Mapping[FunctionId, object | None] | None = None,
 		lambda_specs: Iterable[object] = (),
+		checked_again_for_trait: bool = False,
 	) -> None:
 		self.type_table = type_table
 		# The program already has type errors. Its typed bodies may be incomplete, so a form the analysis cannot
@@ -492,6 +518,12 @@ class RefOriginAnalysis:
 		self.lenient = lenient
 		self.signatures_by_id: Mapping[FunctionId, object] = signatures_by_id or {}
 		self.summaries: dict[FunctionId, OriginSummary] = {}
+		# A generic function has a second summary, for the calls whose type arguments involve a type with a trait
+		# implementation that does more than its parameter types say (`implementations_beyond_types`). `beyond_types` are
+		# those implementations and `beyond_heads` the types they are written for (`_head`). Empty in nearly every program.
+		self.involved_summaries: dict[FunctionId, OriginSummary] = {}
+		self.beyond_types: set[FunctionId] = set()
+		self.beyond_heads: set[tuple] = set()
 		self._fn_by_key: dict[object, FunctionId] = {}
 		for fn_id, key in (function_keys_by_fn_id or {}).items():
 			self._fn_by_key.setdefault(key, fn_id)
@@ -513,7 +545,9 @@ class RefOriginAnalysis:
 		self._family_cache: dict[TypeId, set[tuple[str, str]]] = {}
 		# Named functions used as values: the `FN` atoms, valid in every function of the program.
 		self.fn_refs: list[FunctionId] = []
-		self._fn_ref_index: dict[FunctionId, int] = {}
+		self._fn_ref_index: dict[tuple[FunctionId, bool], int] = {}
+		# Those that stand for a lambda of a generic function as its second pass sees it (`involved_summaries`).
+		self.involved_fn_refs: set[int] = set()
 		# Functions whose body is not in this compilation (a generic function of a package): the package says what a call
 		# does. A function analysed here replaces what a package said about it.
 		self._analysed: list[FunctionId] = []
@@ -530,6 +564,7 @@ class RefOriginAnalysis:
 		# with are not all there are (`package_functions_to_check_again`). What the package said about them is not used.
 		# None: the body could not be checked; a call of the function is an error.
 		self.checked_again: Mapping[FunctionId, object | None] = checked_again or {}
+		self.checked_again_for_trait = checked_again_for_trait
 		for fn_id in self.checked_again:
 			self.summaries.pop(fn_id, None)
 		# The lambdas that became functions of their own, by generated name.
@@ -835,12 +870,14 @@ class RefOriginAnalysis:
 					stack.extend(self._type_args(tid))
 		return False
 
-	def fn_atom(self, fn_id: FunctionId) -> Atom:
-		idx = self._fn_ref_index.get(fn_id)
+	def fn_atom(self, fn_id: FunctionId, involved: bool = False) -> Atom:
+		idx = self._fn_ref_index.get((fn_id, involved))
 		if idx is None:
 			idx = len(self.fn_refs)
 			self.fn_refs.append(fn_id)
-			self._fn_ref_index[fn_id] = idx
+			self._fn_ref_index[(fn_id, involved)] = idx
+			if involved:
+				self.involved_fn_refs.add(idx)
 		return ("FN", idx)
 
 	def _interface_family(self, owner_id: TypeId) -> set[tuple[str, str]]:
@@ -890,6 +927,155 @@ class RefOriginAnalysis:
 				return None
 			targets.append(target)
 		return targets
+
+	def trait_targets(self, trait_key: object, method_name: str | None) -> list[FunctionId]:
+		"""The analysed implementations a call of a trait method on a type variable may reach, whatever the type variable
+		stands for. Matched by the trait they are written for, as in `dispatch_targets`. An implementation without a
+		summary (an intrinsic has no body) is left out: the call is judged by the parameter types as well."""
+		module, name = getattr(trait_key, "module", None), getattr(trait_key, "name", None)
+		targets: list[FunctionId] = []
+		for fn_id, sig in self._impl_methods.get(method_name or "", ()):
+			impl_module = getattr(sig, "impl_trait_module", None)
+			if getattr(sig, "impl_trait_name", None) != name or (impl_module is not None and module is not None and impl_module != module):
+				continue
+			target = self.resolve(fn_id, None)
+			if target is not None:
+				targets.append(target)
+		return targets
+
+	def conservative_summary(self, arg_types: list[TypeId | None], force_mut: Iterable[int] = (), never_mut: Iterable[int] = ()) -> OriginSummary:
+		"""What a callee that cannot be looked into may do, read off its parameter types alone.
+
+		The result may derive from every argument; what a `&mut` argument points at may receive every other argument;
+		an argument that may be a closure may be called with every other argument.
+		"""
+		holders = [i for i, ty in enumerate(arg_types) if self.may_hold(ty)]
+		ret: set[Atom] = set()
+		for i in holders:
+			ret.add(_A(i))
+			ret.add(_B(i))
+		stores: set[tuple[Atom, Atom]] = set()
+		for i, ty in enumerate(arg_types):
+			if i in never_mut:
+				continue
+			if i in force_mut:
+				receives = ty is None or self.may_hold(ty)
+			elif ty is None:
+				receives = False
+			else:
+				td = self.type_table.get(ty)
+				receives = td.kind is TypeKind.REF and bool(getattr(td, "ref_mut", False)) and self.may_hold(self.pointee(ty))
+			if not receives:
+				continue
+			for j in holders:
+				if j != i:
+					stores.add((_A(i), _A(j)))
+					stores.add((_A(i), _B(j)))
+		for i in holders:
+			if not self.may_hide_callable(arg_types[i]):
+				continue
+			for j in holders:
+				if j != i:
+					stores.add((_K(i, _K_ANY), _A(j)))
+					stores.add((_K(i, _K_ANY), _B(j)))
+		return OriginSummary(ret=frozenset(ret), stores=frozenset(stores))
+
+	def implementations_beyond_types(self, *, involved: bool = False) -> set[FunctionId]:
+		"""The methods of trait implementations that do more with references than their parameter types say.
+
+		A call of a trait method on a type variable is judged by the parameter types. These are the implementations for
+		which that is not enough: one that stores through a shared receiver, or keeps an argument for good. `involved`: also
+		one written for a generic type that does so only for some of its type arguments (its second summary says so).
+		"""
+		out: set[FunctionId] = set()
+		interfaces = {(schema.module_id, schema.name) for schema in self.type_table.interface_bases.values()}
+		for impls in self._impl_methods.values():
+			for fn_id, sig in impls:
+				if (getattr(sig, "impl_trait_module", None) or fn_id.module, getattr(sig, "impl_trait_name", None)) in interfaces:
+					# A call of an interface method is always judged by the implementations (`dispatch_targets`).
+					continue
+				target = self.resolve(fn_id, None)
+				found = [self.summaries.get(target), self.involved_summaries.get(target) if involved else None] if target is not None else []
+				if any(summary is not None and not self._follows_from_types(summary, sig) for summary in found):
+					out.add(fn_id)
+		return out
+
+	def _head(self, ty: TypeId) -> tuple:
+		"""A type without its type arguments: what an implementation is written for."""
+		td = self.type_table.get(ty)
+		return td.kind, td.module_id, td.name
+
+	def _implemented_for(self, fn_id: FunctionId) -> tuple | None:
+		"""The type a method of an implementation is written for; None when it is written for every type, or not known."""
+		sig = self.signatures_by_id.get(fn_id)
+		ty = getattr(sig, "impl_target_type_id", None)
+		if ty is None:
+			ty = next(iter(getattr(sig, "param_type_ids", None) or []), None)
+			while ty is not None and self.type_table.get(ty).kind is TypeKind.REF:
+				ty = self.pointee(ty)
+		return None if ty is None or self.type_table.get(ty).kind is TypeKind.TYPEVAR else self._head(ty)
+
+	def involves_beyond_types(self, ty: TypeId, typevars: bool) -> bool:
+		"""Is this type, or one it is built from, a type with an implementation in `beyond_types`? `typevars`: the answer for
+		a type variable. A function that is given the type can call trait methods on these types only: it does not see
+		what a type is made of."""
+		seen: set[TypeId] = set()
+		stack = [ty]
+		while stack:
+			tid = stack.pop()
+			if tid in seen:
+				continue
+			seen.add(tid)
+			td = self.type_table.get(tid)
+			if td.kind is TypeKind.TYPEVAR:
+				if typevars:
+					return True
+				continue
+			if td.kind is TypeKind.UNKNOWN or self._head(tid) in self.beyond_heads:
+				return True
+			parts = self.type_parts(tid)
+			if parts is None and self.type_table.has_typevar(tid):
+				return True
+			# A struct or variant without type parameters has no parts.
+			stack.extend(parts or [])
+		return None in self.beyond_heads
+
+	def type_parts(self, ty: TypeId) -> list | None:
+		"""The types a type is built from: the type arguments of a struct, variant or interface, else its parameter types."""
+		table = self.type_table
+		td = table.get(ty)
+		instances = table.struct_instances if td.kind is TypeKind.STRUCT else table.variant_instances if td.kind is TypeKind.VARIANT else table.interface_instances if td.kind is TypeKind.INTERFACE else None
+		if instances is None:
+			return list(td.param_types or [])
+		inst = instances.get(ty)
+		return list(inst.type_args) if inst is not None else None
+
+	def _follows_from_types(self, summary: OriginSummary, sig: object) -> bool:
+		"""Does `conservative_summary` for the parameter types of `sig` cover this summary?"""
+		if getattr(sig, "method_name", None) == "call":
+			# A call of `f.call(..)` on a type variable is judged as the call of a closure, not by the parameter types.
+			return summary == _EMPTY_SUMMARY
+		param_types = list(getattr(sig, "param_type_ids", None) or [])
+		by_types = self.conservative_summary(param_types)
+
+		def covered(a: Atom) -> bool:
+			# What is reached through a raw pointer is held against no rule; what a callable gives back derives from what the
+			# arguments hold.
+			return a[0] == "RAW" or (a[0] in _PARAM_KINDS + ("VA", "KR") and _A(a[1]) in by_types.ret)
+
+		def edge_covered(target: Atom, source: Atom) -> bool:
+			if target[0] in ("K", "KM") and source[0] in _PARAM_KINDS and target[1] // 256 == source[1]:
+				# A callable that an argument holds is called with what the argument holds (`TypeBox.destroy`).
+				return source[0] == "B" or (source[1] < len(param_types) and self.type_table.get(param_types[source[1]]).kind is not TypeKind.REF)
+			if target[0] not in _PARAM_KINDS or source[0] not in _PARAM_KINDS:
+				return (target, source) in by_types.stores
+			if target[0] == "B":
+				# The types say what an argument itself may receive, not what is behind a reference that it holds.
+				return False
+			# What an argument already holds outlives it.
+			return target[1] == source[1] or (_A(target[1]), _A(source[1])) in by_types.stores
+
+		return not summary.retained and all(covered(a) for a in summary.ret) and all(edge_covered(t, src) for t, src in summary.stores)
 
 	def pointee(self, ty: TypeId | None) -> TypeId | None:
 		if ty is None:
@@ -992,92 +1178,140 @@ class RefOriginAnalysis:
 
 	def analyze_program(self, typed_fns: Mapping[FunctionId, object]) -> list[Diagnostic]:
 		"""Compute the summaries of all functions to a fixed point, then check every function."""
-		passes: dict[FunctionId, _FnPass] = {}
-		for fn_id, typed_fn in [*typed_fns.items(), *((f, t) for f, t in self.checked_again.items() if t is not None and f not in typed_fns)]:
-			if getattr(typed_fn, "body", None) is None or self.declared_summary(fn_id) is not None or self._is_bodiless(fn_id):
-				continue
+		bodies = {fn_id: typed_fn for fn_id, typed_fn in [*typed_fns.items(), *((f, t) for f, t in self.checked_again.items() if t is not None and f not in typed_fns)] if getattr(typed_fn, "body", None) is not None and self.declared_summary(fn_id) is None and not self._is_bodiless(fn_id)}
+		passes: dict[tuple[FunctionId, bool], _FnPass] = {}
+
+		def add(fn_id: FunctionId, involved: bool, start: OriginSummary) -> None:
+			spec = self.lambda_specs.get(fn_id)
 			try:
-				passes[fn_id] = _FnPass(self, fn_id, typed_fn)
+				if spec is None:
+					passes[(fn_id, involved)] = _FnPass(self, fn_id, bodies[fn_id], involved=involved)
+				else:
+					assert spec.checked_lambda is not None, f"the check of the function around {fn_id.name} did not finish"
+					passes[(fn_id, involved)] = _FnPass(self, spec.origin_fn_id, replace(bodies[fn_id], call_info_by_callsite_id=spec.call_info_by_callsite_id, instantiations_by_callsite_id=spec.instantiations_by_callsite_id), lam=spec.checked_lambda, return_type=spec.return_type, involved=involved)
 			except Exception:
 				if not self.lenient:
 					raise
-				continue
-			self.summaries[fn_id] = _EMPTY_SUMMARY
+				return
+			(self.involved_summaries if involved else self.summaries)[fn_id] = start
+
+		for fn_id in bodies:
+			add(fn_id, False, _EMPTY_SUMMARY)
 		for fn_id, spec in self.lambda_specs.items():
-			typed_fn = typed_fns.get(spec.origin_fn_id)
-			if typed_fn is None:
-				continue
-			try:
-				assert spec.checked_lambda is not None, f"the check of the function around {fn_id.name} did not finish"
-				passes[fn_id] = _FnPass(self, spec.origin_fn_id, replace(typed_fn, call_info_by_callsite_id=spec.call_info_by_callsite_id, instantiations_by_callsite_id=spec.instantiations_by_callsite_id), lam=spec.checked_lambda, return_type=spec.return_type)
-			except Exception:
-				if not self.lenient:
-					raise
-				continue
-			# A generated name has a node id in it. If a package names a lambda the same (one of a function whose body is
-			# analysed again here), what the package says about it stays part of the answer.
-			self.summaries[fn_id] = self.summaries.get(fn_id, _EMPTY_SUMMARY)
-		pending = list(passes)
-		# No round limit: a summary only grows (each result is joined with the one before), and the atoms a summary can
-		# be made of are a finite set, so the loop ends. One round moves a fact one call up: a chain of calls needs as
-		# many rounds as it is long.
-		while pending:
-			changed: set[FunctionId] = set()
-			for fn_id in pending:
-				if fn_id not in passes:
-					continue
-				try:
-					new = passes[fn_id].run(report=False)
-				except Exception:
-					if not self.lenient:
-						raise
-					# Callers fall back to the summary derived from the signature.
-					del passes[fn_id]
-					del self.summaries[fn_id]
-					changed.add(fn_id)
-					continue
-				old = self.summaries[fn_id]
-				if not (new.ret <= old.ret and new.stores <= old.stores and new.retained <= old.retained):
-					self.summaries[fn_id] = OriginSummary(ret=old.ret | new.ret, stores=old.stores | new.stores, retained=old.retained | new.retained)
-					changed.add(fn_id)
-			if not changed:
+			typed_fn = typed_fns.get(spec.origin_fn_id) or self.checked_again.get(spec.origin_fn_id)
+			if typed_fn is not None:
+				bodies[fn_id] = typed_fn
+				# A generated name has a node id in it. If a package names a lambda the same (one of a function whose body is
+				# analysed again here), what the package says about it stays part of the answer.
+				add(fn_id, False, self.summaries.get(fn_id, _EMPTY_SUMMARY))
+		self._iterate(passes)
+		# A trait implementation that does more than its parameter types say is met only now. The generic functions then get
+		# their second summary, and everything is computed further with it; that may uncover more such implementations.
+		while True:
+			beyond = self.implementations_beyond_types()
+			if beyond <= self.beyond_types:
 				break
-			# Only a caller of a changed function can change next; a function that changed is run again too.
-			pending = [fn_id for fn_id, p in passes.items() if fn_id in changed or (p.callees & changed)]
+			self.beyond_types |= beyond
+			self.beyond_heads |= {self._implemented_for(fn_id) for fn_id in beyond}
+			for fn_id in bodies:
+				if (fn_id, False) in passes and (fn_id, True) not in passes and self.is_generic(fn_id):
+					add(fn_id, True, self.summaries[fn_id])
+			self._iterate(passes)
 		diagnostics: list[Diagnostic] = []
-		for fn_id, p in passes.items():
+		# The second pass over a generic function counts only where a call with such a type argument reaches it.
+		reached: set[tuple[FunctionId, bool]] = {key for key in passes if not key[1]}
+		pending = list(passes)
+		seen: set[tuple] = set()
+		while pending:
+			key = pending.pop(0)
+			if key not in reached:
+				continue
+			fn_id, involved = key
+			p = passes[key]
 			try:
 				p.run(report=True)
 			except Exception:
 				if not self.lenient:
 					raise
 				continue
-			if fn_id in self.checked_again and fn_id not in typed_fns:
+			# What both passes over a generic function find is reported once.
+			p.diagnostics = [d for d in p.diagnostics if (fn_id, d.message, d.span.file, d.span.line, d.span.column) not in seen]
+			seen.update((fn_id, d.message, d.span.file, d.span.line, d.span.column) for d in p.diagnostics)
+			spec = self.lambda_specs.get(fn_id)
+			written_in = spec.origin_fn_id if spec is not None else fn_id
+			if written_in in self.checked_again and written_in not in typed_fns:
 				package = _package_of_module(self.type_table, fn_id.module)
-				p.diagnostics = [replace(d, message=d.message + MSG_IN_PACKAGE_SUFFIX.format(package=package), code=None) for d in p.diagnostics]
+				p.diagnostics = [replace(d, message=d.message + MSG_IN_PACKAGE_SUFFIX.format(package=package, what="trait" if involved else "interface"), code=None) for d in p.diagnostics]
 			diagnostics.extend(p.diagnostics)
+			more = {callee for callee in p.callees if callee[1] and callee in passes and callee not in reached}
+			if involved:
+				# The body of a lambda is checked whether it is called or not.
+				more |= {(lam_id, True) for lam_id, lam_spec in self.lambda_specs.items() if lam_spec.origin_fn_id == fn_id and (lam_id, True) in passes and (lam_id, True) not in reached}
+			reached |= more
+			pending = [*sorted(more, key=lambda k: (k[0].module, k[0].name, k[0].ordinal)), *(k for k in pending if k not in more)]
 		# A lambda that became a function goes with the summaries that name it: nobody else can call it.
-		self._analysed = [fn_id for fn_id in passes if fn_id not in self.lambda_specs]
+		self._analysed = [fn_id for fn_id, involved in passes if not involved and fn_id not in self.lambda_specs]
 		listed = set(self._analysed)
 		for fn_id in self._analysed:
 			summary = self.summaries[fn_id]
 			for atom in sorted(summary.ret | {a for edge in summary.stores for a in edge}):
 				target = self.fn_refs[atom[1]] if atom[0] == "FN" else None
-				if target in passes and target not in listed:
+				if (target, False) in passes and target not in listed:
 					listed.add(target)
 					self._analysed.append(target)
 		return diagnostics
 
+	def _iterate(self, passes: dict[tuple[FunctionId, bool], "_FnPass"]) -> None:
+		"""Run the passes until no summary changes."""
+		pending = list(passes)
+		# No round limit: a summary only grows (each result is joined with the one before), and the atoms a summary can
+		# be made of are a finite set, so the loop ends. One round moves a fact one call up: a chain of calls needs as
+		# many rounds as it is long.
+		while pending:
+			changed: set[tuple[FunctionId, bool]] = set()
+			for key in pending:
+				if key not in passes:
+					continue
+				fn_id, involved = key
+				summaries = self.involved_summaries if involved else self.summaries
+				try:
+					new = passes[key].run(report=False)
+				except Exception:
+					if not self.lenient:
+						raise
+					# Callers fall back to the summary derived from the signature.
+					del passes[key]
+					del summaries[fn_id]
+					changed.add(key)
+					continue
+				old = summaries[fn_id]
+				if not (new.ret <= old.ret and new.stores <= old.stores and new.retained <= old.retained):
+					summaries[fn_id] = OriginSummary(ret=old.ret | new.ret, stores=old.stores | new.stores, retained=old.retained | new.retained)
+					changed.add(key)
+			if not changed:
+				break
+			# Only a caller of a changed function can change next; a function that changed is run again too.
+			pending = [key for key, p in passes.items() if key in changed or (p.callees & changed)]
+
+	def is_generic(self, fn_id: FunctionId) -> bool:
+		"""Does the body of this function see type variables? A lambda that became a function sees those around it."""
+		spec = self.lambda_specs.get(fn_id)
+		sig = self.signatures_by_id.get(spec.origin_fn_id if spec is not None else fn_id)
+		return bool(getattr(sig, "type_params", None) or getattr(sig, "impl_type_params", None))
+
+
 class _FnPass:
 	"""The analysis of one function body."""
 
-	def __init__(self, an: RefOriginAnalysis, fn_id: FunctionId, typed_fn: object, *, lam: H.HLambda | None = None, return_type: TypeId | None = None) -> None:
+	def __init__(self, an: RefOriginAnalysis, fn_id: FunctionId, typed_fn: object, *, lam: H.HLambda | None = None, return_type: TypeId | None = None, involved: bool = False) -> None:
 		"""`lam` selects the body of a lambda written in `typed_fn`: its parameters are the parameters, the bindings of
 		the enclosing function it uses outlive it, and its returns are checked against its own result type:
-		`return_type`, for a lambda that became a function, else the one recorded for the lambda."""
+		`return_type`, for a lambda that became a function, else the one recorded for the lambda. `involved`: the type
+		variables may stand for the types in `beyond_heads` (`involved_summaries`)."""
 		self.an = an
 		self.tt = an.type_table
 		self.fn_id = fn_id
+		self.involved = involved
 		self.tf = typed_fn
 		self.lam = lam
 		self.body: H.HBlock | None = typed_fn.body if lam is None else lam.body_block
@@ -1162,7 +1396,7 @@ class _FnPass:
 		# Stores of a reference to a local into one of the same scope that is declared before it: (written to, reference,
 		# position). Wrong only if a destructor reads it (`_check_destructors`).
 		self._late_stores: list[tuple[int, Atom, Span | None]] = []
-		self.callees: set[FunctionId] = set()
+		self.callees: set[tuple[FunctionId, bool]] = set()
 		self.diagnostics: list[Diagnostic] = []
 		self._seen_diags: set[tuple] = set()
 		self._reset_outputs()
@@ -2146,7 +2380,7 @@ class _FnPass:
 		if isinstance(expr, H.HFnPtrConst):
 			# A named function used as a value: the place that calls it applies its summary.
 			fn_id = getattr(expr.fn_ref, "fn_id", None)
-			return {self.an.fn_atom(fn_id)} if fn_id is not None else {_UKF}
+			return {self.an.fn_atom(fn_id, self.involved and fn_id in self.an.lambda_specs)} if fn_id is not None else {_UKF}
 		if isinstance(expr, (H.HLiteralInt, H.HLiteralString, H.HLiteralBool, H.HLiteralUint, H.HLiteralUint64, H.HLiteralFloat, H.HQualifiedMember, H.HTraitExpr)):
 			return set()
 		if isinstance(expr, H.HPlaceExpr):
@@ -2373,6 +2607,8 @@ class _FnPass:
 		symbol: FunctionId | None = target.symbol if kind is CallTargetKind.DIRECT else None
 		summary: OriginSummary | None = None
 		array_method = False
+		# The implementations that a call of a trait method on a type variable may reach.
+		trait_targets: list[FunctionId] = []
 		if kind is CallTargetKind.INTRINSIC:
 			summary = _INTRINSIC_SUMMARIES.get(target.intrinsic)
 		elif symbol is not None:
@@ -2387,13 +2623,13 @@ class _FnPass:
 					if callee_id is None:
 						callee_id = self._resolved_decl(expr)
 					if callee_id is not None:
-						self.callees.add(callee_id)
-						summary = self._summary_of(callee_id, _first_span(expr))
+						summary = self._summary_of(callee_id, _first_span(expr), self._involved_call(expr, callee_id, info))
 		elif kind is None or kind is CallTargetKind.TRAIT:
 			callee_id = self._resolved_decl(expr)
 			if callee_id is not None:
-				self.callees.add(callee_id)
-				summary = self._summary_of(callee_id, _first_span(expr))
+				summary = self._summary_of(callee_id, _first_span(expr), self._involved_call(expr, callee_id, info))
+			elif kind is CallTargetKind.TRAIT and self.involved:
+				trait_targets = self.an.trait_targets(target.trait_key, target.method_name)
 
 		# The arguments in parameter order, the receiver first.
 		arg_exprs: list[H.HExpr] = []
@@ -2419,7 +2655,7 @@ class _FnPass:
 		indirect = kind is CallTargetKind.INDIRECT
 		# How an interface method takes its receiver; None for every other call.
 		self_mode: str | None = None
-		# The implementations that a call of an interface method named `call` may reach.
+		# The implementations that a call of an interface or trait method named `call` may reach.
 		call_targets: list[FunctionId] | None = []
 		call_self_mode: str | None = None
 		if isinstance(expr, H.HMethodCall) and expr.method_name == "call" and summary is None and kind in (CallTargetKind.INDIRECT, CallTargetKind.TRAIT, None):
@@ -2433,6 +2669,8 @@ class _FnPass:
 			call_self_mode = self.an.interface_self_mode(self.expr_types.get(expr.receiver.node_id), "call")
 			if call_self_mode is not None:
 				call_targets = self.an.dispatch_targets(self.expr_types.get(expr.receiver.node_id), "call")
+			elif trait_targets:
+				call_targets = trait_targets
 		elif indirect and isinstance(expr, H.HMethodCall):
 			recv_ty = self.expr_types.get(expr.receiver.node_id)
 			self_mode = self.an.interface_self_mode(recv_ty, expr.method_name)
@@ -2499,26 +2737,37 @@ class _FnPass:
 					receiver = set(place[0]) if place is not None else self._temp(callee_expr, callee_value)
 				if call_targets is None:
 					# An implementation that cannot be looked into: judged by the parameter types, as for other method names.
-					dispatched = self._conservative_summary([receiver_ty, *arg_types], (0,) if call_self_mode == "mut" else (), (0,) if call_self_mode == "shared" else ())
+					dispatched = self.an.conservative_summary([receiver_ty, *arg_types], (0,) if call_self_mode == "mut" else (), (0,) if call_self_mode == "shared" else ())
 				else:
 					dispatched = self._dispatch_summary(call_targets, span)
 				self._apply_retaining(None, dispatched, [receiver, *args], span)
-				result |= self._apply_summary(dispatched, [receiver, *args], span)
+				result |= self._apply_summary(dispatched, [receiver, *args], span, cond="conditional" if trait_targets else "holds")
 			return self._call_result(expr, result, span)
 		if indirect:
 			# A method behind an interface whose implementations cannot all be looked into.
-			result = self._apply_summary(self._conservative_summary(arg_types, force_mut, never_mut), args, span)
+			result = self._apply_summary(self.an.conservative_summary(arg_types, force_mut, never_mut), args, span)
 			return self._call_result(expr, result, span)
 		if summary is None:
-			summary = self._conservative_summary(arg_types, force_mut, never_mut)
+			summary = self.an.conservative_summary(arg_types, force_mut, never_mut)
+			if trait_targets:
+				# The type variable may stand for a type whose implementation does more than the parameter types say.
+				result = self._apply_summary(summary, args, span) | self._apply_trait_targets(trait_targets, args, span)
+				return self._call_result(expr, result, span)
 		self._apply_retaining(callee_id if callee_id is not None else symbol, summary, args, span)
 		return self._call_result(expr, self._apply_summary(summary, args, span, cond=self._type_args_hold(expr, callee_id, info)), span)
 
 	def _dispatch_summary(self, targets: list[FunctionId], span: Span | None) -> OriginSummary:
-		"""A call of an interface method reaches one of these implementations: it may do what any of them does."""
-		self.callees.update(targets)
+		"""A call of an interface or trait method reaches one of these implementations: it may do what any of them does."""
 		found = [self._summary_of(t, span) or _EMPTY_SUMMARY for t in targets]
 		return OriginSummary(ret=frozenset().union(*(f.ret for f in found)), stores=frozenset().union(*(f.stores for f in found)), retained=frozenset().union(*(f.retained for f in found)))
+
+	def _apply_trait_targets(self, targets: list[FunctionId], args: list[set], span: Span | None) -> set:
+		"""A call of a trait method on a type variable: apply what any of the implementations does. An implementation may be
+		written for a generic type, whose arguments are part of what the type variable stands for: what it does only for
+		some of them is passed on to the caller of this function, who knows them."""
+		summary = self._dispatch_summary(targets, span)
+		self._apply_retaining(targets[0], summary, args, span)
+		return self._apply_summary(summary, args, span, cond="conditional")
 
 	def _takes_mut(self, ty: TypeId | None) -> bool:
 		"""A parameter type through which the callee can store a reference: `&mut` to something that can hold one."""
@@ -2562,7 +2811,7 @@ class _FnPass:
 		key = id(lam)
 		inner = self._lambda_passes.get(key)
 		if inner is None:
-			inner = _FnPass(self.an, self.fn_id, self.tf, lam=lam)
+			inner = _FnPass(self.an, self.fn_id, self.tf, lam=lam, involved=self.involved)
 			self._lambda_passes[key] = inner
 		return inner
 
@@ -2760,8 +3009,9 @@ class _FnPass:
 					# A lambda in the summary of a package function, and the package has no entry for the lambda.
 					self._diag(MSG_PACKAGE_NO_SUMMARY.format(name=fn_id.name), span)
 				return None
-			self.callees.add(target)
-			summary = self._summary_of(target, span)
+			# The type arguments of a named function used as a value are not known here. Those of a lambda are the ones of the
+			# function it was written in: the pass over that function that made the value says what they are.
+			summary = self._summary_of(target, span, target not in self.an.lambda_specs or fn_index in self.an.involved_fn_refs)
 			if summary is None:
 				return None
 		sig = self.an.signatures_by_id.get(target if target is not None else fn_id)
@@ -2776,13 +3026,26 @@ class _FnPass:
 		# Called in the function it was written in, a lambda has that function's type variables: they are still open here.
 		return self._apply_summary(summary, padded, span, cond="conditional" if spec is not None and spec.origin_fn_id == self.fn_id else "holds")
 
-	def _summary_of(self, callee_id: FunctionId, span: Span | None) -> OriginSummary | None:
+	def _involved_call(self, expr: H.HExpr, callee_id: FunctionId, info: object | None) -> bool:
+		"""Does this call give a generic function a type argument with an implementation in `beyond_types`, as far as this
+		function knows? Yes when the type arguments are not known."""
+		if not self.an.beyond_types or not self.an.is_generic(callee_id):
+			return False
+		type_args = self._type_args_of(expr, callee_id, info)
+		return not type_args or any(self.an.involves_beyond_types(t, self.involved) for t in type_args)
+
+	def _summary_of(self, callee_id: FunctionId, span: Span | None, involved: bool = True) -> OriginSummary | None:
 		"""The summary of a called function; None when it has none. A generic function of a package without one is an
 		error: its body is not here, and the package that analysed it must say what a call does. So is one whose body had
-		to be checked again here and could not be."""
+		to be checked again here and could not be. `involved`: see `_involved_call`; so for every call that does not say
+		what the type arguments are."""
+		if involved and callee_id in self.an.involved_summaries:
+			self.callees.add((callee_id, True))
+			return self.an.involved_summaries[callee_id]
+		self.callees.add((callee_id, False))
 		summary = self.an.summaries.get(callee_id)
 		if summary is None and callee_id in self.an.checked_again and self.report and not self.an.lenient:
-			self._diag(MSG_PACKAGE_NOT_CHECKED.format(name=callee_id.name), span)
+			self._diag(MSG_PACKAGE_NOT_CHECKED.format(name=callee_id.name, what="a trait" if self.an.checked_again_for_trait else "an interface"), span)
 		elif summary is None and callee_id in self.an.package_functions and self.report and not self.an.lenient:
 			self._diag(MSG_PACKAGE_NO_SUMMARY.format(name=callee_id.name), span)
 		return summary
@@ -2809,43 +3072,6 @@ class _FnPass:
 			return [p.name for p in spec.lambda_expr.params]
 		sig = self.an.signatures_by_id.get(callee_id) if callee_id is not None else None
 		return list(getattr(sig, "param_names", None) or [])
-
-	def _conservative_summary(self, arg_types: list[TypeId | None], force_mut: Iterable[int] = (), never_mut: Iterable[int] = ()) -> OriginSummary:
-		"""What a callee that cannot be looked into may do, read off its parameter types alone.
-
-		The result may derive from every argument; what a `&mut` argument points at may receive every other argument;
-		an argument that may be a closure may be called with every other argument.
-		"""
-		holders = [i for i, ty in enumerate(arg_types) if self.an.may_hold(ty)]
-		ret: set[Atom] = set()
-		for i in holders:
-			ret.add(_A(i))
-			ret.add(_B(i))
-		stores: set[tuple[Atom, Atom]] = set()
-		for i, ty in enumerate(arg_types):
-			if i in never_mut:
-				continue
-			if i in force_mut:
-				receives = ty is None or self.an.may_hold(ty)
-			elif ty is None:
-				receives = False
-			else:
-				td = self.tt.get(ty)
-				receives = td.kind is TypeKind.REF and bool(getattr(td, "ref_mut", False)) and self.an.may_hold(self.an.pointee(ty))
-			if not receives:
-				continue
-			for j in holders:
-				if j != i:
-					stores.add((_A(i), _A(j)))
-					stores.add((_A(i), _B(j)))
-		for i in holders:
-			if not self.an.may_hide_callable(arg_types[i]):
-				continue
-			for j in holders:
-				if j != i:
-					stores.add((_K(i, _K_ANY), _A(j)))
-					stores.add((_K(i, _K_ANY), _B(j)))
-		return OriginSummary(ret=frozenset(ret), stores=frozenset(stores))
 
 	def _instantiate(self, atom: Atom, args: list[set], captured: Mapping[int, set] | None = None, called: Mapping[int, set] | None = None) -> set:
 		"""What a summary atom stands for at this call. `called`: per parameter, what calling the callable in it gave."""
@@ -2885,13 +3111,17 @@ class _FnPass:
 		"""What the type arguments of this call say about a reference that exists in the callee only if a type variable
 		stands for a type that holds one: 'holds' (one of them does, or they are not known), 'conditional' (none does,
 		and one is still a type variable of this function), 'none'."""
-		inst = self.instantiations.get(expr.callsite_id) if getattr(expr, "callsite_id", None) is not None else None
-		type_args = getattr(inst, "type_args", None) or self._bound_type_args(callee_id, info)
+		type_args = self._type_args_of(expr, callee_id, info)
 		if not type_args:
 			return "holds"
 		if any(self.an.may_hold(t) and not self.an.is_conditional(t) for t in type_args):
 			return "holds"
 		return "conditional" if any(self.an.is_conditional(t) for t in type_args) else "none"
+
+	def _type_args_of(self, expr: H.HExpr, callee_id: FunctionId | None, info: object | None) -> tuple:
+		"""The type arguments of a call, in no particular order; empty when they are not known."""
+		inst = self.instantiations.get(expr.callsite_id) if getattr(expr, "callsite_id", None) is not None else None
+		return getattr(inst, "type_args", None) or self._bound_type_args(callee_id, info)
 
 	def _bound_type_args(self, callee_id: FunctionId | None, info: object | None) -> tuple:
 		"""What the type variables of the callee stand for at a call whose type arguments the checker did not record.
@@ -2921,25 +3151,15 @@ class _FnPass:
 		if td.kind is TypeKind.TYPEVAR:
 			bound.setdefault(td.type_param_id if td.type_param_id is not None else declared, set()).add(actual)
 			return True
-		if declared == actual or not table.has_typevar(declared):
+		if not table.has_typevar(declared):
 			return True
 		ta = table.get(actual)
 		if ta.kind is not td.kind or ta.name != td.name:
 			return False
-		parts_d, parts_a = self._type_parts(declared), self._type_parts(actual)
+		parts_d, parts_a = self.an.type_parts(declared), self.an.type_parts(actual)
 		if parts_d is None or parts_a is None or len(parts_d) != len(parts_a):
 			return False
 		return all(self._bind_type_vars(d, a, bound) for d, a in zip(parts_d, parts_a))
-
-	def _type_parts(self, ty: TypeId) -> list | None:
-		"""The types a type is built from: the type arguments of a struct, variant or interface, else its parameter types."""
-		table = self.an.type_table
-		td = table.get(ty)
-		instances = table.struct_instances if td.kind is TypeKind.STRUCT else table.variant_instances if td.kind is TypeKind.VARIANT else table.interface_instances if td.kind is TypeKind.INTERFACE else None
-		if instances is None:
-			return list(td.param_types or [])
-		inst = instances.get(ty)
-		return list(inst.type_args) if inst is not None else None
 
 	def _apply_summary(self, summary: OriginSummary, args: list[set], span: Span | None, captured: Mapping[int, set] | None = None, cond: str = "holds") -> set:
 		cond_before, self._cond = self._cond, cond
@@ -3039,8 +3259,8 @@ def _called_method_names(body: H.HBlock) -> set[str]:
 	return names
 
 
-def package_functions_to_check_again(generic_bodies: Mapping[FunctionId, H.HBlock], other_bodies: Mapping[FunctionId, H.HBlock], signatures_by_id: Mapping[FunctionId, object], type_table: TypeTable) -> list[FunctionId]:
-	"""The generic functions of the loaded packages whose summaries may miss an interface implementation of this program.
+def package_functions_to_check_again(generic_bodies: Mapping[FunctionId, H.HBlock], other_bodies: Mapping[FunctionId, H.HBlock], signatures_by_id: Mapping[FunctionId, object], type_table: TypeTable, trait_implementations: Iterable[FunctionId] = ()) -> list[FunctionId]:
+	"""The generic functions of the loaded packages whose summaries may miss an implementation of this program.
 
 	`generic_bodies`: the untyped bodies of the generic functions of the packages. `other_bodies`: the bodies of every
 	other function a generic function of a package may reach: those of the packages that are not generic, and the
@@ -3049,6 +3269,11 @@ def package_functions_to_check_again(generic_bodies: Mapping[FunctionId, H.HBloc
 	package calls a method with the name of a method of such an implementation, the summaries of that package, and of
 	every package that may use it, are not to be relied on. Only names are compared: the bodies are not typed yet, so a
 	method of another type with that name counts too, which costs time and nothing else.
+
+	`trait_implementations`: methods of trait implementations that count as well (`implementations_beyond_types`),
+	wherever they are written: a package does not carry the second summary of its generic functions. A trait is
+	implemented in nearly every program, and nearly no implementation does more than its parameter types say, so these
+	are known only after a first analysis.
 	"""
 	interfaces = {schema.name for schema in type_table.interface_bases.values()}
 	implementers: dict[str, set[str | None]] = {}
@@ -3056,12 +3281,13 @@ def package_functions_to_check_again(generic_bodies: Mapping[FunctionId, H.HBloc
 		method = getattr(sig, "method_name", None)
 		if method and getattr(sig, "impl_trait_name", None) in interfaces and not getattr(sig, "is_wrapper", False):
 			implementers.setdefault(method, set()).add(_package_of_module(type_table, fn_id.module))
-	if not implementers:
+	trait_methods = {getattr(signatures_by_id[fn_id], "method_name") for fn_id in trait_implementations}
+	if not implementers and not trait_methods:
 		return []
 	affected: set[str | None] = set()
 	for fn_id, body in [*generic_bodies.items(), *other_bodies.items()]:
 		package = _package_of_module(type_table, fn_id.module)
-		if package not in affected and any(implementers.get(name, set()) - {package} for name in _called_method_names(body)):
+		if package not in affected and any(name in trait_methods or implementers.get(name, set()) - {package} for name in _called_method_names(body)):
 			affected.add(package)
 	if not affected:
 		return []
@@ -3119,20 +3345,27 @@ def analyze_ref_origins(
 	package_functions: Iterable[FunctionId] = (),
 	checked_again: Mapping[FunctionId, object | None] | None = None,
 	lambda_specs: Iterable[object] = (),
+	checked_again_for_trait: bool = False,
 	summaries_out: dict[FunctionId, dict] | None = None,
+	beyond_types_out: set[FunctionId] | None = None,
 ) -> list[Diagnostic]:
 	"""Run the origin analysis over all typed function bodies, lambda bodies included, and return the violations.
 
 	`lenient`: the program already has type errors; see `RefOriginAnalysis`. `external_summaries`: what the loaded
 	packages say about their functions, for those whose body is not in `typed_fns`. `package_functions`: the generic
 	functions of the loaded packages; a call of one that has no summary is an error. `checked_again`: the typed bodies of
-	those that had to be type-checked here (`package_functions_to_check_again`), None for one that could not be.
-	`lambda_specs`: the lambdas that the type checker made functions of their own (`TypeChecker.lambda_fn_specs`); their
-	bodies are not in `typed_fns`. `summaries_out` receives the summaries of the functions analysed here, in the form a package carries them."""
-	analysis = RefOriginAnalysis(type_table=type_table, signatures_by_id=signatures_by_id, function_keys_by_fn_id=function_keys_by_fn_id, lenient=lenient, external_summaries=external_summaries, package_functions=package_functions, checked_again=checked_again, lambda_specs=lambda_specs)
+	those that had to be type-checked here (`package_functions_to_check_again`), None for one that could not be;
+	`checked_again_for_trait`: because of a trait implementation, which only the wording of the errors depends on.
+	`lambda_specs`: the lambdas that the type checker made functions of their own (`TypeChecker.lambda_fn_specs`), those of
+	the `checked_again` bodies included; their bodies are not in `typed_fns`.
+	`summaries_out` receives the summaries of the functions analysed here, in the form a package carries them.
+	`beyond_types_out` receives the methods of trait implementations that do more than their parameter types say."""
+	analysis = RefOriginAnalysis(type_table=type_table, signatures_by_id=signatures_by_id, function_keys_by_fn_id=function_keys_by_fn_id, lenient=lenient, external_summaries=external_summaries, package_functions=package_functions, checked_again=checked_again, lambda_specs=lambda_specs, checked_again_for_trait=checked_again_for_trait)
 	diagnostics = analysis.analyze_program(typed_fns)
 	if summaries_out is not None:
 		summaries_out.update(analysis.export_summaries())
+	if beyond_types_out is not None:
+		beyond_types_out.update(analysis.implementations_beyond_types(involved=True))
 	return diagnostics
 
 

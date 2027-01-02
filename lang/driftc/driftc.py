@@ -13292,9 +13292,22 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 	# summaries the package carries for its generic functions do not know it, so the origin analysis gets their typed
 	# bodies instead.
 	_checked_again: dict[FunctionId, object | None] = {}
-	if external_template_keys_by_fn_id and not type_diags:
+
+	def _check_package_functions_again(trait_implementations: set[FunctionId]) -> bool:
+		"""Type-check the generic functions of the packages that may reach an implementation their package did not know, and
+		are not checked yet. Returns whether there were any."""
 		_other_bodies: dict[FunctionId, H.HBlock] = {_o_fn_id: _o_body for _o_fn_id, _o_body in normalized_hirs_by_id.items() if _o_fn_id in _pkg_hir_loaded or (getattr(type_table, "module_packages", None) or {}).get(_o_fn_id.module) in TOOLCHAIN_PACKAGES}
-		_checked_again = {fn_id: _typed_body(fn_id) for fn_id in package_functions_to_check_again(_template_bodies, _other_bodies, signatures_by_id_all, type_table)}
+		_again = [_a_fn_id for _a_fn_id in package_functions_to_check_again(_template_bodies, _other_bodies, signatures_by_id_all, type_table, trait_implementations) if _a_fn_id not in _checked_again]
+		_checked_again.update((_a_fn_id, _typed_body(_a_fn_id)) for _a_fn_id in _again)
+		return bool(_again)
+
+	def _lambda_specs_to_analyse() -> list[object]:
+		"""The lambdas that became functions: those of the source, and those in the package functions that are checked again,
+		which the other checker holds."""
+		return [*type_checker.lambda_fn_specs(), *(_l_spec for _l_spec in (_template_checker.lambda_fn_specs() if _template_checker is not None else ()) if _checked_again.get(_l_spec.origin_fn_id) is not None)]
+
+	if external_template_keys_by_fn_id and not type_diags:
+		_check_package_functions_again(set())
 	_events.phase_end("typecheck_funcs")
 	# (boundary markers already cleared pre-type-check above)
 	if _pkg_hir_loaded and drift_debug.enabled("pkg_hir"):
@@ -13357,7 +13370,14 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 	# One origin analysis checks the return and store rules of every function: a value that holds a reference may not be
 	# returned or stored past what the reference points at (`stage1/ref_origins.py`). It covers the lambda bodies too. It
 	# runs after the capture checks above, which name an escaping callback more precisely.
-	origin_diags = analyze_ref_origins(typed_fns, signatures_by_id_all, type_table=type_table, function_keys_by_fn_id=pass1_function_keys, external_summaries=_pkg_origin_summaries, package_functions=external_template_keys_by_fn_id, checked_again=_checked_again, lambda_specs=type_checker.lambda_fn_specs(), summaries_out=_origin_summaries_out)
+	_beyond_types: set[FunctionId] = set()
+	origin_diags = analyze_ref_origins(typed_fns, signatures_by_id_all, type_table=type_table, function_keys_by_fn_id=pass1_function_keys, external_summaries=_pkg_origin_summaries, package_functions=external_template_keys_by_fn_id, checked_again=_checked_again, lambda_specs=_lambda_specs_to_analyse(), summaries_out=_origin_summaries_out, beyond_types_out=_beyond_types)
+	# A trait method called on a type variable in a function of a package: the summaries of the package cover what the
+	# parameter types say. For an implementation that does more than that, as only the analysis can tell, the bodies are
+	# needed too. Again until nothing is added: an implementation in a package may do more once its body is analysed here.
+	while _beyond_types and external_template_keys_by_fn_id and _check_package_functions_again(_beyond_types):
+		_origin_summaries_out.clear()
+		origin_diags = analyze_ref_origins(typed_fns, signatures_by_id_all, type_table=type_table, function_keys_by_fn_id=pass1_function_keys, external_summaries=_pkg_origin_summaries, package_functions=external_template_keys_by_fn_id, checked_again=_checked_again, lambda_specs=_lambda_specs_to_analyse(), checked_again_for_trait=True, summaries_out=_origin_summaries_out, beyond_types_out=_beyond_types)
 	if origin_diags:
 		_assert_all_phased(origin_diags, context="typecheck")
 		if args.json:

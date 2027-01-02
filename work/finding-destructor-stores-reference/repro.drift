@@ -1,0 +1,10 @@
+module main;
+import std.core as core;
+struct Handle { pub tag: Int }
+struct Slot { pub c: core.Cell<Optional<&Handle>> }
+struct Late { pub out: &Slot, pub h: &Handle }
+implement core.Destructible for Late { pub fn destroy(var self: Late) nothrow -> Void { self.out.c.set(Optional::Some(self.h)); } }
+fn hold(s: &Slot) nothrow -> Int { val h = Handle(tag = 42); val l = Late(out = s, h = &h); return 0; }
+fn clobber(n: Int) nothrow -> Int { val h = Handle(tag = n); val p = &h; return p.tag; }
+fn opt(o: Optional<&Handle>) nothrow -> Int { match o { Some(p) => { return p.tag; }, None => { return 1; } } }
+pub fn main() nothrow -> Int { val s = Slot(c = core.cell<type Optional<&Handle>>(Optional::None<type &Handle>())); val z = hold(s); val c = clobber(5); return opt(s.c.get()); }
