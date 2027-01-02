@@ -8,11 +8,13 @@ This centralizes the knowledge of builtin names (`Int`, `Bool`, `String`,
 so resolver and checker code stay in sync as the language evolves.
 """
 
+from lang.driftc.core.diagnostics import Diagnostic
+from lang.driftc.core.span import Span
 from lang.driftc.core.types_core import TypeId, TypeKind, TypeParamId, TypeTable
 
 _CORE_VARIANT_ALLOWLIST: set[str] = {"Optional"}
 
-# Reserved in v1 (spec 3.1): the checker rejects them outside ABI modules with a diagnostic of their own.
+# Reserved in v1 (spec 3.1): an error wherever a module other than an ABI module writes one as a type.
 FIXED_WIDTH_TYPE_NAMES = {
 	"Int8",
 	"Int16",
@@ -27,9 +29,16 @@ FIXED_WIDTH_TYPE_NAMES = {
 	# 64-bit unsigned arithmetic (crypto, hashing, bit manipulation).
 	"F32",
 	"F64",
-	"Float32",
-	"Float64",
 }
+
+
+def fixed_width_types_allowed(module_id: str | None) -> bool:
+	"""Whether a module may write the types of `FIXED_WIDTH_TYPE_NAMES`."""
+	return module_id is not None and module_id.startswith(("lang.abi.", "std."))
+
+
+def reserved_fixed_width_diag(name: str, span: Span, *, phase: str) -> Diagnostic:
+	return Diagnostic(message=f"fixed-width type '{name}' is reserved in v1; use Int/Uint/Float or Byte", code="E_FIXED_WIDTH_RESERVED", phase=phase, severity="error", span=span)
 
 
 def _raw_can_throw(raw: object) -> bool:

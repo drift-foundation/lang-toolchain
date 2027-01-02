@@ -3123,3 +3123,33 @@ Fixed with it, each an error of clang as well:
 Refactor-triggers scan (`doc/refactor_triggers.md`): no entry fires.
 
 Tests: `lang/tests/driver/test_nothrow_function_value_wrappers.py` (compiled and run, also with a package).
+
+### A reserved fixed-width type is an error wherever it is written
+
+```drift
+fn f(x: &Int8) nothrow -> Int { return 1; }   // compiled
+struct S { x: Optional<F32> }                 // compiled
+fn g(x: Uint8) nothrow -> Int { return 1; }   // "unsupported param type id": an internal error
+```
+
+Spec §3.1 reserves `Int8`, `Int16`, `Int64`, `Uint8`, `Uint16`, `F32` and `F64` outside `lang.abi.*`.
+They were rejected only in an annotation or a cast of a function body, in an interface method, and
+where a variant constructor was called.  They are an error now at every place where a program
+writes a type: signatures (also `extern "C"`, traits, `implement` blocks), fields, variant arms,
+aliases, constants, type arguments, and generic declarations that nothing uses.  Each is reported
+once, with its line and column: "fixed-width type 'Int8' is reserved in v1; use Int/Uint/Float or
+Byte" (`E_FIXED_WIDTH_RESERVED`).  The error for an interface method had no position before.  A
+type parameter or a type of the module with a reserved name does not free the name.
+
+`Float32` and `Float64` were treated as reserved too, but the specification does not reserve them.
+They are names like any other now: "unknown type 'Float32'" if nothing declares them, and a type
+that a module declares with that name can be used in function bodies as well.
+
+This closes the second item under "Not covered" of "An unqualified type name that nothing declares is
+an error".
+
+**Migration.**  Write `Int`, `Uint`, `Float`, `Byte`, `Int32`, `Uint32` or `Uint64` instead.  The
+package format is unchanged, and no runtime boundary changed.
+
+Tests: `lang/tests/driver/test_fixed_width_reserved_in_declarations.py` (every rejected place, also for
+a package; the accepted programs are compiled and run).

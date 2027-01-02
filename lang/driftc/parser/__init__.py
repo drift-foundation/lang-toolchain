@@ -48,7 +48,7 @@ from lang.driftc.core.types_core import (
 	VariantArmSchema,
 	VariantFieldSchema,
 )
-from lang.driftc.core.type_resolve_common import FIXED_WIDTH_TYPE_NAMES, resolve_opaque_type
+from lang.driftc.core.type_resolve_common import FIXED_WIDTH_TYPE_NAMES, fixed_width_types_allowed, reserved_fixed_width_diag, resolve_opaque_type
 from lang.driftc.core.generic_type_expr import GenericTypeExpr
 from lang.driftc.impl_index import ImplMeta, ImplMethodMeta
 from lang.driftc.module_lowered import ModuleLowered
@@ -3901,18 +3901,18 @@ def parse_drift_workspace_to_hir(
 
 		Only that form is spared: a trait implementation, and there only the target type itself, in the header or
 		repeated in a method. The name is still no type parameter for later stages, so any other use of it is reported,
-		and so is a name that is a trait of the module or a type of an imported one.
+		and so is a name that is reserved, a trait of the module or a type of an imported one.
 		"""
 		if unlisted_header is None or unlisted_header.trait is None or not _is_bare_name(arg) or arg.name not in unlisted_header_names:
 			return False
-		if arg.name in module_trait_names or any(arg.name in _exported_types_for_module(mod) for mod in file_aliases.values()):
+		if arg.name in FIXED_WIDTH_TYPE_NAMES or arg.name in module_trait_names or any(arg.name in _exported_types_for_module(mod) for mod in file_aliases.values()):
 			return False
 		return outer is unlisted_header.target or _type_expr_key(outer) == _type_expr_key(unlisted_header.target)
 
 	def _report_undeclared_type_name(path: Path, file_aliases: dict[str, str], te: parser_ast.TypeExpr, *, allow_traits: bool) -> None:
 		if te.name in type_params_in_scope or te.name in module_type_names or te.name in _UNQUALIFIED_TYPE_NAMES:
 			return
-		# The type checker reports the reserved names, with a code of their own.
+		# Reserved names have an error of their own (`_note_reserved_fixed_width`).
 		if te.name in FIXED_WIDTH_TYPE_NAMES or (allow_traits and te.name in module_trait_names):
 			return
 		notes = [f"'{te.name}' is a trait, not a type"] if te.name in module_trait_names else []
@@ -3927,6 +3927,24 @@ def parse_drift_workspace_to_hir(
 				notes=notes,
 			)
 		)
+
+	# The reserved fixed-width type names of each module walked below, for `TypeTable.reserved_fixed_width_uses`.
+	reserved_fixed_width_uses: dict[str, list[tuple[str, Span]]] = {mid: [] for mid in by_module}
+	walked_module = ""
+
+	def _note_reserved_fixed_width(path: Path, te: parser_ast.TypeExpr) -> None:
+		"""
+		Remember `te`, whose module is resolved, if it is a fixed-width type that is reserved where it is written (spec 3.1).
+
+		The type checker reports it, together with the other type errors, or `_final_diagnostics` if it will not run.
+		"""
+		if te.name in FIXED_WIDTH_TYPE_NAMES and not fixed_width_types_allowed(te.module_id or walked_module):
+			reserved_fixed_width_uses[walked_module].append((te.name, _span_in_file(path, getattr(te, "loc", None))))
+
+	def _final_diagnostics() -> list[Diagnostic]:
+		if not diagnostics:
+			return diagnostics
+		return diagnostics + [reserved_fixed_width_diag(name, span, phase="parser") for uses in reserved_fixed_width_uses.values() for name, span in uses]
 
 	def _resolve_type_expr_in_file(
 		path: Path,
@@ -4056,6 +4074,7 @@ def parse_drift_workspace_to_hir(
 					te.module_id = def_mod
 					te.name = def_name
 					te.module_alias = None
+					_note_reserved_fixed_width(path, te)
 				elif allow_traits:
 					traits = _exported_traits_for_module(mod)
 					if te.name in traits:
@@ -4093,8 +4112,11 @@ def parse_drift_workspace_to_hir(
 							notes=notes,
 						)
 					)
-		elif getattr(te, "module_id", None) is None and not names_trait:
-			_report_undeclared_type_name(path, file_aliases, te, allow_traits=allow_traits)
+		elif not names_trait:
+			if getattr(te, "module_id", None) is None:
+				_report_undeclared_type_name(path, file_aliases, te, allow_traits=allow_traits)
+			if not (allow_traits and te.name in module_trait_names):
+				_note_reserved_fixed_width(path, te)
 		for a in getattr(te, "args", []) or []:
 			# Only the head can be a trait.
 			if not _is_unlisted_header_param(file_aliases, te, a):
@@ -4356,6 +4378,7 @@ def parse_drift_workspace_to_hir(
 			return
 
 	for mid, files in by_module.items():
+		walked_module = mid
 		for path, prog in files:
 			file_aliases = module_aliases_by_module.get(mid, {})
 			module_type_names = frozenset(d.name for decls in (prog.structs, prog.variants, prog.exceptions, prog.interfaces, prog.type_aliases) for d in decls) | ({"Ptr"} if mid == "std.mem" else set())
@@ -4548,7 +4571,7 @@ def parse_drift_workspace_to_hir(
 		table = TypeTable()
 		table.set_source_manager(source_manager)
 		_set_active_source_manager(prev_source_manager)
-		return {}, table, {}, {}, {}, diagnostics
+		return {}, table, {}, {}, {}, _final_diagnostics()
 
 	# Lower modules using a shared TypeTable so TypeIds remain comparable across the workspace.
 	# When an external type_table is provided (pre-populated with package types from early
@@ -4803,7 +4826,7 @@ def parse_drift_workspace_to_hir(
 		table = TypeTable()
 		table.set_source_manager(source_manager)
 		_set_active_source_manager(prev_source_manager)
-		return {}, table, {}, {}, {}, diagnostics
+		return {}, table, {}, {}, {}, _final_diagnostics()
 
 	all_func_hirs: dict[FunctionId, H.HBlock] = {}
 	all_sigs: dict[FunctionId, FnSignature] = {}
@@ -4902,7 +4925,7 @@ def parse_drift_workspace_to_hir(
 			table = TypeTable()
 			table.set_source_manager(source_manager)
 			_set_active_source_manager(prev_source_manager)
-			return {}, table, {}, {}, {}, diagnostics
+			return {}, table, {}, {}, {}, _final_diagnostics()
 
 	# Register type aliases for star-re-exported types so that the exporting
 	# module’s name is a valid alias for the origin type.  Explicit `pub type`
@@ -5625,9 +5648,10 @@ def parse_drift_workspace_to_hir(
 			assign_callsite_ids(block, start=0)
 
 	shared_type_table.exported_types_by_module = exported_types_by_module
+	shared_type_table.reserved_fixed_width_uses = reserved_fixed_width_uses
 	shared_type_table.set_source_manager(source_manager)
 	_set_active_source_manager(prev_source_manager)
-	return modules, shared_type_table, exc_catalog, module_exports, deps, diagnostics
+	return modules, shared_type_table, exc_catalog, module_exports, deps, _final_diagnostics()
 
 
 def _settle_impl_aliases(type_table: TypeTable, diagnostics: list[Diagnostic]) -> None:

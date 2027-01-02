@@ -353,6 +353,9 @@ class TypeTable:
 		# Used by codegen to distinguish same-unit cross-package calls
 		# (no ABI boundary) from true cross-package calls (ABI boundary).
 		self.source_modules: set[str] = set()
+		# Modules the parser read from source: each reserved fixed-width type name written in them, with its place
+		# (`TypeChecker.report_reserved_fixed_width_types`). A module that is missing was not read from source.
+		self.reserved_fixed_width_uses: dict[str, list[tuple[str, Span]]] = {}
 		# Modules whose package was explicitly assigned by the user (via
 		# external_module_packages / multi-package workspace).  These modules
 		# have intentional ABI boundaries even when source-compiled.

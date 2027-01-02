@@ -4297,6 +4297,7 @@ def compile_stubbed_funcs(
 	if shared_type_table is not None:
 		# Phase 3: Pass 1 already called validate_interface_schemas (main:8063).
 		if pass1_state is None:
+			type_checker.report_reserved_fixed_width_types(diagnostics=type_diags)
 			type_checker.validate_interface_schemas(diagnostics=type_diags)
 			# Recursive value-type cycle detector. Closes
 			# `issues/recursive-value-struct-accepted/`. Runs after struct
@@ -12641,6 +12642,7 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 		return CallableTemplateSignature(param_types=tuple(sig.param_types), result_type=sig.return_type)
 	type_diags: list[Diagnostic] = []
 	if type_table is not None:
+		type_checker.report_reserved_fixed_width_types(diagnostics=type_diags)
 		type_checker.validate_interface_schemas(diagnostics=type_diags)
 		# Recursive value-type cycle detector on the NORMAL CLI pass-1 path. The
 		# helper path in compile_stubbed_funcs only runs this when pass1_state is
