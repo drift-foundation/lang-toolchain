@@ -116,6 +116,10 @@ class DropClassifier:
 			if td.kind is TypeKind.ERROR:
 				self._type_needs_drop_cache[tid] = True
 				return True
+			if td.kind is TypeKind.INTERFACE:
+				# An interface value owns the concrete value in it, whatever its type arguments are (`TypeTable.has_drop`).
+				self._type_needs_drop_cache[tid] = True
+				return True
 			if td.kind is TypeKind.ARRAY and td.param_types:
 				self._type_needs_drop_cache[tid] = True
 				return True

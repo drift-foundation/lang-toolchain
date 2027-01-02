@@ -2822,3 +2822,50 @@ The package format is unchanged, and no runtime boundary changed.
 
 Tests: `lang/tests/driver/test_unknown_type_name.py` (compiled and run, also with the types from a
 package; also every rejected place).
+
+### A concrete value assigned to a place of interface type becomes an interface value
+
+**LANGUAGE_BUG: a valid program ended in a clang error.**  `var o: Named = Owns(s = "x");`
+converted the value to the interface; the assignment `o = Owns(s = "x");` did not:
+
+```drift
+var o = plain();       // fn plain() nothrow -> Named
+o = Owns(s = "x");     // clang: '%.t2' defined with type '%DriftIface' but expected '%Struct_main_Owns_..'
+```
+
+The checker accepted the assignment without looking at the interface.  The lowering stored the
+struct as it was and took the variable for an `Owns` from there on, so the drop of the variable
+and its method calls did not fit the interface value.  Every concrete type was affected, with or
+without a field to drop, and a type that does not implement the interface was not reported either.
+
+- **An assignment converts like a declaration and a `return`**: the three use one rule in the
+  checker.  It holds for a variable, a field (`h.o = Owns(..)`), an array element, `*r` and a
+  variable captured by `&mut`.  A child interface is converted to its parent, and a lambda or
+  function given for a `CallbackN` place is wrapped in `core.callbackN(..)`.
+- **LANGUAGE_BUG (leak): the value that an assignment replaced in a variable was never
+  destroyed**, if the variable has an interface type or a type that holds an interface value.
+  This includes the form that did compile, `o = move w;` with `w: Named`, and a replaced
+  `CallbackN`: no destructor ran and the memory was lost.  The pass that drops the old value of
+  a variable (`DropClassifier` in `lang/driftc/stage2/destructible_authority.py`) did not count
+  an interface as a type with drop work; every other pass did.  Fields, array elements and `*r`
+  were not affected.  The old value is now destroyed once, at the assignment, and the new one
+  once, with the place.
+- **New errors, where the program ended in clang or codegen before**:
+  `'Tk' does not implement interface 'Named'`, and for an interface value given for another type
+  `assignment type 'Named' does not match declared type 'Row'`.  A reference or a function given
+  for an interface that it does not implement is reported in the same words in a declaration and
+  a `return` too; those ended in an internal error.
+- An interface value that holds a reference may not be stored (language specification, 6.9).  The
+  rule now sees the assignment as well: `h.o = Sees(r = &row);` is rejected.
+- The lowering stops with an internal error that names both types if an assignment mixes an
+  interface value and another value without a recorded conversion.
+- Pinned by `lang/tests/driver/test_interface_assignment.py`,
+  `lang/tests/stage2/test_interface_assignment_lowering.py` and
+  `lang/tests/memcheck/test_interface_assignment_memcheck.py`.
+
+**Not covered.**  An assignment between two other types that do not match (`var x = 1; x = "a";`)
+is still not reported by the checker and ends in a clang error.
+
+**Migration.**  A destructor that did not run before now runs when a variable of interface or
+`CallbackN` type is assigned again.  Rebuild packages to get the fix in their code.  The payload
+format and the runtime boundary are unchanged (ABI 24).

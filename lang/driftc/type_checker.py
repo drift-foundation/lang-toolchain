@@ -21,7 +21,7 @@ from collections import ChainMap
 
 from dataclasses import dataclass, field, replace, fields, is_dataclass
 from enum import Enum, auto
-from typing import Dict, Iterable, List, Optional, Mapping, Sequence, Set, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Mapping, Sequence, Set, Tuple
 
 from lang.driftc import stage1 as H
 from lang.driftc import debug as drift_debug
@@ -4435,7 +4435,7 @@ class TypeChecker:
 
 		def _slot_type_mismatch_message(slot: str, have_ty: TypeId, declared_ty: TypeId) -> str:
 			"""Message for a value that does not fit its declared slot
-			(`slot` is "return" or "initializer").  A `&T` offered to an
+			(`slot` is "return", "initializer" or "assignment").  A `&T` offered to an
 			owned `T` slot was refused by `_ref_to_value_coerce_applies`
 			because `T` may not be duplicated: say so, instead of naming
 			the reference."""
@@ -12878,6 +12878,43 @@ class TypeChecker:
 			_assign_node_id(call)
 			return call
 
+		def _fill_interface_slot(value_expr: H.HExpr, have_ty: TypeId, slot_ty: TypeId, *, slot: str, set_value: Callable[[H.HExpr], None], span: Span) -> TypeId:
+			"""Convert an already typed value of another type to the interface type of the slot that takes it.
+
+			One rule for a declared initializer, a `return` and an assignment.  An interface value is upcast; a function
+			value given for a Callback interface is wrapped in `core.callbackN(...)` (`set_value` replaces the
+			expression); a concrete value is recorded in `iface_coercions` for the lowering, and only after "the type
+			implements the interface" was verified (an unverified record is an internal error in codegen).  Returns the
+			type the slot receives, or `have_ty` if an error was reported."""
+			if self.type_table.get(have_ty).kind is TypeKind.INTERFACE:
+				if iface_assignable(have_ty, slot_ty):
+					record_iface_coercion(value_expr, slot_ty)
+					return slot_ty
+				diagnostics.append(_tc_diag(message=_slot_type_mismatch_message(slot, have_ty, slot_ty), severity="error", span=span))
+				return have_ty
+			cb_res = _try_callback_wrap_for_iface_slot(value_expr, have_ty, slot_ty)
+			if cb_res.is_wrapped:
+				set_value(cb_res.cb_call)
+				return cb_res.cb_ty
+			if cb_res.is_rejected:
+				return have_ty  # Already reported: no coercion is recorded over the failed slot.
+			self._ensure_iface_impl_relation()
+			slot_inst = self.type_table.get_interface_instance(slot_ty)
+			slot_base = slot_inst.base_id if slot_inst is not None else slot_ty
+			src_ty = _dealias_zero_param_type(have_ty)
+			src_key = self._iface_rel_key(src_ty)
+			if (
+				not (slot_inst is not None and getattr(slot_inst, "type_args", None))
+				and (self._iface_rel_key(slot_ty), src_key) not in self._iface_impl_pairs
+				and (self._iface_rel_key(slot_base), src_key) not in self._iface_impl_pairs
+				and not self.type_table.has_typevar(src_ty)
+				and self.type_table.get(src_ty).kind in (TypeKind.STRUCT, TypeKind.VARIANT, TypeKind.SCALAR, TypeKind.REF, TypeKind.FUNCTION)
+			):
+				diagnostics.append(_tc_diag(message=f"'{self._pretty_type_name(src_ty, current_module=current_module_name)}' does not implement interface '{self._pretty_type_name(slot_ty, current_module=current_module_name)}'", severity="error", span=span))
+				return have_ty
+			record_iface_coercion(value_expr, slot_ty)
+			return slot_ty
+
 		def _type_return_value(value_expr, expected_ret, *, used_as_value, set_value, span):
 			# Shared return-value contract for HReturn AND lambda-tail returns: type the
 			# value against the expected return, apply auto-try, `&T -> T` coercion, and
@@ -12939,60 +12976,7 @@ class TypeChecker:
 					# FORWARD_NOMINAL placeholders, alias chains).
 					inferred = expected_ret
 				elif self.type_table.get(expected_ret).kind is TypeKind.INTERFACE:
-					if self.type_table.get(inferred).kind is TypeKind.INTERFACE:
-						if iface_assignable(inferred, expected_ret):
-							record_iface_coercion(value_expr, expected_ret)
-							inferred = expected_ret
-						else:
-							diagnostics.append(
-								_tc_diag(
-									message=_slot_type_mismatch_message("return", inferred, expected_ret),
-									severity="error",
-									span=span,
-								)
-							)
-					else:
-						# Patch B Site 6: prefer implicit Callback* wrap over a raw
-						# iface_coercion when the declared return type is a concrete
-						# callback iface and the returned expression is a bare lambda
-						# / fn-typed value.
-						_cb_res = _try_callback_wrap_for_iface_slot(value_expr, inferred, expected_ret)
-						if _cb_res.is_wrapped:
-							set_value(_cb_res.cb_call)
-							inferred = _cb_res.cb_ty
-						elif _cb_res.is_rejected:
-							pass  # see Patch B Site 5 comment
-						else:
-							# Verify the implements relation BEFORE recording,
-							# exactly as the HLet initializer path does (0.33.77):
-							# an unverified record surfaces as a codegen ICE
-							# ("interface impl not found").  Defer for typevar
-							# sources.
-							self._ensure_iface_impl_relation()
-							_decl_inst_r = self.type_table.get_interface_instance(expected_ret)
-							_decl_base_r = _decl_inst_r.base_id if _decl_inst_r is not None else expected_ret
-							_src_cmp_r = _dealias_zero_param_type(inferred)
-							_src_rel_key_r = self._iface_rel_key(_src_cmp_r)
-							if (
-								not (_decl_inst_r is not None and getattr(_decl_inst_r, "type_args", None))
-								and (self._iface_rel_key(expected_ret), _src_rel_key_r) not in self._iface_impl_pairs
-								and (self._iface_rel_key(_decl_base_r), _src_rel_key_r) not in self._iface_impl_pairs
-								and not self.type_table.has_typevar(_src_cmp_r)
-								and self.type_table.get(_src_cmp_r).kind in (TypeKind.STRUCT, TypeKind.VARIANT, TypeKind.SCALAR)
-							):
-								diagnostics.append(
-									_tc_diag(
-										message=(
-											f"'{self._pretty_type_name(_src_cmp_r, current_module=current_module_name)}' does not implement "
-											f"interface '{self._pretty_type_name(expected_ret, current_module=current_module_name)}'"
-										),
-										severity="error",
-										span=span,
-									)
-								)
-							else:
-								record_iface_coercion(value_expr, expected_ret)
-								inferred = expected_ret
+					inferred = _fill_interface_slot(value_expr, inferred, expected_ret, slot="return", set_value=set_value, span=span)
 				elif expected_ret == self._void:
 					# Void-return-with-value is owned by the phase-2 checker's
 					# return-shape validation; a second diagnostic here would duplicate.
@@ -13297,59 +13281,7 @@ class TypeChecker:
 							inferred_ty = declared_ty
 							val_ty = declared_ty
 						if self.type_table.get(declared_ty).kind is TypeKind.INTERFACE:
-							if self.type_table.get(inferred_ty).kind is TypeKind.INTERFACE:
-								if iface_assignable(inferred_ty, declared_ty):
-									record_iface_coercion(stmt.value, declared_ty)
-								else:
-									diagnostics.append(
-										_tc_diag(
-											message=_slot_type_mismatch_message("initializer", inferred_ty, declared_ty),
-											severity="error",
-											span=getattr(stmt, "loc", Span()),
-										)
-									)
-							else:
-								# Patch B Site 5: prefer implicit Callback* wrap over a raw
-								# iface_coercion when the target is a concrete callback iface.
-								_cb_res = _try_callback_wrap_for_iface_slot(stmt.value, inferred_ty, declared_ty)
-								if _cb_res.is_wrapped:
-									stmt.value = _cb_res.cb_call
-									inferred_ty = _cb_res.cb_ty
-								elif _cb_res.is_rejected:
-									# Diagnostic already in stream (or arg already
-									# poisoned upstream). Do NOT record a raw
-									# iface_coercion over the failed slot.
-									pass
-								else:
-									# Verify the implements relation BEFORE
-									# recording (0.33.77): an unverified record
-									# used to surface as a codegen ICE
-									# ("interface impl not found"). Defer for
-									# typevar sources.
-									self._ensure_iface_impl_relation()
-									_decl_inst_v = self.type_table.get_interface_instance(declared_ty)
-									_decl_base_v = _decl_inst_v.base_id if _decl_inst_v is not None else declared_ty
-									_src_cmp_v = _dealias_zero_param_type(inferred_ty)
-									_src_rel_key = self._iface_rel_key(_src_cmp_v)
-									if (
-										not (_decl_inst_v is not None and getattr(_decl_inst_v, "type_args", None))
-										and (self._iface_rel_key(declared_ty), _src_rel_key) not in self._iface_impl_pairs
-										and (self._iface_rel_key(_decl_base_v), _src_rel_key) not in self._iface_impl_pairs
-										and not self.type_table.has_typevar(_src_cmp_v)
-										and self.type_table.get(_src_cmp_v).kind in (TypeKind.STRUCT, TypeKind.VARIANT, TypeKind.SCALAR)
-									):
-										diagnostics.append(
-											_tc_diag(
-												message=(
-													f"'{self._pretty_type_name(_src_cmp_v, current_module=current_module_name)}' does not implement "
-													f"interface '{self._pretty_type_name(declared_ty, current_module=current_module_name)}'"
-												),
-												severity="error",
-												span=getattr(stmt, "loc", Span()),
-											)
-										)
-									else:
-										record_iface_coercion(stmt.value, declared_ty)
+							inferred_ty = _fill_interface_slot(stmt.value, inferred_ty, declared_ty, slot="initializer", set_value=lambda new: setattr(stmt, "value", new), span=getattr(stmt, "loc", Span()))
 						else:
 							is_int_lit = isinstance(stmt.value, H.HLiteralInt)
 							is_uint_lit = hasattr(H, "HLiteralUint") and isinstance(stmt.value, getattr(H, "HLiteralUint"))
@@ -13524,8 +13456,16 @@ class TypeChecker:
 							)
 						)
 						return
-				_assign_value_ty = type_expr(stmt.value)
 				_assign_target_ty = _assignment_target_type(stmt.target)
+				_assign_iface_slot = _assign_target_ty is not None and self.type_table.get(_assign_target_ty).kind is TypeKind.INTERFACE
+				# An interface place takes its value as a declared initializer does: a bare lambda is wrapped before it is typed.
+				if _assign_iface_slot and isinstance(stmt.value, H.HLambda):
+					_assign_wrap = _try_callback_wrap_for_iface_slot(stmt.value, None, _assign_target_ty)
+					if _assign_wrap.is_wrapped:
+						stmt.value = _assign_wrap.cb_call
+					elif _assign_wrap.is_rejected:
+						return
+				_assign_value_ty = type_expr(stmt.value, expected_type=_assign_target_ty if _assign_iface_slot else None)
 				# Symmetric `&T → T` coercion at the assignment slot
 				# (mirrors the 0.31.75 let-init / return / binop paths).
 				# Pre-fix, `obj.field = ref_string` (target field
@@ -13545,6 +13485,21 @@ class TypeChecker:
 					_rewritten_rhs = _rewrite_ref_to_value(stmt.value, _assign_target_ty)
 					if _rewritten_rhs is not None:
 						stmt.value = _rewritten_rhs
+						_assign_value_ty = _assign_target_ty
+				if (
+					_assign_value_ty is not None
+					and _assign_target_ty is not None
+					and self._unknown not in (_assign_value_ty, _assign_target_ty)
+					and not _same_normalized_type(_assign_value_ty, _assign_target_ty)
+				):
+					_assign_value_def = self.type_table.get(_assign_value_ty)
+					if _assign_value_def.kind is TypeKind.REF and _assign_value_def.param_types and _assign_value_def.param_types[0] == _assign_target_ty:
+						pass  # A reference to the target's own type: reported below.
+					elif _assign_iface_slot:
+						_fill_interface_slot(stmt.value, _assign_value_ty, _assign_target_ty, slot="assignment", set_value=lambda new: setattr(stmt, "value", new), span=getattr(stmt, "loc", Span()))
+						_assign_value_ty = _assign_target_ty
+					elif _assign_value_def.kind is TypeKind.INTERFACE and self.type_table.get(_assign_target_ty).kind not in (TypeKind.REF, TypeKind.TYPEVAR):
+						diagnostics.append(_tc_diag(message=_slot_type_mismatch_message("assignment", _assign_value_ty, _assign_target_ty), severity="error", span=getattr(stmt, "loc", Span())))
 						_assign_value_ty = _assign_target_ty
 				# Reject any remaining ref-to-value mismatch with a
 				# friendly diagnostic before the type / shape mismatch

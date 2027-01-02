@@ -9674,7 +9674,9 @@ class HIRToMIR:
 		# held the same data ptr and double-released at scope drop
 		# (om_local_assign_diag_entry hvar_local UAF, same family as
 		# the return-value bug).
-		assign_ty = self._infer_expr_type(stmt.value)
+		# The type the place receives: a value converted to an interface is an interface value from here on.
+		assign_ty = self._iface_coercions.get(stmt.value.node_id) or self._infer_expr_type(stmt.value)
+		self._check_iface_assignment(stmt, assign_ty)
 		val = self._lower_owning_consume(stmt.value, assign_ty)
 		# Deep-copy aliased ref-field temps before assignment.
 		if assign_ty is not None:
@@ -9709,7 +9711,7 @@ class HIRToMIR:
 			if base_ty is not None:
 				td = self._type_table.get(base_ty)
 				if td.kind is TypeKind.REF and td.param_types:
-					val_ty = self._infer_expr_type(stmt.value)
+					val_ty = assign_ty
 					if val_ty is not None and val_ty == base_ty:
 						# materialize-audit: allow registered via HLet
 						# path (_visit_stmt_HLet calls
@@ -9731,7 +9733,7 @@ class HIRToMIR:
 			# materialize-audit: allow registered via HLet path (same)
 			local_name = self._canonical_local(getattr(stmt.target.base, "binding_id", None), stmt.target.base.name)
 			self.b.ensure_local(local_name)
-			val_ty = self._infer_expr_type(stmt.value)
+			val_ty = assign_ty
 			if val_ty is not None:
 				self._local_types[local_name] = val_ty
 				if drift_debug.enabled("local_types_trace") and local_name == "done":
@@ -9758,7 +9760,7 @@ class HIRToMIR:
 					array_val = self.b.new_temp()
 					self.b.emit(M.LoadLocal(dest=array_val, local=array_name))
 					index_val = self.lower_expr(proj.index)
-					val_ty = self._infer_expr_type(stmt.value)
+					val_ty = assign_ty
 					if val_ty is not None:
 						if self._should_copy_value(val_ty) and not isinstance(stmt.value, H.HMove):
 							copy_dest = self.b.new_temp()
@@ -9770,6 +9772,21 @@ class HIRToMIR:
 		ptr, inner_ty = self._lower_addr_of_place(stmt.target, is_mut=True)
 		self._emit_assign_store_ref(ptr=ptr, value=val, inner_ty=inner_ty)
 		return
+
+	def _check_iface_assignment(self, stmt: H.HAssign, value_ty: TypeId | None) -> None:
+		"""An assignment never mixes an interface value and a value of another type: the layouts and the drops differ, and the
+		checker records every conversion (`iface_coercions`)."""
+		place_ty = self._infer_expr_type(stmt.target)
+		if place_ty is None or value_ty is None:
+			return
+		place, value = self._type_table.get(place_ty), self._type_table.get(value_ty)
+		if place.kind is TypeKind.REF and value.kind is not TypeKind.REF and place.param_types:
+			place = self._type_table.get(place.param_types[0])  # `r = v` for a reference `r` writes through it.
+		undecided = (TypeKind.UNKNOWN, TypeKind.FORWARD_NOMINAL, TypeKind.TYPEVAR)
+		if place.kind in undecided or value.kind in undecided:
+			return
+		if (place.kind is TypeKind.INTERFACE) != (value.kind is TypeKind.INTERFACE):
+			raise AssertionError(f"internal compiler error: assignment of a value of type '{value.name}' to a place of type '{place.name}' (line {Span.from_loc(stmt.loc).line}) has no recorded interface conversion (checker bug)")
 
 	def _emit_assign_store_ref(self, *, ptr: M.ValueId, value: M.ValueId, inner_ty: TypeId) -> None:
 		# Replace-store semantics for an owning slot: drop the previous
@@ -9919,6 +9936,9 @@ class HIRToMIR:
 		`m::scenario_hvar_local` for both om_return_value_diag_entry
 		and om_local_assign_diag_entry).
 		"""
+		if value_expr.node_id in self._iface_coercions:
+			# The consumer takes the interface value, which is a fresh owned value; `lower_expr` makes it from the source.
+			return self.lower_expr(value_expr, expected_type=expected)
 		base = value_expr
 		HPlaceExpr = getattr(H, "HPlaceExpr", None)
 		if HPlaceExpr is not None and isinstance(value_expr, HPlaceExpr):

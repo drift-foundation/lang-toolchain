@@ -729,6 +729,17 @@ opportunistic uplifts)" for the full rule.
   and store the result.
   The reusable trigger stays OPEN.
 
+  **Fired again (2026-12-31) — COVERED, 0.41.0 (overwritten local of interface type):** `o = move w;` with `o: Named` leaked the old
+  value: its destructor never ran.  NEW recurrence class = **a second copy of a type predicate that missed a kind**:
+  `DropClassifier.type_needs_drop` (`stage2/destructible_authority.py`) had no arm for `TypeKind.INTERFACE`, while `TypeTable.has_drop` and
+  `DropPolicy` count an interface as a type with drop work.  A struct that holds an interface value was affected too.  Fixed in the predicate,
+  not per site.
+  Lowering-only, ABI 24.  Bounded matrix shipped in `lang/tests/driver/test_interface_assignment.py`: int / `String` / `Array` / destructor /
+  guard / variant / callback values, into a local, parameter, field, element, `*r` and capture, with normal exit, loop, conditional move,
+  move-return and a caught throw; the same program runs under valgrind in `lang/tests/memcheck/test_interface_assignment_memcheck.py`.
+  Standing lesson: `type_needs_drop` still repeats `has_drop`; a further kind that the two judge differently should replace the copy.
+  The reusable trigger stays OPEN.
+
 - **Scope when triggered:** root-cause fix in the owning pass +
   a **bounded** conformance matrix (NOT an open-ended rewrite, NOT a
   full Cartesian product):
