@@ -7099,8 +7099,6 @@ class TypeChecker:
 			binding_types[pid] = pty
 			binding_names[pid] = pname
 			binding_mutable[pid] = bool(param_mutable.get(pname, False)) if param_mutable else False
-			if pname == "self" and self_param_allows_mut_borrow:
-				binding_mutable[pid] = True
 			binding_place_kind[pid] = PlaceKind.PARAM
 			if pty is not None and self.type_table.get(pty).kind is TypeKind.REF:
 				binding_param_ref_mut[pid] = bool(self.type_table.get(pty).ref_mut)
@@ -13053,6 +13051,53 @@ class TypeChecker:
 				return type_expr(target, defer_value_use=True)
 			return type_expr(target, used_as_value=False)
 
+		def _check_assignment_writable(stmt: H.HAssign | H.HAugAssign, target_ty: TypeId | None, value_ty: TypeId | None) -> None:
+			"""Report an assignment (`=` or `op=`) to a place that cannot be written.
+
+			A write to the storage of a binding, which is the name alone or a part of it that no reference leads to, needs a `var`
+			(spec §3, §3.9, §4.1).  A write behind a reference needs `&mut` at every reference on the way, written `*p` or not
+			(`p.field`, `p[i]`); how the binding that holds the reference was declared does not matter there."""
+			target = stmt.target
+			base = target.base if isinstance(target, H.HPlaceExpr) else target
+			projections = target.projections if isinstance(target, H.HPlaceExpr) else []
+			if not isinstance(base, H.HVar) or base.binding_id is None:
+				return  # Not a local place; reported where the target is resolved.
+			shared_ref_message = "cannot assign through a shared reference (&T); the place is read-only — use a `&mut` reference to mutate"
+			message: str | None = None
+			behind_ref = False
+			cur = type_expr(base, used_as_value=False) if projections else None
+			for proj in projections:
+				td = self.type_table.get(cur)
+				if td.kind is TypeKind.REF and td.param_types:
+					behind_ref = True
+					if not td.ref_mut:
+						if isinstance(proj, H.HPlaceDeref):
+							message = "cannot assign through *p unless p is a mutable reference (&mut T)"
+						else:
+							message = shared_ref_message
+						break
+					cur = td.param_types[0]
+					if isinstance(proj, H.HPlaceDeref):
+						continue
+					td = self.type_table.get(cur)
+				if isinstance(proj, H.HPlaceField) and td.kind is TypeKind.STRUCT:
+					info = self.type_table.struct_field(cur, proj.name)
+					if info is not None:
+						_, cur = info
+				elif isinstance(proj, H.HPlaceIndex) and td.kind is TypeKind.ARRAY and td.param_types:
+					cur = td.param_types[0]
+			if message is None and isinstance(stmt, H.HAssign) and target_ty is not None and value_ty is not None and target_ty != value_ty:
+				# `r = v` for a reference `r` and a `v` that is a value of the referent's type writes the referent, as `*r = v` does.
+				td = self.type_table.get(target_ty)
+				if td.kind is TypeKind.REF and td.param_types and (value_ty == td.param_types[0] or self.type_table.get(value_ty).kind is not TypeKind.REF):
+					behind_ref = True
+					if not td.ref_mut:
+						message = shared_ref_message
+			if not behind_ref and not binding_mutable.get(base.binding_id, False):
+				message = "cannot assign through an immutable binding; declare it with `var`"
+			if message is not None:
+				diagnostics.append(_tc_diag(message=message, severity="error", span=getattr(stmt, "loc", Span())))
+
 		def _type_throw_operand(stmt: H.HThrow) -> None:
 			"""Type the operand of a throw (spec §14.3.2): an inline constructor, `move e`, or the bare name of an error that can be duplicated.
 
@@ -13540,66 +13585,7 @@ class TypeChecker:
 							span=getattr(stmt, "loc", Span()),
 							)
 						)
-				# F1: assignment through a place rooted in a shared
-				# reference (`&T`) is read-only.  Auto-deref through a
-				# ref base for field / index projections, and explicit
-				# `*p` deref, both require `&mut T`.  Without this check
-				# the MIR-lowering contract at
-				# `hir_to_mir.py:_lower_place_address` fires as
-				# `mutable field place without &mut reached MIR
-				# lowering (checker bug)` — an internal-form message
-				# reaching the user.  Surfaces on the canonical shape
-				# `match &r { Ok(x) => { x.status = 99; ... } }`.
-				if (
-					hasattr(H, "HPlaceExpr")
-					and isinstance(stmt.target, getattr(H, "HPlaceExpr"))
-					and stmt.target.projections
-				):
-					cur = type_expr(stmt.target.base, used_as_value=False)
-					immut_ref_rejected = False
-					for pr in stmt.target.projections:
-						td = self.type_table.get(cur)
-						# Auto-deref through a ref base for the next
-						# projection step requires &mut.
-						if td.kind is TypeKind.REF and td.param_types:
-							if not td.ref_mut:
-								diagnostics.append(
-									_tc_diag(
-										message=(
-											"cannot assign through a shared reference (&T); "
-											"the place is read-only — use a `&mut` reference to mutate"
-										),
-										severity="error",
-										span=getattr(stmt, "loc", Span()),
-									)
-								)
-								immut_ref_rejected = True
-								break
-							cur = td.param_types[0]
-							td = self.type_table.get(cur)
-						if isinstance(pr, H.HPlaceField):
-							if td.kind is TypeKind.STRUCT:
-								info = self.type_table.struct_field(cur, pr.name)
-								if info is not None:
-									_, cur = info
-						elif isinstance(pr, H.HPlaceIndex):
-							if td.kind is TypeKind.ARRAY and td.param_types:
-								cur = td.param_types[0]
-						elif isinstance(pr, H.HPlaceDeref):
-							if td.kind is TypeKind.REF and td.param_types:
-								if not td.ref_mut:
-									diagnostics.append(
-										_tc_diag(
-											message="cannot assign through *p unless p is a mutable reference (&mut T)",
-											severity="error",
-											span=getattr(stmt, "loc", Span()),
-										)
-									)
-									immut_ref_rejected = True
-									break
-								cur = td.param_types[0]
-					if immut_ref_rejected:
-						return
+				_check_assignment_writable(stmt, _assign_target_ty, _assign_value_ty)
 			elif hasattr(H, "HAugAssign") and isinstance(stmt, getattr(H, "HAugAssign")):
 				"""
 				Augmented assignment (`+=`) type rules (MVP).
@@ -13608,9 +13594,7 @@ class TypeChecker:
 				- Operand types must match.
 				- Division and remainder use the same integer types and literal context as their binary forms.
 
-				We enforce *writability* here as well:
-				- Writes to owned storage require a `var` base binding.
-				- Writes through deref require a mutable reference (`&mut`) at each deref.
+				- Writability is the rule of `=` (`_check_assignment_writable`).
 				"""
 				cap_bid = None
 				cap_name = None
@@ -13660,42 +13644,7 @@ class TypeChecker:
 					)
 					return
 
-				# Writability: owned storage requires `var`; reborrow writes require `&mut`.
-				has_deref = any(isinstance(p, DerefProj) for p in tgt_place.projections)
-				if not has_deref and tgt_place.base.local_id is not None and not binding_mutable.get(tgt_place.base.local_id, False):
-					diagnostics.append(
-						_tc_diag(
-							message="cannot assign through an immutable binding; declare it with `var`",
-							severity="error",
-							span=getattr(stmt, "loc", Span()),
-						)
-					)
-				if has_deref and hasattr(H, "HPlaceExpr") and isinstance(stmt.target, getattr(H, "HPlaceExpr")):
-					cur = type_expr(stmt.target.base, used_as_value=False)
-					for pr in stmt.target.projections:
-						if isinstance(pr, H.HPlaceDeref):
-							ptr_def = self.type_table.get(cur)
-							if ptr_def.kind is not TypeKind.REF or not ptr_def.ref_mut:
-								diagnostics.append(
-									_tc_diag(
-										message="cannot assign through *p unless p is a mutable reference (&mut T)",
-										severity="error",
-										span=getattr(stmt, "loc", Span()),
-									)
-								)
-								break
-							if ptr_def.param_types:
-								cur = ptr_def.param_types[0]
-						elif isinstance(pr, H.HPlaceField):
-							td = self.type_table.get(cur)
-							if td.kind is TypeKind.STRUCT:
-								info = self.type_table.struct_field(cur, pr.name)
-								if info is not None:
-									_, cur = info
-						elif isinstance(pr, H.HPlaceIndex):
-							td = self.type_table.get(cur)
-							if td.kind is TypeKind.ARRAY and td.param_types:
-								cur = td.param_types[0]
+				_check_assignment_writable(stmt, tgt_ty, val_ty)
 
 				arith_ops = {"+=", "-=", "*="}
 				bit_ops = {"&=", "|=", "^=", "<<=", ">>="}

@@ -1461,7 +1461,7 @@ class AstToHIR:
 					next_map,
 				)
 			if isinstance(st, H.HAssign):
-				return (H.HAssign(target=_rename_expr(st.target, mapping), value=_rename_expr(st.value, mapping)), mapping)
+				return (H.HAssign(target=_rename_expr(st.target, mapping), value=_rename_expr(st.value, mapping), loc=st.loc), mapping)
 			if isinstance(st, H.HAugAssign):
 				return (
 					H.HAugAssign(target=_rename_expr(st.target, mapping), op=st.op, value=_rename_expr(st.value, mapping), loc=st.loc),

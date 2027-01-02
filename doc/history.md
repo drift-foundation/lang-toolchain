@@ -3224,3 +3224,40 @@ reference is in order, call the method in two functions.  Neither the package fo
 runtime ABI changes, and packages need no rebuild.
 
 Tests: `lang/tests/driver/test_trait_method_implementations.py`.
+
+### A `val`, a `const` or a parameter cannot be assigned
+
+**LANGUAGE_BUG (invalid code accepted, silent wrong value).**  `=` did not look at how the name was
+declared.  `val n: Int = 7; n = 8;` changed `n`, and so did a write to a field or an element of a
+`val`.  The assignment was lost, without a word, for a `const` and for a `val` that a callback
+captures with `captures(move n)`.  An assignment to an element of a block `const` array crashed the
+compiler.  `n += 1` was an error all along.
+
+Both forms follow one rule now (spec §3, §3.9, §4.1, §12.2):
+
+- A write to the binding itself (`n`, `s.field`, `xs[i]`) needs a `var`.  A parameter (also
+  `self`), a lambda parameter, a `match`, `for` or `catch` binder and a captured name are no
+  exception.  The error is "cannot assign through an immutable binding; declare it with `var`".
+- A write behind a reference needs `&mut`, and the binding that holds the reference may be a `val`.
+
+The second part changes three more things:
+
+- `r.field += 1` and `r[i] += 1` for `val r = &mut x` or a parameter `r: &mut T` were errors; they
+  compile.
+- `r.field += 1` for `var r = &x`, and `r = 8` for a reference `r: &Int`, wrote through the shared
+  reference; they are errors.
+- `*q = &b` for `q: &mut &T` was an error; it compiles.
+
+**Migration.**  Write `var` where the error points.  For a parameter write `fn f(var n: Int)`; for
+a `match` binder, `Some(var x)`.  No runtime boundary or package format changed.
+
+**Not covered.**
+
+- `n = 8` in a callback that captures a `var n` with `captures(move n)` or `captures(copy n)` is
+  still lost, and `n += 1` there crashes the compiler.
+- A value of the wrong type (`var n = 7; n = "a";`) is still not reported as such: the compiler
+  fails later, with an internal error.
+
+Tests: `lang/tests/driver/test_assignment_to_an_immutable_binding.py` (the accepted forms are
+compiled and run).  The fixtures `string_array_store_len` and `string_array_store_read` wrote to an
+element of a `val`, which §12.2 forbids; they declare a `var` now.

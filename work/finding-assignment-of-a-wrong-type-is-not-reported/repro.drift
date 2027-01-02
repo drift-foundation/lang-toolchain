@@ -1,0 +1,2 @@
+module main;
+pub fn main() nothrow -> Int { var n = 7; n = "a"; return n; }

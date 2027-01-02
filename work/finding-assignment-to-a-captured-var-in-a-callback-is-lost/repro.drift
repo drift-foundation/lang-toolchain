@@ -1,0 +1,7 @@
+module main;
+import std.core as core;
+pub fn main() nothrow -> Int {
+	var n: Int = 7;
+	val f = core.callback0(| | captures(move n) nothrow => { n = 8; return n; });
+	return f.call();
+}
