@@ -1727,6 +1727,8 @@ interface OutputStream {
 }
 ```
 
+An interface may extend other interfaces: `interface J : I, K<Int>`. Each parent is the name of an interface, not of a type alias, with all its type arguments.
+
 ### 6.2. Rules
 
 - Interfaces may not define fields — pure behavior only.
