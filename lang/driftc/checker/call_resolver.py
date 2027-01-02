@@ -33,7 +33,7 @@ from lang.driftc.stage1 import hir_nodes as H
 from lang.driftc.stage1.node_ids import default_should_descend, iter_hir_walk
 from lang.driftc.stage1.place_expr import place_expr_from_lvalue_expr
 from lang.driftc.core.span import Span
-from lang.driftc.call_contract import CtorFieldSpec, ctor_call_issues, call_kwargs_issues, ARRAY_METHOD_ARITY_TABLE, ARRAY_MUTATING_METHODS
+from lang.driftc.call_contract import CtorFieldSpec, ctor_call_issues, call_kwargs_issues, ARRAY_METHOD_ARITY_TABLE, ARRAY_MUTATING_METHODS, ARRAY_READING_METHODS
 from lang.driftc.core.type_resolve_common import FIXED_WIDTH_TYPE_NAMES, resolve_opaque_type
 
 
@@ -2573,6 +2573,18 @@ def resolve_method_call(ctx: MethodResolverContext, expr: object, *, expected_ty
 		info = CallInfo(target=CallTarget.indirect(getattr(expr, "node_id", None)), sig=CallSig(param_types=tuple(param_types), user_ret_type=ret_ty, can_throw=not bool(method_schema.declared_nothrow), declared_terminal_throws=_iface_terminal))
 		return MethodCallResult(ret_ty, info)
 
+	if expr.method_name in ARRAY_READING_METHODS and len(expr.args) == (1 if expr.method_name == "get" else 0) and recv_nominal_def.kind is TypeKind.ARRAY and recv_def.kind is not TypeKind.REF and place_expr_from_lvalue_expr(expr.receiver) is None:
+		# An rvalue receiver of a `&self` method is a temporary, borrowed for the call and destroyed at the end of its scope
+		# (spec §3.6).  The borrow is a node of its own, so that the origin analysis, the borrow checker and MIR lowering see it.
+		borrow_expr = H.HBorrow(subject=expr.receiver, is_mut=False, allow_rvalue=True, loc=getattr(expr.receiver, "loc", None) or getattr(expr, "loc", Span()))
+		ctx.alloc_node_id(borrow_expr)
+		recv_ty = type_expr(borrow_expr)
+		if recv_ty == ctx.unknown_ty:
+			# `(move a).len()`: the borrow is reported.
+			_mark_unknown_cause(ctx, expr, "caused-receiver-method")
+			return MethodCallResult(ctx.unknown_ty, None)
+		expr.receiver = borrow_expr
+
 	if expr.method_name == "dup" and not expr.args:
 		recv_nominal = _unwrap_ref_type(recv_ty)
 		recv_def = ctx.type_table.get(recv_nominal)
@@ -2627,13 +2639,11 @@ def resolve_method_call(ctx: MethodResolverContext, expr: object, *, expected_ty
 			expr.mutates_receiver = needs_mut
 			expr.borrows_receiver = expr.method_name == "get"
 			if needs_mut and not _receiver_can_mut_borrow(expr.receiver, recv_place, recv_ty):
-				diagnostics.append(_tc_diag(message=f"Array.{expr.method_name}() requires a mutable Array receiver", severity="error", span=getattr(expr, "loc", Span())))
-				return MethodCallResult(ctx.unknown_ty, None)
-			if expr.method_name == "get" and recv_place is None:
-				diagnostics.append(_tc_diag(message="Array.get() requires an lvalue Array receiver", severity="error", span=getattr(expr, "loc", Span())))
-				return MethodCallResult(ctx.unknown_ty, None)
-			if expr.method_name in ("range", "range_mut") and recv_place is None:
-				diagnostics.append(_tc_diag(message=f"Array.{expr.method_name}() requires an lvalue Array receiver", severity="error", span=getattr(expr, "loc", Span())))
+				hint = ""
+				if recv_place is None and ctx.type_table.get(recv_ty).kind is TypeKind.ARRAY:
+					# A name that no local has is a module constant.
+					hint = "; this one is a constant" if place_expr_from_lvalue_expr(expr.receiver) is not None else "; this one is a temporary: bind it to a `var` first"
+				diagnostics.append(_tc_diag(message=f"Array.{expr.method_name}() requires a mutable Array receiver{hint}", severity="error", span=getattr(expr, "loc", Span())))
 				return MethodCallResult(ctx.unknown_ty, None)
 			expected_args = {**ARRAY_METHOD_ARITY_TABLE, "range": 0, "range_mut": 0}
 			want = expected_args.get(expr.method_name)

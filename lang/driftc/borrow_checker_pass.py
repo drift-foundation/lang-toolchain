@@ -1648,7 +1648,8 @@ class BorrowChecker:
 			source = source.subject
 		place = place_from_expr(source, base_lookup=self.base_lookup) if source is not None else None
 		if place is None:
-			return set()
+			# `(c ? r : s).get(0)`: the element borrows what the reference borrows.
+			return {replace(ln, inside=True) for ln in self._carried_loans(state, source)} if source is not None and not is_mut else set()
 		direct = Loan(place=place, kind=LoanKind.MUT if is_mut else LoanKind.SHARED, origin_span=self._best_effort_expr_span(expr), inside=True)
 		return {direct} | {replace(ln, inside=True) for ln in self._loans_through_ref(state, place, is_mut=is_mut)}
 

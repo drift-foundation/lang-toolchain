@@ -2924,3 +2924,49 @@ No in-tree Drift source needed a change.  Rebuild every package built by an earl
 compiler.  No runtime boundary changed, so `DRIFT_RT_ABI_VERSION` stays 24.
 
 Tests: `lang/tests/driver/test_stored_function_body_origins.py`.
+
+### A method that reads an array takes an array that a call returns
+
+**LANGUAGE_BUG: valid programs stopped the compiler, were rejected, or leaked.**  A `&T`
+receiver borrows an rvalue as a temporary that is dropped once, at the end of its scope
+(spec §3.6).  The built-in methods of `Array` did not do so:
+
+```drift
+fn two() nothrow -> Array<Int> { var out: Array<Int> = [1, 2]; return move out; }
+pub fn main() nothrow -> Int { return two().len() - 2; }	// NotImplementedError: Array method requires an lvalue receiver in v1
+```
+
+- `len`, `cap`, `capacity` and `gen` on an array that is not a place stopped the compiler.
+- `get` and `range` were rejected ("requires an lvalue Array receiver"), also on a reference
+  that a call returns (`b.all().get(0)`).
+- `two().dup()`, `two()[0]`, `two().len`, `.cap`, `.capacity` and `.gen` compiled and never
+  released the array.
+- `a[1].len` with an `Array<Array<T>>` stopped the compiler, for a local `a` too.
+
+All of them work now when a call, a literal, a ternary, a `match`, a `try` or a field of a
+returned struct makes the array.  The type checker borrows the receiver, as it does for
+the methods of a program, so a reference into the temporary (`two().get(0)`, `two().range()`)
+cannot leave its scope.
+
+**LANGUAGE_BUG: a borrowed constant array was freed.**  The elements of `const CA: Array<Int> = [..]`
+are in read-only storage (spec §3.9).  `CA.len()`, `CA.cap()`, `CA.capacity()`, `CA.gen()`, `&CA`,
+`f(CA)` with a `&Array<Int>` parameter and `for x in CA` compiled, and the program crashed when the
+scope ended, because it released that storage.  A block constant and a constant of another module of
+the program did the same, and `L.get(i)` with a block constant.  A borrow of a constant array
+releases nothing now.  `CA.get(i)` and `CA.range()` were rejected and work.  `&CA[i]` was an internal
+error and works.
+
+A mutable temporary has no spelling (spec §3.6), so `push`, `pop`, `insert`, `remove`,
+`swap_remove`, `swap`, `set`, `clear`, `reserve`, `shrink_to_fit`, `extend`, `truncate`,
+`remove_range` and `range_mut` on a temporary stay errors.  The message now says what to do:
+`Array.push() requires a mutable Array receiver; this one is a temporary: bind it to a `var`
+first`.  On a module constant it ends with `this one is a constant`.  `(move a).len()` is an
+error because it borrows a moved value (spec §3.5).
+
+**Migration.**  None.  The array of `two().len` or `two()[0]` is now destroyed at the end of
+the scope, so the destructors of its elements run where they did not before.
+
+Refactor-triggers scan (`doc/refactor_triggers.md`): no entry fires.
+
+Tests: `lang/tests/driver/test_array_methods_on_temporaries.py`,
+`lang/tests/memcheck/test_array_methods_on_temporaries_memcheck.py`.

@@ -1239,6 +1239,24 @@ class HIRToMIR:
 		self.b.emit(M.AddrOfLocal(dest=ptr, local=local, is_mut=is_mut))
 		return ptr
 
+	def _borrow_const(self, name_prefix: str, ty: TypeId, value: M.ValueId) -> M.ValueId:
+		"""The address of a slot that holds the value of a constant.
+
+		The elements of a constant array are in read-only storage that the program shares (`M.ConstArray`, spec §3.9).  The
+		slot holds a header that points there and owns nothing, so no scope destroys it."""
+		if self._type_table.get(ty).kind is TypeKind.ARRAY:
+			# materialize-audit: allow non-owning header of a constant array
+			local = f"{name_prefix}{self.b.new_temp()}"
+			self.b.ensure_local(local)
+			self._local_types[local] = ty
+			self.b.emit(M.StoreLocal(local=local, value=value))
+		else:
+			# A String constant is an owned value.
+			local = self._materialize_owned_temp(name_prefix=name_prefix, ty=ty, value=value)
+		addr = self.b.new_temp()
+		self.b.emit(M.AddrOfLocal(dest=addr, local=local, is_mut=False))
+		return addr
+
 	def _register_captured_local(self, *, binding_id: int, local_name: str, source_name: str, capture_name: str) -> None:
 		if not self._capture_scope_stack:
 			return
@@ -4162,7 +4180,7 @@ class HIRToMIR:
 						field_info = self._type_table.struct_field(elem_ty, expr.name)
 						if field_info is not None:
 							field_idx, field_ty = field_info
-							arr_val = self.lower_expr(expr.subject.subject)
+							arr_val = self._lower_projected_array(expr.subject.subject)
 							if is_ref:
 								arr_loaded = self.b.new_temp()
 								self.b.emit(M.LoadRef(dest=arr_loaded, ptr=arr_val, inner_ty=inner_arr_ty))
@@ -4198,7 +4216,7 @@ class HIRToMIR:
 							if not is_ref and arr_val not in self._ref_field_temps:
 								self._owned_field_views.add(dest)
 							return self._mark_ref_alias_if_non_bitcopy(dest, field_ty)
-		subject = self.lower_expr(expr.subject)
+		subject = self._lower_projected_array(expr.subject)
 		subj_ty = self._infer_expr_type(expr.subject)
 		if subj_ty is None:
 			raise AssertionError("field subject type unknown in MIR lowering (checker bug)")
@@ -4426,6 +4444,37 @@ class HIRToMIR:
 		self._emit_index_error_throw(index_val=index)
 		self.b.set_block(ok_block)
 
+	def _lower_projected_array(self, expr: H.HExpr) -> M.ValueId:
+		"""Lower the subject of a projection (`subject.len`, `subject[i]`).  An array is read in place, not taken:
+
+		- an array made by the expression itself gets a slot that the enclosing scope destroys;
+		- an array that is an element of an array is read through the address of the element.
+
+		Any other subject is lowered as it is."""
+		ty = self._infer_expr_type(expr)
+		if ty is None or self._type_table.get(ty).kind is not TypeKind.ARRAY:
+			return self.lower_expr(expr)
+		if isinstance(expr, H.HIndex):
+			base = self._lower_projected_array(expr.subject)
+			base_ty = self._infer_expr_type(expr.subject)
+			base_def = self._type_table.get(base_ty)
+			if base_def.kind is TypeKind.REF:
+				loaded = self.b.new_temp()
+				self.b.emit(M.LoadRef(dest=loaded, ptr=base, inner_ty=base_def.param_types[0]))
+				base = loaded
+			index = self.lower_expr(expr.index)
+			elem_ptr = self.b.new_temp()
+			self.b.emit(M.AddrOfArrayElem(dest=elem_ptr, array=base, index=index, inner_ty=ty))
+			view = self.b.new_temp()
+			self.b.emit(M.LoadRef(dest=view, ptr=elem_ptr, inner_ty=ty))
+			self._local_types[view] = ty
+			return self._mark_ref_alias_if_non_bitcopy(view, ty)
+		value = self.lower_expr(expr)
+		# A place, a dereference and a field (which keeps its own owner) yield a view of an array that something else owns.
+		if not isinstance(expr, (H.HVar, H.HPlaceExpr, H.HField, H.HUnary)):
+			self._materialize_owned_temp(name_prefix="__array_src_", ty=ty, value=value)
+		return value
+
 	def _visit_expr_HIndex(self, expr: H.HIndex) -> M.ValueId:
 		# Slice 7b (2026-05-05): user-source `e.attrs[k]` / `e.captures[k]`
 		# is rejected at the checker boundary with `E_EXC_ATTRS_REMOVED`
@@ -4433,7 +4482,7 @@ class HIRToMIR:
 		# that emitted `M.ErrorAttrsGetDV` / `M.ErrorCapturesGetDV` are
 		# retired here.  The corresponding MIR ops + runtime exports are
 		# slated for deletion later in this slice.
-		subject = self.lower_expr(expr.subject)
+		subject = self._lower_projected_array(expr.subject)
 		index = self.lower_expr(expr.index)
 		elem_ty = self._infer_array_elem_type(expr.subject)
 		oob = self._emit_index_out_of_range(subject, index)
@@ -7325,7 +7374,7 @@ class HIRToMIR:
 		else:
 			place_expr = place_expr_from_lvalue_expr(expr.receiver)
 			if place_expr is None:
-				raise NotImplementedError("Array method requires an lvalue receiver in v1")
+				raise AssertionError(f"Array.{name}() on a receiver that is neither a place nor a borrow reached MIR lowering (checker bug)")
 			recv_ptr, _inner = self._lower_addr_of_place(
 				place_expr,
 				is_mut=recv_is_mut,
@@ -12798,41 +12847,21 @@ class HIRToMIR:
 					cur_ty = field_ty
 				_proj_list = list(expr.projections[_consumed:])
 				_cap_seeded = True
+		# A constant has no storage of its own: borrow a slot that holds its value.
 		if isinstance(expr.base, H.HVar) and expr.base.binding_id is None:
 			const_mod = getattr(expr.base, "module_id", None) or self._current_module_name()
 			const_val = self._type_table.lookup_const(f"{const_mod}::{expr.base.name}")
 			if const_val is not None:
 				if is_mut:
 					raise AssertionError("mutable address-of module const reached MIR lowering (checker bug)")
-				if expr.projections:
-					raise AssertionError("address-of projected module const reached MIR lowering (checker bug)")
-				const_ty, _ = const_val
-				init_value = self.lower_expr(expr.base, expected_type=const_ty)
-				# Use the canonical owned-temp helper -- const can be
-				# owning (e.g. String const).
-				local = self._materialize_owned_temp(
-					name_prefix=f"__const_{expr.base.name}_",
-					ty=const_ty,
-					value=init_value,
-				)
-				addr = self.b.new_temp()
-				self.b.emit(M.AddrOfLocal(dest=addr, local=local, is_mut=False))
-				return addr, const_ty
-		# Block-scope local const: materialize into a temporary and return its address.
-		if isinstance(expr.base, H.HVar) and expr.base.binding_id is not None:
+				cur_ty = const_val[0]
+				addr = self._borrow_const(f"__const_{expr.base.name}_", cur_ty, self.lower_expr(expr.base, expected_type=cur_ty))
+				_cap_seeded = True
+		elif isinstance(expr.base, H.HVar) and int(expr.base.binding_id) in self._local_consts:
 			bid = int(expr.base.binding_id)
-			if bid in self._local_consts:
-				const_ty, _ = self._local_consts[bid]
-				init_value = self._emit_local_const(bid)
-				# Same shape as the module-const branch above.
-				local = self._materialize_owned_temp(
-					name_prefix=f"__lconst_{expr.base.name}_",
-					ty=const_ty,
-					value=init_value,
-				)
-				addr = self.b.new_temp()
-				self.b.emit(M.AddrOfLocal(dest=addr, local=local, is_mut=False))
-				return addr, const_ty
+			cur_ty = self._local_consts[bid][0]
+			addr = self._borrow_const(f"__lconst_{expr.base.name}_", cur_ty, self._emit_local_const(bid))
+			_cap_seeded = True
 		# Named-function value as a place base: the checker's fnptr rewrite
 		# replaced the name (`&seven`) with its HFnPtrConst INSIDE the place
 		# base, so no local storage exists to address (pre-fix this crashed
@@ -12851,7 +12880,7 @@ class HIRToMIR:
 			)
 			return addr, fn_ty
 		# Canonical place expression (stage1→stage2 boundary).  Skipped when the
-		# capture block above already seeded addr/cur_ty from the env.
+		# capture block or the constant block above already seeded addr/cur_ty.
 		if not _cap_seeded:
 			if self._typed_mode == "strict" and isinstance(expr.base, H.HVar) and expr.base.binding_id is None and expr.base.module_id is None:
 				raise AssertionError("typed_mode strict: missing binding_id for place base (checker bug)")

@@ -424,6 +424,18 @@ ARRAY_MUTATING_METHODS: frozenset[str] = frozenset({
 	"range_mut",
 })
 
+# Built-in Array methods that only read the receiver (`self: &Array<T>`).  A receiver that is not a place is borrowed as a
+# temporary (spec §3.6).
+ARRAY_READING_METHODS: frozenset[str] = frozenset({
+	"len",
+	"cap",
+	"capacity",
+	"gen",
+	"get",
+	"range",
+	"dup",
+})
+
 
 def array_method_arity_issues(method_name: str, arg_count: int, *, span: Span | None = None) -> list[CallContractIssue]:
 	expected = ARRAY_METHOD_ARITY_TABLE.get(method_name)
@@ -469,6 +481,7 @@ __all__ = [
 	"ctor_call_issues",
 	"ARRAY_METHOD_ARITY_TABLE",
 	"ARRAY_MUTATING_METHODS",
+	"ARRAY_READING_METHODS",
 	"array_method_arity_issues",
 	"call_kwargs_issues",
 ]
