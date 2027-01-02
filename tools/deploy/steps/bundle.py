@@ -366,6 +366,7 @@ runs reuse the cache.  Override the cache location with `SCIE_BASE`.
   gates.  The tool itself ships under `lib/tools/` (CI machinery, host-`python3`,
   not on PATH): `python3 lib/tools/drift_test_run.py …`. Set `FLOCKER` to the
   pinned [host executable](https://github.com/drift-foundation/flocker) first.
+- `doc/BUGS.md` — known bugs of this release, with work-arounds.
 - `doc/history.md` — development history for this toolchain.
 - `doc/stdlib/index.md` — generated stdlib API reference.
 - `doc/stdlib/authoring.md` — how to write `///` doc comments that
