@@ -10,7 +10,7 @@ from pathlib import Path
 from dataclasses import replace
 import hashlib
 import os
-from typing import Callable, Dict, Iterable, Tuple, Optional, List, TYPE_CHECKING
+from typing import Callable, Dict, Iterable, Tuple, Optional, List, Mapping, TYPE_CHECKING
 
 from lark.exceptions import UnexpectedInput
 
@@ -452,13 +452,30 @@ def _build_interface_method_schemas(
 	return methods
 
 
-def _declare_interfaces(interfaces: list[tuple[str, parser_ast.InterfaceDef]], *, type_table: TypeTable, diagnostics: list[Diagnostic]) -> None:
+def _interface_behind_alias(module_id: str, name: str, *, type_table: TypeTable, type_aliases: Mapping[tuple[str | None, str], tuple[list[str], object, object | None]]) -> TypeId | None:
+	"""The interface that the type alias `name` of `module_id` stands for, through other aliases; None when it stands for something else."""
+	seen: set[tuple[str, str]] = set()
+	while (module_id, name) in type_aliases and (module_id, name) not in seen:
+		seen.add((module_id, name))
+		type_params, target, _loc = type_aliases[(module_id, name)]
+		if target is None or (target.module_id is None and target.name in type_params):
+			return None
+		module_id, name = target.module_id or module_id, target.name
+	return type_table.get_nominal(kind=TypeKind.INTERFACE, module_id=module_id, name=name)
+
+
+def _declare_interfaces(interfaces: list[tuple[str, parser_ast.InterfaceDef]], *, type_table: TypeTable, type_aliases: Mapping[tuple[str | None, str], tuple[list[str], object, object | None]], diagnostics: list[Diagnostic]) -> None:
 	"""
 	Declare interfaces, given with their modules, and define their schemas.
 
 	A parent can stand after its child, in the same module or in one that comes
 	later: parents are looked up when all interfaces are declared, and the
 	inheritance is checked when all have their schemas.
+
+	`type_aliases` has the aliases a parent could name, in the form of
+	`TypeTable.type_aliases`, which does not have those of the sources yet when
+	the interfaces of a workspace are declared. A parent is the name of an
+	interface, never an alias of one.
 	"""
 	def _error(message: str, node: object) -> None:
 		diagnostics.append(_p_diag(message=message, severity="error", span=Span.from_loc(getattr(node, "loc", None))))
@@ -476,14 +493,28 @@ def _declare_interfaces(interfaces: list[tuple[str, parser_ast.InterfaceDef]], *
 	for module_id, i, interface_id in declared:
 		parent_exprs = [_interface_type_expr(p, module_id=module_id, type_params=list(i.type_params)) for p in i.parents]
 		parent_base_ids: list[TypeId] = []
-		for pexpr in parent_exprs:
+		for parent, pexpr in zip(i.parents, parent_exprs):
 			if pexpr.param_index is not None:
 				_error(f"interface '{i.name}' parent cannot be a type parameter", i)
 				continue
+			parent_key = (pexpr.module_id or module_id, pexpr.name)
+			if parent_key in type_aliases and type_table.get_nominal(kind=TypeKind.INTERFACE, module_id=parent_key[0], name=parent_key[1]) is None:
+				behind = _interface_behind_alias(*parent_key, type_table=type_table, type_aliases=type_aliases)
+				if behind is None:
+					_error(f"'{pexpr.name}' is a type alias; the parent of an interface must be the name of an interface", parent)
+				else:
+					named = type_table.interface_bases[behind]
+					_error(f"'{pexpr.name}' is a type alias; name the interface '{named.module_id}::{named.name}' as the parent", parent)
+				continue
 			try:
-				parent_base_ids.append(type_table.require_nominal(kind=TypeKind.INTERFACE, module_id=pexpr.module_id or module_id, name=pexpr.name))
+				parent_id = type_table.require_nominal(kind=TypeKind.INTERFACE, module_id=pexpr.module_id or module_id, name=pexpr.name)
 			except ValueError as err:
 				_error(str(err), i)
+				continue
+			parent_base_ids.append(parent_id)
+			parent_schema = type_table.interface_bases[parent_id]
+			if len(pexpr.args) != len(parent_schema.type_params):
+				_error(f"parent '{parent_schema.module_id}::{parent_schema.name}' of interface '{module_id}::{i.name}' expects {len(parent_schema.type_params)} type argument(s), got {len(pexpr.args)}", parent)
 		methods = _build_interface_method_schemas(i, module_id=module_id, type_table=type_table, diagnostics=diagnostics)
 		try:
 			type_table.define_interface_schema_methods(interface_id, methods, parents=parent_exprs, parent_base_ids=parent_base_ids, check_inheritance=False)
@@ -4766,7 +4797,8 @@ def parse_drift_workspace_to_hir(
 				diagnostics.append(_p_diag(message=str(err), severity="error", span=Span.from_loc(getattr(_v, "loc", None))))
 
 	# After the loop: an interface can extend one of any module.
-	_declare_interfaces(_pre_interfaces, type_table=shared_type_table, diagnostics=diagnostics)
+	source_aliases = {(mid, a.name): (list(a.type_params), a.target, a.loc) for mid, prog in merged_programs.items() for a in prog.type_aliases}
+	_declare_interfaces(_pre_interfaces, type_table=shared_type_table, type_aliases={**shared_type_table.type_aliases, **source_aliases}, diagnostics=diagnostics)
 	if any(d.severity == "error" for d in diagnostics):
 		table = TypeTable()
 		table.set_source_manager(source_manager)
@@ -6279,7 +6311,7 @@ def _lower_parsed_program_to_hir(
 			diagnostics.append(_p_diag(message=str(err), severity="error", span=Span.from_loc(getattr(s, "loc", None))))
 	# Declare interfaces next so type resolution can bind nominal references.
 	accepted_interfaces = [i for i in interface_defs if not _reject_reserved_nominal_type(i.name, loc=i.loc, diagnostics=diagnostics)]
-	_declare_interfaces([(module_id, i) for i in accepted_interfaces], type_table=type_table, diagnostics=diagnostics)
+	_declare_interfaces([(module_id, i) for i in accepted_interfaces], type_table=type_table, type_aliases=type_table.type_aliases, diagnostics=diagnostics)
 	# Declare all variant names/schemas next so type resolution can instantiate
 	# variants (e.g., Optional<Int>) while resolving later annotations/fields.
 	for v in variant_defs:

@@ -1,0 +1,11 @@
+// Expected: each wrong count is rejected where it is written.  Observed: compiles, exits 42.
+module main;
+pub struct B<T> { pub t: T }
+pub struct P { pub t: Int }
+pub interface I<T> { fn i(self: &Self, x: T) nothrow -> T }
+pub struct S1 { pub b: B }
+pub struct S2 { pub p: P<Int> }
+pub interface M { fn m(self: &Self, x: B) nothrow -> Int }
+pub interface J : I<B> { }
+pub interface K : I<Array<Int, Int>> { }
+pub fn main() nothrow -> Int { return 42; }

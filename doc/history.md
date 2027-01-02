@@ -3009,3 +3009,40 @@ conversion must be rebuilt.  The first item under "Not covered" in the section a
 Tests: `lang/tests/driver/test_interface_diamond_upcast.py` (each conversion compiled and run, also in
 a nested diamond, with parents from another module, with generic, mutating and throwing methods, and
 with a destructor; also the layout itself).
+
+### The parent of an interface is the name of an interface, with all its type arguments
+
+The rule, for section 6.1 of the specification: "An interface may extend other interfaces:
+`interface J : I, K<Int>`. Each parent is the name of an interface, not of a type alias, with all
+its type arguments."
+
+**LANGUAGE_BUG (invalid code accepted).**  The type arguments of a parent were not counted, so
+`J : I` for an `I<T>`, and `J : I<Int>` for an `I` without type parameters, were accepted, and
+only some uses of `J` failed later.  A wrong count is now an error at the parent, in the same or
+another module:
+
+```
+parent 'main::I' of interface 'main::J' expects 1 type argument(s), got 0
+```
+
+**Diagnostics.**  A type alias as a parent (`type A = I; interface J : A`) was already rejected, as
+"unknown nominal type main:A (INTERFACE)" at `J`.  The error is now at the parent and names the
+interface behind the alias, also for an alias of another module or package, a generic alias and an
+alias of an alias:
+
+```
+'A' is a type alias; name the interface 'main::I' as the parent
+```
+
+`implement` and `require` want the real name too.  An alias can still be the type of a value
+(`val a: A = w;`) and a type argument of a parent (`J : K<N>`).
+
+**Migration.**  Write the type arguments the parent needs (`J : I<Int>`, `J<T> : I<T>`), or
+remove the extra ones.  This changes neither the package format nor the ABI.
+
+**Not covered.**  The type arguments of a type argument (`J : I<Box>` for a `Box<T>`) are not
+counted, as in struct fields and method signatures.
+
+Tests: `lang/tests/driver/test_interface_parent_type_argument_count.py` and
+`lang/tests/driver/test_interface_parent_type_alias.py` (the rejected parents; the right ones
+compiled and run).
