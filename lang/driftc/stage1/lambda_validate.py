@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from lang.driftc.stage1.capture_discovery import capture_holds_reference, discover_captures, match_consumes_capture, resolve_projected_capture_type, roots_captured_whole
+from lang.driftc.stage1.capture_discovery import EnclosingCaptures, capture_holds_reference, discover_captures, enclosing_captures, match_consumes_capture, resolve_projected_capture_type, roots_captured_whole
 from lang.driftc.stage1 import hir_nodes as H
 from lang.driftc.stage1.node_ids import default_should_descend, iter_hir_walk
 
@@ -76,6 +76,8 @@ def validate_lambdas_non_retaining(
 	binding_types=None,
 	type_table=None,
 	semantic_world=None,
+	copy_type_params: frozenset = frozenset(),
+	enclosing: EnclosingCaptures | None = None,
 ) -> LambdaValidationResult:
 	"""
 	Walk the HIR to discover and validate lambda captures (item 1 only).
@@ -117,6 +119,11 @@ def validate_lambdas_non_retaining(
 	structs (a Copy struct of entirely-bitcopy fields is itself bitcopy)
 	and never true for variants — this accepts a bitcopy Copy STRUCT field
 	too, not only scalars.
+
+	`enclosing` is given when `node` is the body of a lambda: what that lambda
+	captured and keeps, and the block constants declared outside it
+	(`capture_discovery.EnclosingCaptures`). `copy_type_params`
+	are the type parameters that the function requires to be Copy.
 	"""
 	diags: list = []
 	is_copy_projected_field = None
@@ -359,20 +366,26 @@ def validate_lambdas_non_retaining(
 				Diagnostic(severity="error", code=code, message=message, phase="typecheck", span=span)
 			)
 
-	def _walk(n: object) -> None:
+	# When `node` is the body of a lambda, also the constants declared outside it: a lambda at any depth can capture one.
+	const_ids = frozenset(int(n.binding_id) for n in iter_hir_walk(node) if isinstance(n, H.HLocalConst) and n.binding_id is not None) | (enclosing.const_ids if enclosing is not None else frozenset())
+
+	def _walk(n: object, around: EnclosingCaptures | None) -> None:
 		"""Discover the captures of every lambda below a node, whatever holds it (an f-string hole, a keyword argument)."""
 		if isinstance(n, H.HLambda):
-			res = discover_captures(n, is_copy_projected_field=is_copy_projected_field, match_consumes=match_consumes, captured_whole=captured_whole)
+			res = discover_captures(n, is_copy_projected_field=is_copy_projected_field, match_consumes=match_consumes, captured_whole=captured_whole, enclosing=around)
 			diags.extend(res.diagnostics)
-			_walk(n.body_expr)
-			_walk(n.body_block)
+			inside = enclosing_captures(n, binding_types, type_table, copy_type_params=copy_type_params, const_ids=const_ids) if binding_types is not None and type_table is not None else None
+			_walk(n.body_expr, inside)
+			_walk(n.body_block, inside)
 			return
 		for field_name in getattr(n, "__dataclass_fields__", {}) or {}:
 			val = getattr(n, field_name, None)
 			for child in val if isinstance(val, list) else [val]:
 				if isinstance(child, (H.HNode, H.HKwArg, H.HTryExprArm)):
-					_walk(child)
+					_walk(child, around)
 
-	_walk(node)
+	if enclosing is None and binding_types is not None and type_table is not None:
+		enclosing = enclosing_captures(None, binding_types, type_table, copy_type_params=copy_type_params)
+	_walk(node, enclosing)
 	_check_boxed_capture_escapes(node)
 	return LambdaValidationResult(diagnostics=diags)

@@ -39,6 +39,12 @@ class _CaptureUsage:
 	mutated: bool = False
 	# The whole root is the scrutinee of a by-value `match`, which consumes a value that is not Copy.
 	matched: bool = False
+	# A callback inside reads the value, but does not take it, because a lambda around it keeps it (`EnclosingCaptures`).  A lambda
+	# for which that is not so takes it by value, also when it borrows it `&` elsewhere.
+	taken: bool = False
+	# A lambda inside writes the value.  With `taken` that is a write here: the callback that holds both lambdas borrows the value
+	# `&mut`, as it does for a write of its own.
+	written_inside: bool = False
 	# The position that the capture gets.  A plain read of a variable gives none: errors about the lambda as a whole, such as an
 	# escaping reference, are then reported at the lambda.
 	span: Span = Span()
@@ -54,6 +60,8 @@ class _CaptureUsage:
 		self.write = self.write or other.write
 		self.mutated = self.mutated or other.mutated
 		self.matched = self.matched or other.matched
+		self.taken = self.taken or other.taken
+		self.written_inside = self.written_inside or other.written_inside
 		if self.span == Span():
 			self.span = other.span
 		if self.first_use == Span():
@@ -135,6 +143,45 @@ def roots_captured_whole(binding_types, type_table) -> "Callable[[H.BindingId], 
 	return whole
 
 
+@dataclass(frozen=True)
+class EnclosingCaptures:
+	"""What the lambdas around a lambda have captured and keep, for the implicit captures of the lambda inside.
+
+	A callback can be called again, so what it captured stays in its environment: a lambda in its body that only reads such a
+	value borrows or copies it.  The same holds for what a lambda around it holds by reference."""
+	kept_roots: frozenset[int]
+	# Whether the value of a root is Copy; None if its type cannot tell.
+	is_copy: "Callable[[C.HCaptureKey], bool | None]"
+	# The block constants declared around the lambda inside.  None is a kept root, at any depth.
+	const_ids: frozenset[int] = frozenset()
+
+
+def enclosing_captures(around: H.HLambda | None, binding_types, type_table, *, captures: "list[C.HCapture] | None" = None, copy_type_params: frozenset = frozenset(), const_ids: frozenset = frozenset()) -> EnclosingCaptures:
+	"""The `enclosing` argument of `discover_captures` for the lambdas directly in the body of `around` (None: a named function).
+
+	`captures` replaces `around.captures` where the binding ids of the body differ.  A captured block constant (`const_ids`) is no
+	value that could be taken: each use makes its own."""
+	def is_copy(key: C.HCaptureKey) -> bool | None:
+		ty = binding_types.get(int(key.root_local))
+		if ty is None:
+			return None
+		status = type_table.copy_status(ty)
+		return True if status is None and ty in copy_type_params else status
+
+	kept: set[int] = set()
+	if around is not None:
+		boxed = bool(getattr(around, "capture_as_move", False))
+		for cap in (around.captures if captures is None else captures) or []:
+			# An immediately invoked lambda runs once, so it may give away what it took.
+			owned = boxed and cap.kind in (C.HCaptureKind.MOVE, C.HCaptureKind.SHARE)
+			# Each call has a copy of its own, but the body may use it after it made the lambda inside.
+			copied = cap.kind is C.HCaptureKind.COPY and is_copy(cap.key) is True
+			borrowed = around.explicit_captures is None and cap.kind in (C.HCaptureKind.REF, C.HCaptureKind.REF_MUT)
+			if not cap.key.proj and (owned or copied or borrowed):
+				kept.add(int(cap.key.root_local))
+	return EnclosingCaptures(kept_roots=frozenset(kept) - const_ids, is_copy=is_copy, const_ids=const_ids)
+
+
 @dataclass
 class _LambdaUses:
 	"""What the body of one lambda uses from the bindings around it, before a capture mode is chosen."""
@@ -152,20 +199,28 @@ def _implicit_capture_kind(
 	capture_as_move: bool,
 	match_consumes: "Callable[[C.HCaptureKey], bool] | None",
 	captured_whole: "Callable[[H.BindingId], bool] | None",
+	kept_copy: "Callable[[C.HCaptureKey], bool | None] | None" = None,
 ) -> C.HCaptureKind | None:
 	"""The capture mode of a lambda without a `captures(...)` list for one used place (spec §22.2.1).
 
 	A boxed lambda (`capture_as_move`) takes what it reads by value.  Not a caught error: a read borrows it, as the spec says
-	of every read, so that it does not leave the arm, which owns it and may `rethrow` it, without a `move`."""
+	of every read, so that it does not leave the arm, which owns it and may `rethrow` it, without a `move`.  Nor a value that a
+	lambda around this one keeps (`kept_copy` is given, and says whether the value is Copy): taking it would leave nothing for
+	the next call of that lambda.  A Copy value is copied and any other is borrowed."""
 	if captured_whole is not None and captured_whole(key.root_local):
 		capture_as_move = False
-	if use.move or (use.matched and match_consumes is not None and match_consumes(key)):
+	written = use.borrow_mut or use.write or (use.taken and use.written_inside)
+	if use.move or (use.taken and kept_copy is None and not written) or (use.matched and match_consumes is not None and match_consumes(key)):
 		return C.HCaptureKind.MOVE
-	if use.borrow_mut or use.write:
+	if written:
 		return C.HCaptureKind.REF_MUT
 	if use.borrow_shared:
 		return C.HCaptureKind.REF_MUT if use.mutated else C.HCaptureKind.REF
 	if use.read or use.mutated:
+		if capture_as_move and kept_copy is not None and not key.proj:
+			is_copy = kept_copy(key)
+			if is_copy is not None:
+				return C.HCaptureKind.REF_MUT if use.mutated else C.HCaptureKind.COPY if is_copy else C.HCaptureKind.REF
 		return C.HCaptureKind.MOVE if capture_as_move else C.HCaptureKind.REF_MUT if use.mutated else C.HCaptureKind.REF
 	return None
 
@@ -175,8 +230,12 @@ def _collect_uses(
 	*,
 	match_consumes: "Callable[[C.HCaptureKey], bool] | None",
 	captured_whole: "Callable[[H.BindingId], bool] | None",
+	enclosing: EnclosingCaptures | None = None,
+	kept_around: "Callable[[H.BindingId], bool]",
 ) -> _LambdaUses:
-	"""Walk a lambda body, and the lambdas nested in it, for the places it uses from outside.  Changes no node."""
+	"""Walk a lambda body, and the lambdas nested in it, for the places it uses from outside.  Changes no node.
+
+	`kept_around` says which of these a lambda around this one keeps (`EnclosingCaptures`)."""
 	usage: dict[C.HCaptureKey, _CaptureUsage] = {}
 	diags: list[Diagnostic] = []
 	used_root_spans: dict[int, Span] = {}
@@ -217,6 +276,8 @@ def _collect_uses(
 		write: bool = False,
 		mutated: bool = False,
 		matched: bool = False,
+		taken: bool = False,
+		written_inside: bool = False,
 	) -> None:
 		if root is None or root in lambda_local_ids:
 			return
@@ -227,7 +288,7 @@ def _collect_uses(
 		if root_name is not None and root_name != "":
 			used_root_names.setdefault(int(root), set()).add(root_name)
 		key = C.HCaptureKey(root_local=root, proj=tuple(C.HCaptureProj(field=f) for f in fields))
-		usage.setdefault(key, _CaptureUsage()).add(_CaptureUsage(read=read, borrow_shared=borrow_shared, borrow_mut=borrow_mut, move=move, write=write, mutated=mutated, matched=matched, span=span, first_use=first_use))
+		usage.setdefault(key, _CaptureUsage()).add(_CaptureUsage(read=read, borrow_shared=borrow_shared, borrow_mut=borrow_mut, move=move, write=write, mutated=mutated, matched=matched, taken=taken, written_inside=written_inside, span=span, first_use=first_use))
 
 	def _flatten_field_chain(expr: H.HExpr) -> tuple[H.BindingId | None, list[str], str | None] | None:
 		# HPlaceExpr (canonical place)
@@ -315,6 +376,13 @@ def _collect_uses(
 				if isinstance(proj, H.HPlaceIndex):
 					_walk_expr(proj.index)
 
+	def _kept(root: H.BindingId) -> bool:
+		"""Whether `lambda_expr` or a lambda around it keeps `root`: a callback keeps all that it captures, and that is all it
+		uses but its own locals.  This holds without types as well, so every discovery gives an outer callback the same captures."""
+		if root in lambda_local_ids:
+			return False
+		return bool(getattr(lambda_expr, "capture_as_move", False)) or kept_around(root)
+
 	def _walk_nested_lambda(lam: H.HLambda) -> None:
 		"""Making a nested lambda uses what that lambda captures: a borrow is a read or a mutation here, a move is a move.
 
@@ -324,15 +392,17 @@ def _collect_uses(
 			for cap in lam.explicit_captures:
 				_add_usage(cap.binding_id, [], cap.span, root_name=cap.name, span=cap.span, read=cap.kind not in ("move", "ref_mut"), mutated=cap.kind == "ref_mut", move=cap.kind == "move")
 			return
-		nested = _collect_uses(lam, match_consumes=match_consumes, captured_whole=captured_whole)
+		nested = _collect_uses(lam, match_consumes=match_consumes, captured_whole=captured_whole, enclosing=enclosing, kept_around=_kept)
 		for key, use in _merge_overlapping_uses(nested.usage).items():
-			kind = _implicit_capture_kind(key, use, capture_as_move=bool(getattr(lam, "capture_as_move", False)), match_consumes=match_consumes, captured_whole=captured_whole)
+			kind = wanted = _implicit_capture_kind(key, use, capture_as_move=bool(getattr(lam, "capture_as_move", False)), match_consumes=match_consumes, captured_whole=captured_whole)
 			if kind is None:
 				continue
+			if _kept(key.root_local):
+				kind = _implicit_capture_kind(key, use, capture_as_move=bool(getattr(lam, "capture_as_move", False)), match_consumes=match_consumes, captured_whole=captured_whole, kept_copy=enclosing.is_copy if enclosing is not None else lambda _key: False)
 			moves = kind is C.HCaptureKind.MOVE and not key.proj
 			mutates = kind is C.HCaptureKind.REF_MUT
 			for root_name in sorted(nested.root_names.get(int(key.root_local), ())) or [None]:
-				_add_usage(key.root_local, [p.field for p in key.proj], use.first_use, root_name=root_name, span=use.span, read=not moves and not mutates, move=moves, mutated=mutates, matched=use.matched)
+				_add_usage(key.root_local, [p.field for p in key.proj], use.first_use, root_name=root_name, span=use.span, read=not moves and not mutates, move=moves, mutated=mutates, matched=use.matched, taken=(use.taken or wanted is C.HCaptureKind.MOVE) and not moves and not key.proj, written_inside=mutates and (use.write or use.borrow_mut or use.written_inside))
 
 	def _walk_expr(e: H.HExpr) -> None:
 		if isinstance(e, H.HLambda):
@@ -462,6 +532,7 @@ def discover_captures(
 	is_copy_projected_field: "Callable[[C.HCaptureKey], bool] | None" = None,
 	match_consumes: "Callable[[C.HCaptureKey], bool] | None" = None,
 	captured_whole: "Callable[[H.BindingId], bool] | None" = None,
+	enclosing: EnclosingCaptures | None = None,
 ) -> CaptureDiscoveryResult:
 	"""
 	Discover captures for a lambda (v0: locals/params + field projections only).
@@ -472,6 +543,9 @@ def discover_captures(
 
 	`captured_whole`, when given, says whether a use of a part of a root (`e.n`) captures the root.  Every caller that has
 	types passes `roots_captured_whole(..)`.
+
+	`enclosing`, when given, says which outer bindings the lambdas around this one keep; an implicit capture does not take those
+	(`_implicit_capture_kind`).  The final captures of a nested lambda come from `validate_lambdas_non_retaining`, which passes it.
 
 	`is_copy_projected_field`, when given, is consulted only for a MOVE-kind
 	capture of a PROJECTED place (see below): this stage runs before type
@@ -497,7 +571,8 @@ def discover_captures(
 	- A place and its parts are one capture, of the widest place that is used (`_merge_overlapping_uses`).
 	- Captures are deduped and sorted deterministically.
 	"""
-	uses = _collect_uses(lambda_expr, match_consumes=match_consumes, captured_whole=captured_whole)
+	kept_roots = enclosing.kept_roots if enclosing is not None else frozenset()
+	uses = _collect_uses(lambda_expr, match_consumes=match_consumes, captured_whole=captured_whole, enclosing=enclosing, kept_around=lambda root: int(root) in kept_roots)
 	usage = uses.usage
 	diags = uses.diagnostics
 
@@ -631,7 +706,8 @@ def discover_captures(
 	capture_as_move = bool(getattr(lambda_expr, "capture_as_move", False))
 	for key, use in _merge_overlapping_uses(usage).items():
 		# Whether a borrow in the body is over when the place is changed or moved is for the borrow check of the body.
-		kind = _implicit_capture_kind(key, use, capture_as_move=capture_as_move, match_consumes=match_consumes, captured_whole=captured_whole)
+		kept = int(key.root_local) in kept_roots
+		kind = _implicit_capture_kind(key, use, capture_as_move=capture_as_move, match_consumes=match_consumes, captured_whole=captured_whole, kept_copy=enclosing.is_copy if kept else None)
 		if kind is None:
 			continue
 		# A MOVE-kind capture of a PROJECTED place (a struct field, not a

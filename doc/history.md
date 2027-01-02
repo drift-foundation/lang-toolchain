@@ -3342,3 +3342,46 @@ read the stack: `doc/liveness.md`, "A slow or hung `driftc`".
 
 Tests: `tools/deploy/test_driftc_stack_dump.py` (the front end as a Python module and the deployed
 `bin/driftc`, signalled from its first step until it has exited).
+
+### A nested callback leaves the outer callback its captures
+
+**LANGUAGE_BUG (silent wrong value).**  This returned 70:
+
+```drift
+val N: Int = 7;
+val f = core.callback0(| | nothrow => {
+	val g = core.callback0(| | nothrow => N);
+	return g.call();
+});
+return f.call() * 10 + f.call();
+```
+
+A callback without a `captures(...)` list takes what it reads by value.  Inside another callback
+it took the value out of the environment of that one, so the second call of `f` read 0, an empty
+`String`, an array without elements or a null reference.  Now a nested callback that only reads
+what the callback around it captured copies a Copy value and borrows any other (spec §22.2.1:
+only a move or a consuming use moves); one that changes it in place (`a.push(9)`) borrows it
+`&mut`.  The same holds through an immediately invoked lambda in between, at any depth, and in
+packages.  The result above is 77.
+
+Also accepted now: using or writing such a Copy value in the outer callback after the nested one
+is made, and making the nested one in a loop ("use after move" before).
+
+**Migration.**  A nested callback that reads a value that is not Copy and leaves the outer
+callback (returned, stored, or given to `conc.spawn`) is an error now
+(`E_CALLBACK_BORROWED_CAPTURE`).  It worked for the first call of the outer callback only.  If
+there is only one call, write `captures(move a)` on the nested callback.  The outer callback
+captures as before, except when it also writes the value (`n = n + 1`), itself or in a lambda inside
+it.  Then it borrows the value `&mut`, as a write does without the nested callback: the write
+reaches the variable outside, and the outer callback cannot be returned.  Rebuild packages: no format or runtime boundary
+changed.
+
+**Not covered.**  A callback that moves a capture out explicitly (`move a`, or `captures(move a)`
+on a nested callback), or by a by-value `match` of a value that is not Copy, still compiles, and
+its second call finds the value gone.  An assignment to a value that a callback captured with
+`captures(move n)` is still lost: `n = 7; return n` returns the old value.
+
+This closes the item on nested callbacks under "Not covered" of the section above.
+
+Tests: `lang/tests/driver/test_nested_callback_keeps_outer_capture.py` (compiled and run, also with
+a package).

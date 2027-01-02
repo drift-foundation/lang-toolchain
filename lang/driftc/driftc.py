@@ -132,7 +132,7 @@ from lang.driftc import stage1 as H
 from lang.driftc.stage1 import assign_callsite_ids, assign_node_ids
 from lang.driftc.stage1 import normalize_hir
 from lang.driftc.stage1 import closures as C
-from lang.driftc.stage1.capture_discovery import discover_captures, match_consumes_capture, roots_captured_whole
+from lang.driftc.stage1.capture_discovery import discover_captures, enclosing_captures, match_consumes_capture, roots_captured_whole
 from lang.driftc.stage1.closures import sort_captures
 from lang.driftc.stage1.call_info import CallInfo, CallSig, CallTarget, CallTargetKind, IntrinsicKind
 from lang.driftc.call_contract import intrinsic_call_issues
@@ -3415,14 +3415,17 @@ def _borrow_check_lambda_definitions(typed_fns, lambda_specs, signatures_by_id, 
 			for cap in captures:
 				kinds[cap.key.root_local] = PlaceKind.CAPTURE
 			view = replace(origin, body=body, binding_place_kind=kinds, call_info_by_callsite_id=call_info)
-			bc = BorrowChecker.from_typed_fn(view, type_table=table, signatures_by_id=signatures_by_id, semantic_world=semantic_world, lambda_captures=captures, outer_const_ids=const_ids)
+			bc = BorrowChecker.from_typed_fn(view, type_table=table, signatures_by_id=signatures_by_id, semantic_world=semantic_world, lambda_captures=captures, lambda_expr=lam, outer_const_ids=const_ids)
 			for diag in bc.check_block(body):
 				diags.append(diag if diag.span.line is not None else replace(diag, span=lam.loc))
 
 	for origin in typed_fns.values():
 		check_tree(origin, origin.body, origin.call_info_by_callsite_id)
 	for spec in lambda_specs:
-		check_tree(typed_fns[spec.origin_fn_id], spec.lambda_expr, spec.call_info_by_callsite_id)
+		origin = typed_fns[spec.origin_fn_id]
+		# Settles the captures of the lambdas inside, as was done for the bodies of `typed_fns`.  Lowering reports their errors.
+		validate_lambdas_non_retaining(spec.lambda_expr, binding_types=origin.binding_types, type_table=table, copy_type_params=origin.copy_type_params)
+		check_tree(origin, spec.lambda_expr, spec.call_info_by_callsite_id)
 	return diags
 
 
@@ -6790,8 +6793,8 @@ def compile_stubbed_funcs(
 		hidden = _lambda_local_names(nested)
 		return {name: bid for name, bid in name_map.items() if name not in hidden}
 	_lambda_borrow_diags_seen: set[tuple] = set()
-	def _borrow_check_lambda_body(typed_fn, captures, captured_const_ids=()) -> bool:
-		"""Borrow-check a lambda body that was type-checked as a function of its own; False when it has errors.
+	def _borrow_check_lambda_body(typed_fn, lam, captured_const_ids=()) -> bool:
+		"""Borrow-check the body of `lam` (None: a lambda without captures), type-checked as a function of its own; False when it has errors.
 
 		The CLI already checked the definition. Check the concrete body again after specialization,
 		normalization and capture remapping, including for callers that enter directly at lowering."""
@@ -6801,7 +6804,8 @@ def compile_stubbed_funcs(
 			signatures_by_id=(_nonretaining_sigs if _nonretaining_sigs is not None else signatures_by_id),
 			enable_auto_borrow=True,
 			semantic_world=semantic_world,
-			lambda_captures=captures,
+			lambda_captures=_lambda_body_captures(lam) if lam is not None else (),
+			lambda_expr=lam,
 			outer_const_ids=captured_const_ids,
 		)
 		found = bc.check_block(typed_fn.body)
@@ -7603,6 +7607,7 @@ def compile_stubbed_funcs(
 			# nested shapes too — exactly where a nested closure can capture
 			# the ENCLOSING lambda's `&T` param and escape with the raw
 			# pointer.
+			captured_consts = {capture_id_map.get(bid, bid): const for bid, const in spec.captured_consts.items()}
 			if any(isinstance(node, H.HLambda) for node in iter_hir_walk(lambda_body)):
 				_nested_lam_res = validate_lambdas_non_retaining(
 					lambda_body,
@@ -7618,12 +7623,12 @@ def compile_stubbed_funcs(
 					binding_types=getattr(hidden_typed_fn, "binding_types", None),
 					type_table=shared_type_table,
 					semantic_world=semantic_world,
+					enclosing=enclosing_captures(lam, hidden_typed_fn.binding_types, shared_type_table, const_ids=frozenset(captured_consts)),
 				)
 				if any(d.severity == "error" for d in _nested_lam_res.diagnostics):
 					type_diags.extend(_nested_lam_res.diagnostics)
 					continue
-			captured_consts = {capture_id_map.get(bid, bid): const for bid, const in spec.captured_consts.items()}
-			if not _borrow_check_lambda_body(hidden_typed_fn, _lambda_body_captures(lam), captured_consts):
+			if not _borrow_check_lambda_body(hidden_typed_fn, lam, captured_consts):
 				continue
 			hidden_ret_type = spec.return_type_id
 			if shared_type_table is not None:
@@ -8187,7 +8192,7 @@ def compile_stubbed_funcs(
 			_queue_instantiations(spec.fn_id, lambda_typed_fn)
 			_rewrite_call_targets(lambda_typed_fn, lambda_body)
 			type_diags.extend(_typevar_callinfo_diags(lambda_typed_fn, shared_type_table))
-			if not _borrow_check_lambda_body(lambda_typed_fn, []):
+			if not _borrow_check_lambda_body(lambda_typed_fn, None):
 				continue
 			call_info_map = getattr(lambda_typed_fn, "call_info_by_callsite_id", None)
 			lambda_call_info: dict[int, CallInfo] | None = dict(call_info_map) if isinstance(call_info_map, dict) else None
@@ -13356,6 +13361,7 @@ def _run_compile_cli(argv: list[str] | None = None) -> int:
 			binding_types=typed_fn.binding_types,
 			type_table=type_table,
 			semantic_world=semantic_world,
+			copy_type_params=getattr(typed_fn, "copy_type_params", frozenset()),
 		)
 		lambda_diags.extend(res.diagnostics)
 	if lambda_diags:

@@ -34,7 +34,7 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optio
 
 from lang.driftc import stage1 as H
 from lang.driftc.stage1 import closures as C
-from lang.driftc.stage1.capture_discovery import capture_holds_reference, discover_captures, match_consumes_capture, roots_captured_whole
+from lang.driftc.stage1.capture_discovery import EnclosingCaptures, capture_holds_reference, discover_captures, enclosing_captures, match_consumes_capture, roots_captured_whole
 from lang.driftc.stage1.node_ids import default_should_descend, iter_hir_walk
 from lang.driftc.borrow_checker import (
 	EscapeLevel,
@@ -270,6 +270,8 @@ class BorrowChecker:
 	copy_type_params: frozenset[TypeId] = frozenset()  # Type parameters that the function requires to be Copy.
 	# When the checked block is the body of a lambda: its captures, with the binding ids the body uses for their roots.
 	lambda_captures: Tuple[C.HCapture, ...] = ()
+	# Then also what that lambda keeps of them, for the implicit captures of the lambdas in the block.
+	enclosing_captures: Optional[EnclosingCaptures] = None
 	_may_hold_ref_cache: Dict[TypeId, bool] = field(init=False, default_factory=dict, repr=False)
 
 	def __post_init__(self) -> None:
@@ -905,7 +907,7 @@ class BorrowChecker:
 			resolver = self._is_copy_projected_field if self.binding_types is not None else None
 			match_consumes = match_consumes_capture(self.binding_types, self.type_table) if self.binding_types is not None else None
 			captured_whole = roots_captured_whole(self.binding_types, self.type_table) if self.binding_types is not None else None
-			result = discover_captures(lam, is_copy_projected_field=resolver, match_consumes=match_consumes, captured_whole=captured_whole)
+			result = discover_captures(lam, is_copy_projected_field=resolver, match_consumes=match_consumes, captured_whole=captured_whole, enclosing=self.enclosing_captures)
 			lam.captures = result.captures
 			for d in result.diagnostics:
 				self.diagnostics.append(d)
@@ -937,6 +939,7 @@ class BorrowChecker:
 		enable_auto_borrow: bool = True,
 		semantic_world: Optional[Any] = None,
 		lambda_captures: Sequence[C.HCapture] = (),
+		lambda_expr: Optional[H.HLambda] = None,
 		outer_const_ids: Iterable[int] = (),
 	) -> "BorrowChecker":
 		"""
@@ -947,7 +950,8 @@ class BorrowChecker:
 		  - binding_names: mapping binding_id -> name
 
 		`lambda_captures` is given when the function is the body of a lambda that was type-checked as a function of its
-		own: the captures of that lambda, whose roots are the `PlaceKind.CAPTURE` bindings of the body.
+		own: the captures of that lambda, whose roots are the `PlaceKind.CAPTURE` bindings of the body.  `lambda_expr` is the
+		lambda itself.
 		`outer_const_ids` are the block constants of the functions around it: a captured constant is still one, and no use
 		consumes it.
 		"""
@@ -1002,6 +1006,7 @@ class BorrowChecker:
 			local_const_binding_ids=local_const_bids,
 			copy_type_params=getattr(typed_fn, "copy_type_params", frozenset()),
 			lambda_captures=tuple(lambda_captures),
+			enclosing_captures=enclosing_captures(lambda_expr, typed_fn.binding_types, type_table, captures=list(lambda_captures), copy_type_params=getattr(typed_fn, "copy_type_params", frozenset()), const_ids=frozenset(local_const_bids)) if lambda_expr is not None else None,
 		)
 
 	def _is_copy(self, ty: Optional[TypeId]) -> bool:
