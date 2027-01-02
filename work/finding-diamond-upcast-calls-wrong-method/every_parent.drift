@@ -1,0 +1,26 @@
+// Expected: exits 42.  Observed: exits 1 (first check that fails)
+module main;
+pub interface E0 { }
+pub interface I { fn i1(self: &Self) nothrow -> Int fn i2(self: &Self, s: &String, k: Int) nothrow -> Int }
+pub interface M : I { fn m(self: &Self, a: Int) nothrow -> Int }
+pub interface N : I, E0 { fn n(self: &Self) nothrow -> String }
+pub interface L : I { }
+pub interface J : M, N, L { fn j(self: &Self) nothrow -> Int }
+pub interface T : J, M { fn t(self: &Self) nothrow -> Int }
+pub struct W { pub t: Int }
+implement T for W { pub fn i1(self: &W) nothrow -> Int { return 10; } pub fn i2(self: &W, s: &String, k: Int) nothrow -> Int { return s.byte_length() + k; } pub fn m(self: &W, a: Int) nothrow -> Int { return a; } pub fn n(self: &W) nothrow -> String { return "ab"; } pub fn j(self: &W) nothrow -> Int { return 4; } pub fn t(self: &W) nothrow -> Int { return 5; } }
+fn mk() nothrow -> T { val t: T = W(t = 1); return move t; }
+fn chk(i: I) nothrow -> Bool { return i.i1() == 10 and i.i2("xyz", 4) == 7; }
+fn chk1(x: M) nothrow -> Bool { val i: I = move x; return chk(move i); }
+fn chk2(x: N) nothrow -> Bool { val i: I = move x; return chk(move i); }
+fn chk3(x: L) nothrow -> Bool { val i: I = move x; return chk(move i); }
+fn chk0(x: T) nothrow -> Bool { val i: I = move x; return chk(move i); }
+pub fn main() nothrow -> Int {
+	val a: M = mk(); if not (a.m(8) == 8 and a.i1() == 10 and a.i2("xyz", 4) == 7 and chk1(move a)) { return 1; }
+	val b: N = mk(); if not (b.n().byte_length() == 2 and b.i1() == 10 and b.i2("xyz", 4) == 7 and chk2(move b)) { return 2; }
+	val c: L = mk(); if not (c.i1() == 10 and c.i2("xyz", 4) == 7 and chk3(move c)) { return 3; }
+	val d: J = mk(); if not (d.j() == 4 and d.m(8) == 8 and d.n().byte_length() == 2 and d.i1() == 10) { return 4; }
+	val e: N = move d; if not (e.n().byte_length() == 2 and chk2(move e)) { return 5; }
+	if not chk0(mk()) { return 6; }
+	return 42;
+}

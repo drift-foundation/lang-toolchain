@@ -2970,3 +2970,42 @@ Refactor-triggers scan (`doc/refactor_triggers.md`): no entry fires.
 
 Tests: `lang/tests/driver/test_array_methods_on_temporaries.py`,
 `lang/tests/memcheck/test_array_methods_on_temporaries_memcheck.py`.
+
+### An interface value converted to a parent calls the right method in a diamond
+
+**LANGUAGE_BUG (miscompile).**  This program returned 3, the result of `l`, without a diagnostic:
+
+```drift
+pub interface I { fn i(self: &Self) nothrow -> Int }
+pub interface M : I { fn m(self: &Self) nothrow -> Int }
+pub interface L : I { fn l(self: &Self) nothrow -> Int }
+pub interface J : M, L { fn j(self: &Self) nothrow -> Int }
+// W implements J; its `i` returns 42 and its `l` returns 3
+val b: J = W(t = 1);
+val m: M = move b;
+return m.i();
+```
+
+The same happened when `m` was converted on to `I`.  When `l` had another signature than `i`, the
+call had undefined behavior.  When `L` had no methods, `m.i()` ran the destructor of the value, which
+was then destroyed a second time.  A `J` converted to its last parent or directly to `I` was right.
+
+A vtable held each ancestor once, in the order J, M, L, I, and a conversion moves the vtable pointer
+to the target.  Code that holds an `M` knows only the layout of `M`, where `I` follows `M`; in the
+vtable of `J`, `L` did.  Now a vtable is the segment of its interface followed by the complete vtable
+of each parent, so a conversion always ends at a complete vtable of the target
+(`doc/design/drift-lang-abi.md` §4.2-4.5).
+
+**Cost.**  Calls and conversions cost what they did.  A vtable repeats an ancestor once for each path
+to it, so a chain of n stacked diamonds holds 2^n copies of the top interface.  A hierarchy with one
+path to each ancestor keeps its layout.
+
+**Versions.**  The runtime ABI stays 24, because no shape at the boundary of compiler and runtime
+changes: the runtime reads only the vtables of callbacks, whose interfaces have no parents and whose
+layout is the same.  The package format is unchanged too: a package holds no vtable or offset, and the
+compiler of the consumer computes them all.  No migration is needed, but a program with such a
+conversion must be rebuilt.  The first item under "Not covered" in the section above no longer applies.
+
+Tests: `lang/tests/driver/test_interface_diamond_upcast.py` (each conversion compiled and run, also in
+a nested diamond, with parents from another module, with generic, mutating and throwing methods, and
+with a destructor; also the layout itself).

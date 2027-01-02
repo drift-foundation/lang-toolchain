@@ -7725,14 +7725,13 @@ class _FuncBuilder:
 			if span is None or span.line is None:
 				span = Span.from_loc(getattr(self.fn_info.signature, "loc", None))
 			raise AssertionError(f"compiler bug, please report it: no implementation of interface '{self.type_table.type_key_string(iface_ty)}' for '{self.type_table.type_key_string(value_ty)}', converted to an interface value in '{function_symbol(self.func.fn_id)}' near {span.file or '<unknown>'}:{span.line or '?'}:{span.column or '?'}; the checker must reject this conversion")
-		linear = self.type_table.interface_linearization(iface_base)
 		inst_map: dict[TypeId, TypeId] = {}
 		try:
 			inst_map = self.type_table.interface_instance_view_map(iface_ty)
 		except Exception:
 			inst_map = {}
 		slots: list[str] = []
-		for owner_id in linear:
+		for owner_id in self.type_table.interface_vtable_segments(iface_base):
 			owner_schema = self.type_table.interface_bases.get(owner_id)
 			for m in list(getattr(owner_schema, "methods", []) or []):
 				if m.name not in method_map:

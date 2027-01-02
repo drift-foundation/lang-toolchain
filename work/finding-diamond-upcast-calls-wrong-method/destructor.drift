@@ -1,0 +1,12 @@
+// Expected: prints "after call", then "destroyed" once; exits 42.  Observed: the call m.i() runs the destructor; "destroyed" is printed twice
+module main;
+import std.console as console;
+import std.core as core;
+pub interface I { fn i(self: &Self) nothrow -> Int }
+pub interface M : I { }
+pub interface L : I { }
+pub interface J : M, L { }
+pub struct W { pub t: Int }
+implement core.Destructible for W { pub fn destroy(self: W) nothrow -> Void { console.println("destroyed"); } }
+implement J for W { pub fn i(self: &W) nothrow -> Int { return 42; } }
+pub fn main() nothrow -> Int { val b: J = W(t = 1); val m: M = move b; val n = m.i(); console.println("after call"); return n; }

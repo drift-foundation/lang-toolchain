@@ -1,0 +1,9 @@
+// Expected: rejected (W has no i for I<String>, or J inherits I twice).  Observed: compiles; the String is passed to i(x: Int)
+module main;
+pub interface I<T> { fn i(self: &Self, x: T) nothrow -> T }
+pub interface M : I<Int> { fn m(self: &Self) nothrow -> Int }
+pub interface L : I<String> { fn l(self: &Self) nothrow -> Int }
+pub interface J : M, L { fn j(self: &Self) nothrow -> Int }
+pub struct W { pub t: Int }
+implement J for W { pub fn i(self: &W, x: Int) nothrow -> Int { return x; } pub fn m(self: &W) nothrow -> Int { return 2; } pub fn l(self: &W) nothrow -> Int { return 3; } pub fn j(self: &W) nothrow -> Int { return 4; } }
+pub fn main() nothrow -> Int { val b: J = W(t = 1); val m: L = move b; val s = m.i("abc"); return s.byte_length(); }

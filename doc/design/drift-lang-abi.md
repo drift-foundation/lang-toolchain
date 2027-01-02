@@ -234,7 +234,7 @@ value), but the data/vtable representation is unchanged.
 Captured environments for `CallbackN`/`CallbackThrowN` are stored in the interface
 value’s data payload (boxed or inline); captures are not treated specially by the ABI.
 
-## 4.2 Vtable layout: segment-per-interface
+## 4.2 Vtable layout: complete parent vtables
 
 Each interface `I` has a **segment**:
 
@@ -245,45 +245,49 @@ Segment(I) = [ drop_ptr, I.method0, I.method1, ... ]
 * **Slot 0** is the drop function pointer (`void (i8*)*`) for the boxed value.
 * Method slots follow in **declared method order**.
 
-A vtable object for a boxed value of static interface type `C` is the **concatenation** of segments for `C` and its ancestors:
+The vtable for a boxed value of static interface type `C`, which extends the parents `P1, P2, ...`, is the segment of `C` followed by the **complete vtable of each parent**, in **declared parent order**:
 
 ```
-VTable(C) = Segment(C) | Segment(parent1) | Segment(parent2) | ...
+VTable(C) = Segment(C) | VTable(P1) | VTable(P2) | ...
 ```
 
-The concatenation order is deterministic (see §4.4).
+All segments of one vtable are for the same concrete type and hold the same `drop_ptr`.
+
+An ancestor that `C` reaches by several paths (a diamond) has **one copy of its vtable per path**. With `M : I`, `L : I` and `J : M, L`:
+
+```
+VTable(M) = Segment(M) | Segment(I)
+VTable(L) = Segment(L) | Segment(I)
+VTable(J) = Segment(J) | Segment(M) | Segment(I) | Segment(L) | Segment(I)
+```
+
+The copies must not be merged. Code that holds an `M` knows only `VTable(M)`, so the ancestors of `M` must be at the same offsets from `Segment(M)` in every vtable that contains it.
 
 ## 4.3 Method dispatch
 
-* The call site computes the slot index for the **static interface type**:
+* The call site computes the slot index for the **static interface type** `C` and the interface `A` that declares the method (`C` itself or an ancestor):
 
 ```
-slot = offset(segment_of_owner_interface) + 1 + method_index
+slot = offset(A in VTable(C)) + 1 + method_index
 ```
 
-* `vtable_ptr` points at the start of the segment for the static interface type, so `slot=1` is the first method of that interface.
+* `vtable_ptr` points at the start of a complete `VTable(C)`, so `slot=1` is the first method of `C`.
 
-## 4.4 Interface inheritance linearization
+## 4.4 Ancestor offsets
 
-For an interface `C` that extends parents `P1, P2, ...`:
+`offset(A in VTable(C))` is the slot index at which the **first** copy of `VTable(A)` starts in `VTable(C)`; `offset(C in VTable(C)) = 0`.
 
-* Build the ancestor DAG with edges `Child -> Parent`.
-* Compute a **deterministic topological order** of the ancestor set:
-  1. Primary tie-break: **declared parent order** at the closest common child.
-  2. Secondary tie-break: **fully-qualified interface name** lexical order.
-* `linearization(C) = [C] + ordered_unique_ancestors`.
-
-Diamonds are **deduped**: each ancestor appears at most once.
+All copies of `VTable(A)` in one vtable have the same content, so the choice is not observable. It is fixed to keep the emitted code deterministic.
 
 ## 4.5 Upcast rule
 
 Upcasting `C -> A` **retargets** the vtable pointer:
 
 ```
-vtable_ptr = vtable_ptr + offset(Segment(A) in VTable(C))
+vtable_ptr = vtable_ptr + offset(A in VTable(C))
 ```
 
-`data_ptr` is unchanged.
+The result points at a complete `VTable(A)`, so calls and further upcasts through `A` need nothing from `C`. `data_ptr` is unchanged.
 
 ## 4.6 Ownership and drop
 

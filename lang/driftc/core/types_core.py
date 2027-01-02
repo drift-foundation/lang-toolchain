@@ -1157,15 +1157,34 @@ class TypeTable:
 		self._interface_linearization_cache[base_id] = list(out)
 		return list(out)
 
+	def interface_vtable_segments(self, base_id: TypeId) -> list[TypeId]:
+		"""
+		Return the owner of each segment of the vtable of an interface base, in layout order.
+
+		The vtable is the segment of the interface, then the complete vtable of each parent. An ancestor
+		reached by several paths is repeated: after an upcast only the layout of the target is known.
+		"""
+		self.interface_linearization(base_id)  # rejects an inheritance cycle
+		out: list[TypeId] = []
+
+		def _append(tid: TypeId) -> None:
+			out.append(tid)
+			schema = self.interface_bases.get(tid)
+			for parent_id in list(getattr(schema, "parent_base_ids", []) or []):
+				_append(parent_id)
+
+		_append(base_id)
+		return out
+
 	def interface_segment_offsets(self, base_id: TypeId) -> dict[TypeId, int]:
+		"""Return the slot at which the first copy of the vtable of each ancestor starts in the vtable of `base_id`."""
 		cached = self._interface_segment_offsets_cache.get(base_id)
 		if cached is not None:
 			return dict(cached)
-		linear = self.interface_linearization(base_id)
 		offsets: dict[TypeId, int] = {}
 		cur = 0
-		for tid in linear:
-			offsets[tid] = cur
+		for tid in self.interface_vtable_segments(base_id):
+			offsets.setdefault(tid, cur)
 			schema = self.interface_bases.get(tid)
 			method_count = len(getattr(schema, "methods", []) or [])
 			cur += 1 + method_count
